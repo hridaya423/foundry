@@ -176,8 +176,7 @@ enum FoundryTheme {
 
     /// The backdrop's washes, scaled by Panel contrast.
     enum Backdrop {
-        static let darkWash: Double = 0.9
-        static let darkTint = Color(white: 0.24)
+        static let darkWash: Double = 0.72
         static let lightWash: Double = 0.66
         static let rim = LinearGradient(
             stops: [
