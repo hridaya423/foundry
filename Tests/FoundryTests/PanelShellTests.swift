@@ -45,7 +45,7 @@ final class PanelShellTests: XCTestCase {
             (NSRect(x: 1728, y: 37, width: 1920, height: 1080), NSRect(x: 1728, y: 37, width: 1920, height: 1055), CGPoint(x: 2313, y: 953)),
             (NSRect(x: 1728, y: -323, width: 3440, height: 1440), NSRect(x: 1728, y: -323, width: 3440, height: 1415), CGPoint(x: 3073, y: 856))
         ]
-        let heights = [FoundryTheme.Panel.headerHeight, 124, FoundryTheme.Panel.expandedHeight, FoundryTheme.Panel.featureHeight]
+        let heights = [FoundryTheme.Panel.headerHeight, 136, FoundryTheme.Panel.expandedHeight, FoundryTheme.Panel.featureHeight]
         for (screen, visible, raycast) in cases {
             let frames = heights.map { PanelController.frame(height: $0, screen: screen, visible: visible) }
             for frame in frames {

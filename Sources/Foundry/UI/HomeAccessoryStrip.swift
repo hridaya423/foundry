@@ -105,7 +105,7 @@ struct HomeAccessoryStrip: View {
         case .network:
             WidgetReadout(value: board.metrics.localIPAddressDisplay, detail: String(localized: "Network")) {
                 Image(systemName: "network")
-                    .font(FoundryTheme.Glyph.md)
+                    .font(FoundryTheme.Glyph.lg)
                     .foregroundStyle(FoundryTheme.textSecondary)
             }
         case .clipboard:
@@ -201,12 +201,12 @@ private struct WidgetReadout<Icon: View>: View {
     @ViewBuilder var icon: Icon
 
     var body: some View {
-        HStack(spacing: FoundryTheme.Spacing.xs) {
-            VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: FoundryTheme.Spacing.sm) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(value)
                     .font(FoundryTheme.Strip.value)
                     .foregroundStyle(FoundryTheme.textPrimary)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.7)
                 ViewThatFits(in: .horizontal) {
                     Text(detail)
                     if let shortDetail { Text(shortDetail) }
@@ -221,7 +221,6 @@ private struct WidgetReadout<Icon: View>: View {
                 .frame(width: FoundryTheme.Strip.symbolSize, height: FoundryTheme.Strip.symbolSize, alignment: .trailing)
                 .accessibilityHidden(true)
         }
-        .frame(maxWidth: 280)
         .accessibilityElement(children: .combine)
     }
 }
@@ -236,7 +235,7 @@ private struct StatWidget: View {
     var body: some View {
         WidgetReadout(value: value, detail: String(localized: title)) {
             Image(systemName: symbol)
-                .font(FoundryTheme.Glyph.md)
+                .font(FoundryTheme.Glyph.lg)
                 .foregroundStyle(tint)
         }
         .accessibilityLabel(Text(title))
@@ -291,13 +290,12 @@ struct SystemWidget: View {
     let metrics: SystemMetrics
 
     var body: some View {
-        VStack(spacing: 3) {
+        VStack(spacing: FoundryTheme.Spacing.sm) {
             meter("CPU", value: metrics.cpuPercent, display: metrics.cpuDisplay, color: FoundryTheme.meterCPU)
             meter("RAM", value: metrics.memoryPercent, display: metrics.memoryDisplay, color: FoundryTheme.meterRAM)
         }
         .lineLimit(1)
         .accessibilityElement(children: .combine)
-        .frame(maxWidth: 360)
         .accessibilityLabel("System load")
         .accessibilityValue("CPU \(metrics.cpuDisplay), memory \(metrics.memoryDisplay)")
     }
@@ -305,9 +303,9 @@ struct SystemWidget: View {
     private func meter(_ label: LocalizedStringKey, value: Double, display: String, color: Color) -> some View {
         HStack(spacing: 8) {
             Text(label)
-                .font(FoundryTheme.caption)
+                .font(FoundryTheme.Strip.meterLabel)
                 .foregroundStyle(FoundryTheme.textSecondary)
-                .frame(width: 26, alignment: .leading)
+                .frame(width: 30, alignment: .leading)
 
             GeometryReader { proxy in
                 Capsule().fill(FoundryTheme.fillEmphasis)
@@ -316,12 +314,12 @@ struct SystemWidget: View {
                             .frame(width: proxy.size.width * min(max(value / 100, 0), 1))
                     }
             }
-            .frame(height: FoundryTheme.Panel.meterHeight)
+            .frame(height: FoundryTheme.Strip.meterHeight)
 
             Text("100%")
                 .hidden()
                 .overlay(alignment: .trailing) { Text(display) }
-                .font(FoundryTheme.caption.monospacedDigit())
+                .font(FoundryTheme.Strip.meterValue)
                 .foregroundStyle(FoundryTheme.textPrimary)
                 .fixedSize()
         }
@@ -335,12 +333,12 @@ private struct GaugeIcon: View {
 
     var body: some View {
         ZStack {
-            Circle().stroke(FoundryTheme.fillEmphasis, lineWidth: 2)
+            Circle().stroke(FoundryTheme.fillEmphasis, lineWidth: 2.5)
             Circle().trim(from: 0, to: min(max(fraction, 0), 1))
-                .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .stroke(tint, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             Image(systemName: symbol)
-                .font(FoundryTheme.glyph(12, weight: .regular))
+                .font(FoundryTheme.glyph(13, weight: .regular))
                 .foregroundStyle(FoundryTheme.textPrimary)
         }
         .padding(1)
@@ -385,7 +383,7 @@ private struct WeatherWidget: View {
         let condition = isStale ? String(localized: "Offline · last known") : snapshot?.condition
         WidgetReadout(value: snapshot.map { "\(Int($0.temperature.rounded()))°" } ?? status, detail: condition ?? city) {
             Image(systemName: snapshot?.symbol ?? "cloud")
-                .font(FoundryTheme.Glyph.md)
+                .font(FoundryTheme.Glyph.lg)
                 .symbolRenderingMode(.multicolor)
         }
         .accessibilityLabel("Weather")

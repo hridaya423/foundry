@@ -180,12 +180,12 @@ final class PanelKeyboardTests: XCTestCase {
         XCTAssertEqual(state.visibleWidgets, [.disk, .system, .loadAverage])
         XCTAssertEqual(FoundryTheme.Panel.width, 750)
         XCTAssertEqual(FoundryTheme.Panel.expandedHeight, 474)
-        XCTAssertEqual(state.panelHeight, 124)
+        XCTAssertEqual(state.panelHeight, 136)
         state.widgetBoard.add(.clock)
         XCTAssertEqual(state.visibleWidgets.count, 4)
-        XCTAssertEqual(state.panelHeight, 124)
+        XCTAssertEqual(state.panelHeight, 136)
         state.fileShelf.add(urls: [URL(fileURLWithPath: #filePath)])
-        XCTAssertEqual(state.panelHeight, 170)
+        XCTAssertEqual(state.panelHeight, 184)
     }
 
     func testShelfPreviewsShowTheNewestFilesAndOpenTheChosenOne() throws {

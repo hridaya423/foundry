@@ -85,13 +85,16 @@ enum FoundryTheme {
     }
 
     enum Strip {
-        static let gap: CGFloat = 6
+        static let gap: CGFloat = 8
         static let inset: CGFloat = 12
-        static let symbolSize: CGFloat = 28
+        static let symbolSize: CGFloat = 32
         static let shelfHeight: CGFloat = 40
         static let calendarCapHeight: CGFloat = 7
-        static let value = Font.system(size: 14, weight: .medium).monospacedDigit()
-        static let detail = Font.system(size: 11, weight: .regular)
+        static let value = Font.system(size: 20, weight: .semibold).monospacedDigit()
+        static let detail = Font.system(size: 12, weight: .medium)
+        static let meterLabel = Font.system(size: 12, weight: .medium)
+        static let meterValue = Font.system(size: 13, weight: .semibold).monospacedDigit()
+        static let meterHeight: CGFloat = 4
         static let dateNumber = Font.system(size: 15, weight: .semibold, design: .rounded)
         static let face = LinearGradient(colors: [.white, Brand.chalkTop], startPoint: .top, endPoint: .bottom)
         static let cap = LinearGradient(colors: [calendarToday, brand], startPoint: .top, endPoint: .bottom)
@@ -282,8 +285,7 @@ enum FoundryTheme {
         static let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
         static let width: CGFloat = 750
         static let headerHeight: CGFloat = 64
-        static let meterHeight: CGFloat = 3
-        static let widgetHeight: CGFloat = 52
+        static let widgetHeight: CGFloat = 64
         static let widgetInset: CGFloat = 8
         static let featureHeight: CGFloat = 495
         static let resultHeight: CGFloat = 38

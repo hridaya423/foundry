@@ -272,7 +272,6 @@ struct HomeFileShelf: View {
                 } label: {
                     HStack(spacing: FoundryTheme.Spacing.sm) {
                         ShelfFileIcon(file: file)
-                            .frame(width: FoundryTheme.Strip.symbolSize)
                         Text(file.name)
                             .font(FoundryTheme.body)
                             .lineLimit(1)
