@@ -37,6 +37,27 @@ final class PanelShellTests: XCTestCase {
         return (state, config)
     }
 
+    func testPanelOpensWithItsResultsOpticallyCentredAndGrowsDownFromAFixedTop() {
+        let screens = [
+            NSRect(x: 0, y: 70, width: 1728, height: 1009),
+            NSRect(x: 0, y: 0, width: 1440, height: 862),
+            NSRect(x: -1920, y: 200, width: 1920, height: 1055)
+        ]
+        let heights = [FoundryTheme.Panel.headerHeight, 106, FoundryTheme.Panel.expandedHeight, FoundryTheme.Panel.featureHeight]
+        for visible in screens {
+            let frames = heights.map { PanelController.frame(height: $0, in: visible) }
+            XCTAssertEqual(Set(frames.map(\.maxY)).count, 1, "top edge moved on \(visible)")
+            for frame in frames {
+                XCTAssertEqual(frame.midX, visible.midX, accuracy: 0.5)
+                XCTAssertTrue(visible.contains(frame), "\(frame) leaves \(visible)")
+            }
+            let results = PanelController.frame(height: FoundryTheme.Panel.expandedHeight, in: visible)
+            let above = visible.maxY - results.maxY
+            let below = results.minY - visible.minY
+            XCTAssertEqual(above / (above + below), 0.4, accuracy: 0.01)
+        }
+    }
+
     /// The launcher contract: when the panel dismisses, it must really leave
     /// the screen — an alpha-0 ordered-in window still composites and still
     /// shows up to window-list callers.

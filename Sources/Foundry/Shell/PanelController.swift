@@ -284,15 +284,21 @@ final class PanelController: NSObject, NSWindowDelegate {
             ?? NSScreen.screens.first
 
         guard let visibleFrame = screen?.visibleFrame else { return panel.frame }
-        // A seventh down the usable height, in points: 140 pt on a 14" MacBook,
-        // where the 1.1 release sat and the user prefers it.
-        let topInset = visibleFrame.height / 7
-        let height = state.panelHeight
+        return Self.frame(height: state.panelHeight, in: visibleFrame)
+    }
+
+    /// The top edge stays where the ten-row results list sits optically
+    /// centred: two fifths of the spare height above it, three below. Home,
+    /// results and features all grow down from that edge, so typing never
+    /// moves the search field.
+    static func frame(height: CGFloat, in visibleFrame: NSRect) -> NSRect {
+        let spare = max(0, visibleFrame.height - FoundryTheme.Panel.expandedHeight)
+        let top = visibleFrame.maxY - (spare * 2 / 5).rounded()
         let origin = CGPoint(
-            x: visibleFrame.midX - Self.rootSize.width / 2,
-            y: max(visibleFrame.minY, visibleFrame.maxY - height - topInset)
+            x: (visibleFrame.midX - rootSize.width / 2).rounded(),
+            y: max(visibleFrame.minY, top - height)
         )
-        return NSRect(origin: origin, size: NSSize(width: Self.rootSize.width, height: height))
+        return NSRect(origin: origin, size: NSSize(width: rootSize.width, height: height))
     }
 }
 
