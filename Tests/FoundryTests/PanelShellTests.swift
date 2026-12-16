@@ -56,6 +56,21 @@ final class PanelShellTests: XCTestCase {
         }
     }
 
+    func testPanelCentresOnAWideFrontWindowAndFallsBackToTheScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1728, height: 1117)
+        let visible = NSRect(x: 0, y: 70, width: 1728, height: 1009)
+        func midX(_ window: NSRect?) -> CGFloat {
+            PanelController.frame(height: 124, screen: screen, visible: visible, frontWindow: window).midX
+        }
+        XCTAssertEqual(midX(NSRect(x: 286, y: 80, width: 1594, height: 950)), 1083)
+        XCTAssertEqual(midX(NSRect(x: 600, y: 300, width: 500, height: 400)), 864, "narrower than the panel")
+        XCTAssertEqual(midX(NSRect(x: 2000, y: 100, width: 1200, height: 800)), 864, "on another screen")
+        XCTAssertEqual(midX(nil), 864)
+        let edge = PanelController.frame(height: 124, screen: screen, visible: visible,
+                                         frontWindow: NSRect(x: 1000, y: 100, width: 800, height: 800))
+        XCTAssertEqual(edge.maxX, visible.maxX, "stays on screen")
+    }
+
     /// The launcher contract: when the panel dismisses, it must really leave
     /// the screen — an alpha-0 ordered-in window still composites and still
     /// shows up to window-list callers.

@@ -284,21 +284,43 @@ final class PanelController: NSObject, NSWindowDelegate {
             ?? NSScreen.screens.first
 
         guard let screen else { return panel.frame }
-        return Self.frame(height: state.panelHeight, screen: screen.frame, visible: screen.visibleFrame)
+        let frontWindow = directPasteService.targetProcessIdentifier.flatMap(Self.frontWindowFrame(of:))
+        return Self.frame(height: state.panelHeight, screen: screen.frame, visible: screen.visibleFrame, frontWindow: frontWindow)
     }
 
-    /// Raycast's placement, read from the window positions it caches per
-    /// display: centred on the screen, with its full results window's top
-    /// 27% of the way down the height that window leaves free. Every state
-    /// grows down from that edge, so typing never moves the search field.
-    static func frame(height: CGFloat, screen: NSRect, visible: NSRect) -> NSRect {
+    /// Vertically, Raycast's placement, read from the window positions it
+    /// caches per display: the full results window's top 27% of the way down
+    /// the height it leaves free. Horizontally, centred on the window being
+    /// worked in when it is at least as wide as the panel and on this screen,
+    /// else on the screen. Every state grows down from that top edge.
+    static func frame(height: CGFloat, screen: NSRect, visible: NSRect, frontWindow: NSRect? = nil) -> NSRect {
+        let width = rootSize.width
         let spare = max(0, screen.height - FoundryTheme.Panel.expandedHeight)
         let top = min(visible.maxY, screen.maxY - (spare * 0.27).rounded())
+        var midX = screen.midX
+        if let window = frontWindow, window.width >= width, visible.contains(CGPoint(x: window.midX, y: window.midY)) {
+            midX = window.midX
+        }
         let origin = CGPoint(
-            x: (screen.midX - rootSize.width / 2).rounded(),
+            x: min(max((midX - width / 2).rounded(), visible.minX), visible.maxX - width),
             y: max(visible.minY, top - height)
         )
-        return NSRect(origin: origin, size: NSSize(width: rootSize.width, height: height))
+        return NSRect(origin: origin, size: NSSize(width: width, height: height))
+    }
+
+    /// The frontmost normal window of `pid`, in AppKit screen coordinates.
+    private static func frontWindowFrame(of pid: pid_t) -> NSRect? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]],
+              let primary = NSScreen.screens.first?.frame else { return nil }
+        for info in windows {
+            guard (info[kCGWindowOwnerPID as String] as? Int) == Int(pid),
+                  (info[kCGWindowLayer as String] as? Int) == 0,
+                  let bounds = (info[kCGWindowBounds as String] as? NSDictionary)
+                    .flatMap({ CGRect(dictionaryRepresentation: $0 as CFDictionary) }) else { continue }
+            return NSRect(x: bounds.minX, y: primary.maxY - bounds.maxY, width: bounds.width, height: bounds.height)
+        }
+        return nil
     }
 }
 
