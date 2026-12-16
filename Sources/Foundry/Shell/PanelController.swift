@@ -5,7 +5,7 @@ import FoundryServices
 
 @MainActor
 final class PanelController: NSObject, NSWindowDelegate {
-    private static let rootSize = NSSize(width: 750, height: FoundryTheme.Panel.expandedHeight)
+    private static let rootSize = NSSize(width: FoundryTheme.Panel.width, height: FoundryTheme.Panel.expandedHeight)
 
     private let state: CommandPanelState
     private let diagnostics: DiagnosticsService

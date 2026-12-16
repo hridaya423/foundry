@@ -1,5 +1,13 @@
 # Foundry progress
 
+## Compact launcher revision (2026-12-16)
+
+- The installed Free space, CPU/RAM and Load average layout occupied 750 × 150 pt. Its 74 pt tiles had their own outlines and the search row used 20 pt type. The revised window is 680 pt wide at every height. Search alone uses 50 pt, three or four widgets use 106 pt including search, and a populated File Shelf brings it to 152 pt. Expanded results retain 495 pt of height.
+- Changed the resting tiles to a flat translucent fill with an outline only for Increase Contrast. Each reading starts at the leading inset with its symbol opposite. Fine CPU and RAM tracks leave room for three-digit percentages. Kept the right-click menus and keyboard actions.
+- Inspected two passes of native renders in `.build/qa/slim1/` and `.build/qa/slim2/` on the mini, including the reported widget combination on black, on wallpaper and in light mode. Verified the four-widget row, full meters and shelf. The AppKit harness held the top edge through 11 frame checks at 680 pt wide. The production layout now drives the preview width. A regression test caps the size of the reported layout with and without a fourth widget and files.
+- Matched the nine edited files against the mini and verified that the release build used the same six source files. All four lints and the Swift build with tests passed. The full suite ran 976 cases with 21 skips and no failures. The live hotkey and CI-only snapshot checks remain unverified locally.
+- The arm64 release passed packaging verification. Backed up the previous installed app, signed the replacement with the same Developer ID and verified the running process in `/Applications`.
+
 ## Home spacing and search relevance (2026-12-16)
 
 - The old shelf displaced the fourth widget and reserved three slots for a single file. The original visibility and height assertions failed on the mini. Home now keeps four equal 174 × 74 pt widgets with 10 pt gaps and adds a dedicated 50 pt shelf row. The panel grows from 150 to 210 pt without moving the search field. The three newest files have individual previews, selection, drag and context actions.

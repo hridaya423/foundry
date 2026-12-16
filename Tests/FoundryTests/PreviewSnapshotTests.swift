@@ -304,7 +304,8 @@ final class PreviewSnapshotTests: XCTestCase {
 
     private func renderPanel(_ state: CommandPanelState, named prefix: String, dir: String) throws {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 750, height: state.panelHeight), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+            let frame = NSRect(x: 0, y: 0, width: FoundryTheme.Panel.width, height: state.panelHeight)
+            let window = NSWindow(contentRect: frame, styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: appearance)
             let host = NSHostingView(rootView: CommandPanelView(state: state) {}.background(Color(nsColor: .windowBackgroundColor)))
             host.frame = window.contentLayoutRect

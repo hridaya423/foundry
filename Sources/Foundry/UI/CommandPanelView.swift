@@ -371,9 +371,9 @@ struct CommandPanelView: View {
             FeatureTitle(symbol: "terminal", title: LocalizedStringResource(stringLiteral: state.scriptOutput?.title ?? "Script Output"))
         case .search:
             Image(systemName: state.session.isShowingActions ? "bolt" : "magnifyingglass")
-                .font(FoundryTheme.glyph(19, weight: .medium))
+                .font(FoundryTheme.glyph(15, weight: .regular))
                 .foregroundStyle(FoundryTheme.textSecondary)
-                .frame(width: 22)
+                .frame(width: 18)
                 .accessibilityHidden(true)
             searchField
         }
@@ -497,7 +497,7 @@ struct CommandPanelView: View {
     }
 
     private var searchHeaderControls: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 0) {
             if searchText.wrappedValue.isEmpty == false {
                 FoundryIconButton(
                     systemName: "xmark.circle.fill",
@@ -514,12 +514,14 @@ struct CommandPanelView: View {
                 Button {
                     state.router.openQuickAI(initialPrompt: state.session.query)
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(FoundryTheme.Glyph.sm)
+                    HStack(spacing: 5) {
                         Text("Ask AI")
-                            .font(FoundryTheme.body)
-                        KeycapHint(text: "Tab")
+                            .font(FoundryTheme.bodySecondary)
+                        Image(systemName: "arrow.right.to.line")
+                            .accessibilityHidden(true)
+                            .font(FoundryTheme.caption)
+                            .frame(width: 19, height: 17)
+                            .overlay(RoundedRectangle(cornerRadius: FoundryTheme.Radius.badge).strokeBorder(FoundryTheme.stroke))
                     }
                     .foregroundStyle(FoundryTheme.textSecondary)
                     .frame(height: FoundryTheme.Control.compact)

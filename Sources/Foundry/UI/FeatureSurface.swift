@@ -20,7 +20,7 @@ struct FeatureHeader<Content: View, Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             if showBack {
                 FoundryIconButton(
                     systemName: "chevron.left",
@@ -31,7 +31,8 @@ struct FeatureHeader<Content: View, Trailing: View>: View {
             content
             trailing
         }
-        .padding(.horizontal, 22)
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
         .frame(height: FoundryTheme.Panel.headerHeight)
         .background(Color.clear)
         .overlay(alignment: .bottom) {

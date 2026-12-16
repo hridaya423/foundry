@@ -11,13 +11,13 @@ final class WidgetBoardTests: XCTestCase {
             var metrics = SystemMetrics.placeholder
             metrics.cpuPercent = percent
             metrics.memoryPercent = percent
-            let view = SystemWidget(metrics: metrics).frame(width: 146).fixedSize(horizontal: false, vertical: true)
+            let view = SystemWidget(metrics: metrics).frame(width: 140).fixedSize(horizontal: false, vertical: true)
             return NSHostingView(rootView: view).fittingSize.height
         }
         let idle = height(0)
         XCTAssertGreaterThan(idle, 0)
         XCTAssertEqual(height(100), idle)
-        XCTAssertLessThanOrEqual(idle, FoundryTheme.Strip.symbolSize)
+        XCTAssertLessThanOrEqual(idle, FoundryTheme.Panel.widgetHeight - 14)
     }
 
     @MainActor

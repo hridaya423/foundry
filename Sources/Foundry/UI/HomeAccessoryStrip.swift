@@ -103,16 +103,11 @@ struct HomeAccessoryStrip: View {
         case .loadAverage:
             StatWidget(symbol: "waveform.path.ecg", title: "Load average", value: board.metrics.loadAverageDisplay, caption: "1 min avg")
         case .network:
-            VStack(spacing: 3) {
-                Text(board.metrics.localIPAddressDisplay)
-                    .font(FoundryTheme.Strip.value)
-                    .minimumScaleFactor(0.8)
-                Label("Network", systemImage: "network")
-                    .font(FoundryTheme.Strip.detail)
+            WidgetReadout(value: board.metrics.localIPAddressDisplay, detail: String(localized: "Network")) {
+                Image(systemName: "network")
+                    .font(FoundryTheme.Glyph.md)
                     .foregroundStyle(FoundryTheme.textSecondary)
             }
-            .lineLimit(1)
-            .accessibilityElement(children: .combine)
         case .clipboard:
             let summary = Self.clipboardSummary(state.clipboardHistory.items.max { $0.createdAt < $1.createdAt })
             StatWidget(symbol: "doc.on.clipboard", title: "Clipboard", value: summary.value, caption: summary.caption)
@@ -174,10 +169,9 @@ struct WidgetSurface: View {
     var highlighted = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous)
+        let shape = FoundryTheme.Strip.shape
         shape.fill(FoundryTheme.Strip.wash)
             .overlay(shape.fill(highlighted ? FoundryTheme.fillHover : .clear))
-            .overlay(shape.strokeBorder(FoundryTheme.Strip.edge, lineWidth: FoundryTheme.hairline))
             .overlay(shape.strokeBorder(increaseContrast ? FoundryTheme.stroke : .clear, lineWidth: FoundryTheme.hairline))
     }
 }
@@ -191,7 +185,7 @@ private struct WidgetButtonStyle: ButtonStyle {
             .padding(.horizontal, FoundryTheme.Strip.inset)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .background(WidgetSurface(highlighted: hovering || configuration.isPressed))
-            .contentShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous))
+            .contentShape(FoundryTheme.Strip.shape)
             .scaleEffect(configuration.isPressed && !reduceMotion ? FoundryTheme.Motion.enterScale : 1)
             .animation(reduceMotion ? nil : FoundryTheme.Motion.press, value: configuration.isPressed)
             .animation(reduceMotion ? nil : FoundryTheme.Motion.hover, value: hovering)
@@ -207,11 +201,8 @@ private struct WidgetReadout<Icon: View>: View {
     @ViewBuilder var icon: Icon
 
     var body: some View {
-        HStack(spacing: FoundryTheme.Spacing.sm) {
-            icon
-                .frame(width: FoundryTheme.Strip.symbolSize, height: FoundryTheme.Strip.symbolSize)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: FoundryTheme.Spacing.xs) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(value)
                     .font(FoundryTheme.Strip.value)
                     .foregroundStyle(FoundryTheme.textPrimary)
@@ -226,8 +217,11 @@ private struct WidgetReadout<Icon: View>: View {
             }
             .lineLimit(1)
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            icon
+                .frame(width: FoundryTheme.Strip.symbolSize, height: FoundryTheme.Strip.symbolSize)
+                .accessibilityHidden(true)
         }
-        .frame(maxWidth: 146)
+        .frame(maxWidth: 280)
         .accessibilityElement(children: .combine)
     }
 }
@@ -237,12 +231,12 @@ private struct StatWidget: View {
     let title: LocalizedStringResource
     let value: String
     let caption: String
-    var tint: Color = FoundryTheme.textPrimary
+    var tint: Color = FoundryTheme.textSecondary
 
     var body: some View {
         WidgetReadout(value: value, detail: String(localized: title)) {
             Image(systemName: symbol)
-                .font(FoundryTheme.Glyph.lg)
+                .font(FoundryTheme.Glyph.md)
                 .foregroundStyle(tint)
         }
         .accessibilityLabel(Text(title))
@@ -256,7 +250,7 @@ private struct AgentWidgetRow: View {
 
     var body: some View {
         WidgetReadout(value: session.title, detail: statusLabel, detailColor: session.status.color) {
-            AgentProviderIcon(provider: session.provider, size: 34)
+            AgentProviderIcon(provider: session.provider, size: 28)
                 .overlay(alignment: .bottomTrailing) {
                     if additionalCount > 0 {
                         Text("+\(additionalCount)")
@@ -297,12 +291,13 @@ struct SystemWidget: View {
     let metrics: SystemMetrics
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 3) {
             meter("CPU", value: metrics.cpuPercent, display: metrics.cpuDisplay, color: FoundryTheme.meterCPU)
             meter("RAM", value: metrics.memoryPercent, display: metrics.memoryDisplay, color: FoundryTheme.meterRAM)
         }
         .lineLimit(1)
         .accessibilityElement(children: .combine)
+        .frame(maxWidth: 360)
         .accessibilityLabel("System load")
         .accessibilityValue("CPU \(metrics.cpuDisplay), memory \(metrics.memoryDisplay)")
     }
@@ -310,28 +305,23 @@ struct SystemWidget: View {
     private func meter(_ label: LocalizedStringKey, value: Double, display: String, color: Color) -> some View {
         HStack(spacing: 8) {
             Text(label)
-                .font(FoundryTheme.micro)
+                .font(FoundryTheme.caption)
                 .foregroundStyle(FoundryTheme.textSecondary)
                 .frame(width: 26, alignment: .leading)
 
-            Canvas { context, size in
-                let count = max(1, Int((size.width + 2) / 6))
-                let step = (size.width + 2) / CGFloat(count)
-                let filled = Int((Double(count) * value / 100).rounded())
-                for index in 0..<count {
-                    let start = (step * CGFloat(index)).rounded()
-                    let end = (step * CGFloat(index + 1)).rounded()
-                    let rect = CGRect(x: start, y: 0, width: max(1, end - start - 2), height: size.height)
-                    context.fill(Path(roundedRect: rect, cornerRadius: step / 3),
-                        with: .color(index < filled ? color : FoundryTheme.fillEmphasis))
-                }
+            GeometryReader { proxy in
+                Capsule().fill(FoundryTheme.fillEmphasis)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(color)
+                            .frame(width: proxy.size.width * min(max(value / 100, 0), 1))
+                    }
             }
             .frame(height: FoundryTheme.Panel.meterHeight)
 
             Text("100%")
                 .hidden()
                 .overlay(alignment: .trailing) { Text(display) }
-                .font(FoundryTheme.body.monospacedDigit())
+                .font(FoundryTheme.caption.monospacedDigit())
                 .foregroundStyle(FoundryTheme.textPrimary)
                 .fixedSize()
         }
@@ -345,15 +335,15 @@ private struct GaugeIcon: View {
 
     var body: some View {
         ZStack {
-            Circle().stroke(FoundryTheme.fillEmphasis, lineWidth: 3)
+            Circle().stroke(FoundryTheme.fillEmphasis, lineWidth: 2)
             Circle().trim(from: 0, to: min(max(fraction, 0), 1))
-                .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             Image(systemName: symbol)
-                .font(FoundryTheme.glyph(15, weight: .medium))
+                .font(FoundryTheme.glyph(12, weight: .regular))
                 .foregroundStyle(FoundryTheme.textPrimary)
         }
-        .padding(2)
+        .padding(1)
     }
 }
 
@@ -395,7 +385,7 @@ private struct WeatherWidget: View {
         let condition = isStale ? String(localized: "Offline · last known") : snapshot?.condition
         WidgetReadout(value: snapshot.map { "\(Int($0.temperature.rounded()))°" } ?? status, detail: condition ?? city) {
             Image(systemName: snapshot?.symbol ?? "cloud")
-                .font(FoundryTheme.Glyph.lg)
+                .font(FoundryTheme.Glyph.md)
                 .symbolRenderingMode(.multicolor)
         }
         .accessibilityLabel("Weather")
@@ -415,7 +405,7 @@ private struct StockWidget: View {
         let quote = snapshot.map { String(format: "%.2f", $0.price) + " " + (isStale ? String(localized: "offline") : $0.currency) }
         let gain = (snapshot?.changePercent ?? 0) >= 0
         WidgetReadout(value: snapshot?.symbol ?? symbol, detail: quote ?? status) {
-            VStack(spacing: 3) {
+            VStack(spacing: 1) {
                 Image(systemName: gain ? "chart.line.uptrend.xyaxis" : "chart.line.downtrend.xyaxis")
                     .font(FoundryTheme.Glyph.md)
                 if let change {
@@ -441,7 +431,7 @@ private struct CompactDateWidget: View {
             ViewThatFits(in: .horizontal) {
                 if showsWeek {
                     HStack(spacing: FoundryTheme.Spacing.lg) {
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 1) {
                             Text(date.formatted(.dateTime.weekday(.wide))).font(FoundryTheme.Strip.value)
                             Text(date.formatted(.dateTime.day().month(.wide)))
                                 .font(FoundryTheme.Strip.detail)
@@ -480,7 +470,7 @@ private struct CompactDateWidget: View {
                 .foregroundStyle(FoundryTheme.Brand.ink)
                 .frame(maxHeight: .infinity)
         }
-        .frame(width: 36, height: 38)
+        .frame(width: 26, height: 28)
         .background(FoundryTheme.Strip.face)
         .clipShape(page)
         .overlay(page.strokeBorder(FoundryTheme.Brand.chalkEdge, lineWidth: FoundryTheme.hairline))
@@ -494,17 +484,17 @@ private struct CompactDateWidget: View {
             ForEach(0..<7, id: \.self) { index in
                 let day = calendar.date(byAdding: .day, value: index, to: start) ?? date
                 let today = calendar.isDate(date, inSameDayAs: day)
-                VStack(spacing: 5) {
+                VStack(spacing: 1) {
                     Text(day.formatted(.dateTime.weekday(.narrow)))
                         .font(FoundryTheme.caption)
                         .foregroundStyle(FoundryTheme.textSecondary)
                     Text(day.formatted(.dateTime.day()))
-                        .font(FoundryTheme.body.monospacedDigit())
+                        .font(FoundryTheme.caption.monospacedDigit())
                         .foregroundStyle(today ? FoundryTheme.Brand.ink : FoundryTheme.textPrimary)
-                        .frame(width: 23, height: 23)
+                        .frame(width: 18, height: 18)
                         .background(today ? FoundryTheme.calendarToday : .clear, in: Circle())
                 }
-                .frame(width: 27)
+                .frame(width: 24)
             }
         }
         .fixedSize()
@@ -539,6 +529,7 @@ private struct ClockWidget: View {
         let hours = Double(time.hour ?? 0)
         return Canvas { context, size in
             context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.scaleBy(x: size.width / 40, y: size.height / 40)
             func mark(_ angle: Double, from: CGFloat, to: CGFloat, width: CGFloat, color: Color) {
                 var copy = context
                 copy.rotate(by: .degrees(angle))

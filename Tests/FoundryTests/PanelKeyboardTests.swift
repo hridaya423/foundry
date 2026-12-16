@@ -149,6 +149,21 @@ final class PanelKeyboardTests: XCTestCase {
         XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.expandedHeight)
     }
 
+    func testThreeMetricsKeepTheCompactFootprint() {
+        let state = makeState()
+        defer { state.shutdown() }
+        for widget in state.widgetBoard.config.enabled { state.widgetBoard.remove(widget) }
+        for widget in [WidgetKind.disk, .system, .loadAverage] { state.widgetBoard.add(widget) }
+        XCTAssertEqual(state.visibleWidgets, [.disk, .system, .loadAverage])
+        XCTAssertLessThanOrEqual(FoundryTheme.Panel.width, 680)
+        XCTAssertLessThanOrEqual(state.panelHeight, 106)
+        state.widgetBoard.add(.clock)
+        XCTAssertEqual(state.visibleWidgets.count, 4)
+        XCTAssertLessThanOrEqual(state.panelHeight, 106)
+        state.fileShelf.add(urls: [URL(fileURLWithPath: #filePath)])
+        XCTAssertLessThanOrEqual(state.panelHeight, 152)
+    }
+
     func testShelfPreviewsShowTheNewestFilesAndOpenTheChosenOne() throws {
         let state = makeState()
         defer { state.shutdown() }
@@ -795,7 +810,8 @@ final class PanelKeyboardTests: XCTestCase {
 
     func testAPromptThatReplacesAnotherStartsFromItsOwnFields() throws {
         let state = makeState()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 750, height: 495), styleMask: [.titled, .fullSizeContentView],
+        let frame = NSRect(x: 0, y: 0, width: FoundryTheme.Panel.width, height: FoundryTheme.Panel.expandedHeight)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.contentView = NSHostingView(rootView: CommandPanelView(state: state) {})
         state.pendingPrompt = PendingPrompt(spec: .confirmation(title: "Move to Trash?", confirmLabel: "Move to Trash"), resume: { _ in })

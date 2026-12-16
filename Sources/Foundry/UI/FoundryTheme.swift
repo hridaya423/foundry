@@ -85,19 +85,18 @@ enum FoundryTheme {
     }
 
     enum Strip {
-        static let gap: CGFloat = 10
-        static let inset: CGFloat = 14
-        static let symbolSize: CGFloat = 40
-        static let shelfHeight: CGFloat = 50
-        static let calendarCapHeight: CGFloat = 10
-        static let value = Font.system(size: 16, weight: .semibold).monospacedDigit()
-        static let detail = Font.system(size: 12, weight: .medium)
-        static let dateNumber = Font.system(size: 21, weight: .semibold, design: .rounded)
+        static let gap: CGFloat = 6
+        static let inset: CGFloat = 11
+        static let symbolSize: CGFloat = 28
+        static let shelfHeight: CGFloat = 40
+        static let calendarCapHeight: CGFloat = 7
+        static let value = Font.system(size: 14, weight: .medium).monospacedDigit()
+        static let detail = Font.system(size: 11, weight: .regular)
+        static let dateNumber = Font.system(size: 15, weight: .semibold, design: .rounded)
         static let face = LinearGradient(colors: [.white, Brand.chalkTop], startPoint: .top, endPoint: .bottom)
         static let cap = LinearGradient(colors: [calendarToday, brand], startPoint: .top, endPoint: .bottom)
-        static let wash = LinearGradient(colors: [Color.primary.opacity(0.085), Color.primary.opacity(0.04)],
-                                         startPoint: .top, endPoint: .bottom)
-        static let edge = LinearGradient(colors: [separator, fillSubtle, fillHover], startPoint: .top, endPoint: .bottom)
+        static let wash = Color.primary.opacity(0.055)
+        static let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
     }
 
     /// Computed glyph size (e.g. an initial scaled to its icon box) — the
@@ -181,12 +180,12 @@ enum FoundryTheme {
         static let lightWash: Double = 0.66
         static let rim = LinearGradient(
             stops: [
-                .init(color: .white.opacity(0.42), location: 0),
+                .init(color: .white.opacity(0.23), location: 0),
                 .init(color: .white.opacity(0.12), location: 0.22),
                 .init(color: .white.opacity(0.04), location: 0.62),
-                .init(color: .white.opacity(0.25), location: 1)
+                .init(color: .white.opacity(0.13), location: 1)
             ], startPoint: .topLeading, endPoint: .bottomTrailing)
-        static let sheen = LinearGradient(colors: [.white.opacity(0.075), .clear], startPoint: .top, endPoint: .center)
+        static let sheen = LinearGradient(colors: [.white.opacity(0.035), .clear], startPoint: .top, endPoint: .center)
         static let glowTop: Double = 0.07
         static let glowMid: Double = 0.016
     }
@@ -259,7 +258,7 @@ enum FoundryTheme {
         static let row: CGFloat = 10
         static let overlay: CGFloat = 14
         static let popover: CGFloat = 18
-        static let panel: CGFloat = 26
+        static let panel: CGFloat = 18
     }
 
     static let hairline: CGFloat = 1
@@ -281,10 +280,11 @@ enum FoundryTheme {
 
     enum Panel {
         static let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
-        static let headerHeight: CGFloat = 64
-        static let meterHeight: CGFloat = 12
-        static let widgetHeight: CGFloat = 74
-        static let widgetInset: CGFloat = 12
+        static let width: CGFloat = 680
+        static let headerHeight: CGFloat = 50
+        static let meterHeight: CGFloat = 3
+        static let widgetHeight: CGFloat = 50
+        static let widgetInset: CGFloat = 6
         static let expandedHeight: CGFloat = 495
         static let footerHeight: CGFloat = 38
         static let dropSpacing: CGFloat = 2

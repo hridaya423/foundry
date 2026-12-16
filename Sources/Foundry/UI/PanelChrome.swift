@@ -57,7 +57,6 @@ struct LauncherSearchField: NSViewRepresentable {
         field.focusRingType = .none
         field.font = NSFont.systemFont(ofSize: LauncherSearchTextField.pointSize, weight: .regular)
         field.textColor = .labelColor
-        field.placeholderString = placeholder
         field.setAccessibilityLabel(String(localized: "Search"))
         field.cell?.usesSingleLineMode = true
         field.cell?.isScrollable = true
@@ -71,7 +70,12 @@ struct LauncherSearchField: NSViewRepresentable {
         if nsView.stringValue != text {
             nsView.stringValue = text
         }
-        if nsView.placeholderString != placeholder { nsView.placeholderString = placeholder }
+        if nsView.placeholderAttributedString?.string != placeholder {
+            nsView.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: NSFont.systemFont(ofSize: LauncherSearchTextField.pointSize)
+            ])
+        }
         nsView.toolTip = text.isEmpty ? nil : text
         nsView.onTab = onTab
         nsView.onReturn = onReturn
@@ -142,7 +146,7 @@ struct LauncherSearchField: NSViewRepresentable {
 }
 
 final class LauncherSearchTextField: NSTextField {
-    static let pointSize: CGFloat = 20
+    static let pointSize: CGFloat = 16
 
     var onTab: (() -> Void)?
     var onReturn: (() -> Void)?
