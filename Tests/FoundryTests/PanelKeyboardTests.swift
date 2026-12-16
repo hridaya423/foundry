@@ -149,6 +149,29 @@ final class PanelKeyboardTests: XCTestCase {
         XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.expandedHeight)
     }
 
+    func testSearchShowsTenCompleteRowsAndFooterActionsFollowTheSelection() async throws {
+        let state = makeState()
+        defer { state.shutdown() }
+        state.session.query = "h"
+        _ = await state.searchCoordinator.waitForCurrentSearch()
+        let app = appResult("app.home", title: "Home")
+        state.session.results = [app]
+        state.session.selectedResultID = app.id
+        let height = state.panelHeight - FoundryTheme.Panel.headerHeight - FoundryTheme.Panel.footerHeight
+        for selected in [true, false] {
+            let row = ResultRow(result: app, isSelected: selected, kindLabel: "Application")
+            let measured = NSHostingView(rootView: row.frame(width: FoundryTheme.Panel.width)).fittingSize.height
+            XCTAssertEqual(height - 2 * FoundryTheme.Panel.resultMargin, 10 * measured)
+        }
+        XCTAssertEqual(FoundryTheme.Panel.resultLeading + FoundryTheme.Panel.resultIcon + FoundryTheme.Spacing.xs, 44)
+        var didRun = false
+        let actions = state.searchFooterActions(isWindowLayoutQuery: false) { didRun = true }
+        try XCTUnwrap(actions.first?.perform)()
+        XCTAssertTrue(didRun)
+        try XCTUnwrap(actions.last?.perform)()
+        XCTAssertTrue(state.session.isShowingActions)
+    }
+
     func testThreeMetricsKeepTheCompactFootprint() {
         let state = makeState()
         defer { state.shutdown() }

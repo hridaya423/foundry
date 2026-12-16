@@ -50,12 +50,19 @@ extension CommandPanelState {
         return nil
     }
 
-    func searchFooterActions(isWindowLayoutQuery: Bool) -> [FooterActionSpec] {
+    func searchFooterActions(isWindowLayoutQuery: Bool, run: (() -> Void)? = nil) -> [FooterActionSpec] {
         if let overlayFooterActions { return overlayFooterActions }
+        let label: LocalizedStringResource
         if isWindowLayoutQuery {
-            return [.init(label: "Apply", keys: "↵", emphasized: true), .actions]
+            label = "Apply"
+        } else if let title = session.preferredActionTitle {
+            label = LocalizedStringResource("\(title)")
+        } else {
+            return []
         }
-        guard let title = session.preferredActionTitle else { return [] }
-        return [.init(label: LocalizedStringResource("\(title)"), keys: "↵", emphasized: true), .actions]
+        return [
+            .init(label: label, keys: "↵", emphasized: true, perform: run),
+            .init(label: "Actions", keys: "⌘K", perform: { [weak self] in self?.session.toggleActions() })
+        ]
     }
 }

@@ -285,8 +285,14 @@ enum FoundryTheme {
         static let meterHeight: CGFloat = 3
         static let widgetHeight: CGFloat = 50
         static let widgetInset: CGFloat = 6
-        static let expandedHeight: CGFloat = 495
-        static let footerHeight: CGFloat = 38
+        static let featureHeight: CGFloat = 495
+        static let resultHeight: CGFloat = 34
+        static let resultInset: CGFloat = 7
+        static let resultMargin: CGFloat = 3
+        static let resultIcon: CGFloat = 22
+        static let resultLeading = 2 * resultInset
+        static let expandedHeight = headerHeight + 10 * resultHeight + 2 * resultMargin + footerHeight
+        static let footerHeight: CGFloat = 44
         static let dropSpacing: CGFloat = 2
         static let dropInset: CGFloat = 10
 

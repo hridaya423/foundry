@@ -1,5 +1,12 @@
 # Foundry progress
 
+## Expanded search alignment (2026-12-16)
+
+- Reproduced the screenshot using an `h` query and sixteen app fixtures on the mini. The first eight rows fit, with the ninth cut through by the footer. The search icon was centered at 25 pt from the left edge, the row icons at 42 pt. Titles started at 68 pt. SwiftUI’s lazy stack also counted partially visible rows as visible.
+- The query and titles now start at 44 pt and both icon centers are at 25 pt. Rows are 34 pt high, with secondary information inline. Selection retains an outline when Increase Contrast is on. Search is 680 × 440 pt with room for ten ordinary results. Other feature panels retain their previous height. The window still opens centered horizontally, one seventh down the visible screen, and grows below the search field.
+- The footer now runs the selected action and opens the actions menu by click. Keyboard navigation uses SwiftUI’s minimum scroll distance. The new test measures selected and unselected rows using AppKit and checks the footer handlers. Before and after captures use the same fixtures with stand-in icons in `.build/qa/rows0/` and `.build/qa/rows4/`.
+- Verified all seven source and test hashes on the mini. The AppKit frame harness held the top edge through 11 transitions. All four lints passed, the Swift test build completed, and 977 cases ran with 21 skipped and no failures. CI snapshots and global shortcut checks were excluded. Packaging passed. Backed up the prior app, signed the replacement with the same Developer ID, verified the installed signature and launched it.
+
 ## Compact launcher revision (2026-12-16)
 
 - The installed Free space, CPU/RAM and Load average layout occupied 750 × 150 pt. Its 74 pt tiles had their own outlines and the search row used 20 pt type. The revised window is 680 pt wide at every height. Search alone uses 50 pt, three or four widgets use 106 pt including search, and a populated File Shelf brings it to 152 pt. Expanded results retain 495 pt of height.

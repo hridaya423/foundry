@@ -31,6 +31,7 @@ extension CommandPanelState {
         if showsInlineDrop {
             return FoundryTheme.Panel.headerHeight + FoundryTheme.Panel.dropChooserHeight(rows: dropChoices.count)
         }
+        guard mode == .search else { return FoundryTheme.Panel.featureHeight }
         guard compactCollapsed else { return FoundryTheme.Panel.expandedHeight }
         guard showsHomeWidgets else { return FoundryTheme.Panel.headerHeight }
         let hasWidgets = !visibleWidgets.isEmpty

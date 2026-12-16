@@ -20,7 +20,7 @@ struct FeatureHeader<Content: View, Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: showBack ? 10 : FoundryTheme.Spacing.xs) {
             if showBack {
                 FoundryIconButton(
                     systemName: "chevron.left",
@@ -31,7 +31,7 @@ struct FeatureHeader<Content: View, Trailing: View>: View {
             content
             trailing
         }
-        .padding(.leading, 16)
+        .padding(.leading, showBack ? 16 : FoundryTheme.Panel.resultLeading)
         .padding(.trailing, 10)
         .frame(height: FoundryTheme.Panel.headerHeight)
         .background(Color.clear)
@@ -75,10 +75,12 @@ struct FeatureTitle: View {
     }
 }
 
+@MainActor
 struct FooterActionSpec {
     let label: LocalizedStringResource
     let keys: String
     var emphasized = false
+    var perform: (() -> Void)?
 
     static let home = FooterActionSpec(label: "Home", keys: "esc")
     static let actions = FooterActionSpec(label: "Actions", keys: "⌘K")
@@ -115,13 +117,34 @@ struct PanelFooter<Status: View>: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 12) {
-                ForEach(Array(actions.enumerated()), id: \.offset) { _, spec in
-                    FooterAction(spec: spec)
+            if actions.first?.perform != nil {
+                HStack(spacing: 0) {
+                    ForEach(Array(actions.enumerated()), id: \.offset) { index, spec in
+                        if index > 0 { Divider().frame(height: FoundryTheme.Control.glyph) }
+                        Button {
+                            spec.perform?()
+                        } label: {
+                            FooterAction(spec: spec)
+                                .padding(.horizontal, 10)
+                                .frame(height: FoundryTheme.Control.compact)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(FoundryQuietButtonStyle(highlightsOnHover: true))
+                    }
+                }
+                .background(FoundryTheme.fillHover, in: Capsule())
+                .overlay(Capsule().strokeBorder(FoundryTheme.fillTint, lineWidth: FoundryTheme.hairline))
+                .clipShape(Capsule())
+            } else {
+                HStack(spacing: 12) {
+                    ForEach(Array(actions.enumerated()), id: \.offset) { _, spec in
+                        FooterAction(spec: spec)
+                    }
                 }
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 10)
+        .padding(.trailing, 7)
         .frame(height: FoundryTheme.Panel.footerHeight)
     }
 }
@@ -150,10 +173,12 @@ struct FoundryMenuButton: View {
             Button("Quit Foundry") { NSApp.terminate(nil) }
                 .keyboardShortcut("q", modifiers: .command)
         } label: {
-            Image(systemName: "command")
-                .font(FoundryTheme.Glyph.xs)
+            Image(systemName: "line.3.horizontal")
+                .font(FoundryTheme.Glyph.sm)
                 .foregroundStyle(FoundryTheme.textSecondary)
                 .frame(width: 30, height: 30)
+                .background(FoundryTheme.fillHover, in: Circle())
+                .overlay(Circle().strokeBorder(FoundryTheme.fillTint, lineWidth: FoundryTheme.hairline))
         }
         .menuStyle(.button)
         .buttonStyle(FoundryQuietButtonStyle())
@@ -186,11 +211,11 @@ struct FooterAction: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            KeycapHint(text: spec.keys)
-
             Text(spec.label)
-                .font(spec.emphasized ? FoundryTheme.micro : FoundryTheme.caption)
-                .foregroundStyle(spec.emphasized ? FoundryTheme.textSecondary : FoundryTheme.textTertiary)
+                .font(FoundryTheme.caption)
+                .lineLimit(1)
+                .foregroundStyle(spec.emphasized ? FoundryTheme.textPrimary : FoundryTheme.textSecondary)
+            KeycapHint(text: spec.keys)
         }
     }
 }

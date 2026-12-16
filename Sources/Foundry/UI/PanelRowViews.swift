@@ -6,6 +6,7 @@ struct RowBackground: View {
     let isSelected: Bool
     let isHovering: Bool
     var cornerRadius: CGFloat = FoundryTheme.Radius.row
+    var outlinesSelection = true
     @Environment(\.foundryHoverHighlightsArmed) private var hoverHighlightsArmed
     @Environment(\.foundryIncreaseContrast) private var increaseContrast
 
@@ -19,9 +20,11 @@ struct RowBackground: View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             .fill(fill)
             .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(isSelected ? (increaseContrast ? FoundryTheme.highContrastSelectionBorder : FoundryTheme.selectionBorder) : Color.clear,
-                        lineWidth: increaseContrast ? 2 : 1)
+                if isSelected && (outlinesSelection || increaseContrast) {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(increaseContrast ? FoundryTheme.highContrastSelectionBorder : FoundryTheme.selectionBorder,
+                                      lineWidth: increaseContrast ? 2 : 1)
+                }
             }
     }
 }
@@ -59,7 +62,7 @@ struct HomeSectionHeader: View {
                     .help("Customize widgets")
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, FoundryTheme.Panel.resultInset)
         .padding(.top, 10)
         .padding(.bottom, 6)
     }
@@ -249,8 +252,6 @@ struct ResultRow: View {
     var hotkey: String? = nil
     var isRunning = false
     var kindLabel: String? = nil
-    var compact = false
-
     @State private var isHovering = false
 
     var body: some View {
@@ -262,24 +263,24 @@ struct ResultRow: View {
     }
 
     private var row: some View {
-        HStack(spacing: 12) {
-            AppIcon(icon: result.icon, size: 28, cornerRadius: FoundryTheme.Radius.control)
-                .scaleEffect(isSelected ? 1.04 : 1)
+        HStack(spacing: FoundryTheme.Spacing.xs) {
+            AppIcon(icon: result.icon, size: FoundryTheme.Panel.resultIcon, cornerRadius: FoundryTheme.Radius.badge)
 
-            VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
                 Text(result.title)
-                    .font(FoundryTheme.rowTitle)
+                    .font(FoundryTheme.bodySecondary)
                     .foregroundStyle(FoundryTheme.textPrimary)
                     .lineLimit(1)
-
-                // Commands explain themselves by title; a detail line is noise.
+                    .layoutPriority(1)
                 if let subtitle = result.subtitle, ResultSection.of(result) != .commands || result.payload.isAnswer {
                     Text(subtitle)
                         .font(FoundryTheme.rowDetail)
                         .foregroundStyle(FoundryTheme.textTertiary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
+            .layoutPriority(1)
 
             Spacer(minLength: 8)
 
@@ -304,9 +305,11 @@ struct ResultRow: View {
                 }
             }
         }
-        .padding(.horizontal, FoundryTheme.Spacing.sm)
-        .frame(height: compact ? 38 : 44)
-        .background(RowBackground(isSelected: isSelected, isHovering: isHovering))
+        .padding(.leading, FoundryTheme.Panel.resultInset)
+        .padding(.trailing, 10)
+        .frame(height: FoundryTheme.Panel.resultHeight)
+        .background(RowBackground(isSelected: isSelected, isHovering: isHovering,
+                                  cornerRadius: FoundryTheme.Radius.control, outlinesSelection: false))
         .onHover { isHovering = $0 }
     }
 
@@ -424,14 +427,5 @@ struct RemoteIcon<Placeholder: View>: View {
         .task(id: url) {
             image = await CommandIconRepository.shared.image(forRemoteURL: url)
         }
-    }
-}
-
-extension View {
-    /// Records a result row's visibility in a set so scroll handlers can
-    /// skip re-centering items already on screen.
-    func trackVisible(_ id: String, into set: Binding<Set<String>>) -> some View {
-        onAppear { set.wrappedValue.insert(id) }
-            .onDisappear { set.wrappedValue.remove(id) }
     }
 }

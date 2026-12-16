@@ -13,7 +13,6 @@ struct CommandPanelView: View {
     @Environment(\.foundryIncreaseContrast) private var increaseContrast
     @State private var isDropTargeted = false
     @State private var showsLoadingHairline = false
-    @State private var visibleResultIDs: Set<String> = []
 
     private var selectedAnswer: CommandResult? {
         guard let selectedResult = state.session.selectedResult,
@@ -40,7 +39,7 @@ struct CommandPanelView: View {
             FeatureHeader(
                 showBack: state.mode != .search,
                 onBack: state.showHome,
-                showsHairline: !state.compactCollapsed && !state.showsHomeWidgets,
+                showsHairline: state.mode != .search,
                 content: { surfaceHeader },
                 trailing: { surfaceHeaderTrailing }
             )
@@ -318,7 +317,7 @@ struct CommandPanelView: View {
         case .scriptOutput:
             (id: "scriptOutput", actions: [.init(label: "Copy Output", keys: "⌘↵", emphasized: true), .home])
         case .search:
-            (id: searchContentID, actions: state.searchFooterActions(isWindowLayoutQuery: isWindowLayoutQuery))
+            (id: searchContentID, actions: state.searchFooterActions(isWindowLayoutQuery: isWindowLayoutQuery, run: executeSelectedResult))
         }
     }
 
@@ -373,7 +372,7 @@ struct CommandPanelView: View {
             Image(systemName: state.session.isShowingActions ? "bolt" : "magnifyingglass")
                 .font(FoundryTheme.glyph(15, weight: .regular))
                 .foregroundStyle(FoundryTheme.textSecondary)
-                .frame(width: 18)
+                .frame(width: FoundryTheme.Panel.resultIcon)
                 .accessibilityHidden(true)
             searchField
         }
@@ -498,18 +497,6 @@ struct CommandPanelView: View {
 
     private var searchHeaderControls: some View {
         HStack(spacing: 0) {
-            if searchText.wrappedValue.isEmpty == false {
-                FoundryIconButton(
-                    systemName: "xmark.circle.fill",
-                    accessibilityLabel: "Clear search",
-                    tint: FoundryTheme.textQuaternary
-                ) {
-                    searchText.wrappedValue = ""
-                    inputFocused = true
-                }
-                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.7)))
-            }
-
             if !state.session.isShowingActions {
                 Button {
                     state.router.openQuickAI(initialPrompt: state.session.query)
@@ -533,7 +520,17 @@ struct CommandPanelView: View {
                 .help("Ask AI with Tab")
             }
 
-            if state.isHome, state.settings.windowMode != .expanded, !state.session.isShowingActions, state.pendingDropURLs == nil {
+            if searchText.wrappedValue.isEmpty == false {
+                FoundryIconButton(
+                    systemName: "xmark.circle.fill",
+                    accessibilityLabel: "Clear search",
+                    tint: FoundryTheme.textQuaternary
+                ) {
+                    searchText.wrappedValue = ""
+                    inputFocused = true
+                }
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.7)))
+            } else if state.isHome, state.settings.windowMode != .expanded, !state.session.isShowingActions, state.pendingDropURLs == nil {
                 FoundryIconButton(
                     systemName: state.compactCollapsed ? "chevron.down" : "chevron.up",
                     accessibilityLabel: state.compactCollapsed ? String(localized: "Show results (↓)") : String(localized: "Hide results (Esc)"),
@@ -659,7 +656,7 @@ struct CommandPanelView: View {
     private var resultsSurface: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: isHome ? 2 : 3) {
+                LazyVStack(spacing: 0) {
                     if let selectedAnswer {
                         AnswerCard(result: selectedAnswer, alternatives: answerAlternatives) { result in
                             state.session.select(resultID: result.id)
@@ -714,24 +711,19 @@ struct CommandPanelView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, FoundryTheme.Panel.resultInset)
                 .id(resultsContentID)
             }
-            .contentMargins(.vertical, selectedAnswer == nil ? 8 : 12, for: .scrollContent)
+            .contentMargins(.vertical, selectedAnswer == nil ? FoundryTheme.Panel.resultMargin : 12, for: .scrollContent)
             .scrollIndicators(.never)
             .background(Color.clear)
             .onChange(of: state.session.selectionScrollToken) { _, _ in
                 guard let resultID = state.session.selectedResultID else { return }
-                let order = state.session.navigableResults.map(\.id)
-                let targetIndex = order.firstIndex(of: resultID) ?? 0
-                if targetIndex == 0 { return proxy.scrollTo(resultsContentID, anchor: .top) }
-                if targetIndex == order.count - 1 { return proxy.scrollTo(resultsContentID, anchor: .bottom) }
-                // Minimal scroll: only move when the target left the
-                // viewport, and only far enough to reveal it — not a
-                // re-center on every arrow press.
-                guard visibleResultIDs.contains(resultID) == false else { return }
-                let lastVisibleIndex = order.lastIndex(where: { visibleResultIDs.contains($0) }) ?? -1
-                proxy.scrollTo(resultID, anchor: targetIndex > lastVisibleIndex ? .bottom : .top)
+                if state.session.navigableResults.first?.id == resultID {
+                    proxy.scrollTo(resultsContentID, anchor: .top)
+                } else {
+                    proxy.scrollTo(resultID)
+                }
             }
         }
     }
@@ -813,7 +805,6 @@ struct CommandPanelView: View {
         if isMediaDownload(result) {
             MediaResultRow(result: result, isSelected: state.session.selectedResultID == result.id, isExpanded: shouldExpandMediaResult)
                 .id(result.id)
-                .trackVisible(result.id, into: $visibleResultIDs)
                 .rowActivation(isSelected: state.session.selectedResultID == result.id) { execute(result) }
         } else {
             let preference = state.settings.commandPreferences[result.id]
@@ -823,11 +814,9 @@ struct CommandPanelView: View {
                 alias: preference?.aliases.first,
                 hotkey: preference?.globalHotkey?.displayName,
                 isRunning: HomeSuggestionRules.appBundleIdentifier(payload: result.payload).map(state.session.runningAppBundleIDs.contains) ?? false,
-                kindLabel: showKind ? resultKindLabel(for: result) : nil,
-                compact: state.settings.windowMode == .compact
+                kindLabel: showKind ? resultKindLabel(for: result) : nil
             )
                 .id(result.id)
-                .trackVisible(result.id, into: $visibleResultIDs)
                 .rowActivation(isSelected: state.session.selectedResultID == result.id) { execute(result) }
         }
     }
