@@ -3,7 +3,7 @@ body:has(.foundry-preview)::after {
 }
 .foundry-preview {
   --f-bg: var(--f-ink);
-  --f-offset: max(0px, calc((100svh - 56.28vw) / 2));
+  --f-offset: max(-2.75vw, calc((100svh - 56.28vw) / 2));
   --f-accent: var(--f-orange);
   font-family: var(--font-geist-sans), sans-serif;
   color: var(--f-text);
@@ -89,7 +89,7 @@ body:has(.foundry-preview)::after {
   position: absolute;
   top: calc(31.55vw + var(--f-offset));
   left: 5.2%;
-  width: 40%;
+  width: 44%;
   z-index: 1;
 }
 .foundry-preview { --f-display: 4.15vw; }
@@ -103,10 +103,12 @@ body:has(.foundry-preview)::after {
   white-space: nowrap;
 }
 .foundry-copy p {
-  font-size: clamp(16px, 1.51vw, 30px);
-  line-height: 1.35;
+  max-width: 52ch;
+  text-wrap: pretty;
+  font-size: clamp(16px, 1.45vw, 30px);
+  line-height: 1.5;
   color: var(--f-muted);
-  margin: 0.6vw 0 1.85vw;
+  margin: 1vw 0 1.85vw;
   letter-spacing: -0.015em;
 }
 .foundry-cta {
@@ -115,7 +117,8 @@ body:has(.foundry-preview)::after {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 1.25vw;
+  gap: .5em;
+  white-space: nowrap;
   padding: 0 2vw;
   height: 4.05vw;
   font-size: clamp(16px, 1.36vw, 28px);
@@ -129,24 +132,25 @@ body:has(.foundry-preview)::after {
   align-items: center;
   gap: 1.6vw;
 }
-.foundry-hotkey {
-  display: inline-flex;
-  align-items: center;
-  gap: .35em;
-  color: var(--f-muted);
-  font-size: clamp(14px, 1.1vw, 22px);
+.foundry-actions svg {
+  width: 1.2em;
+  height: 1.2em;
 }
-.foundry-hotkey kbd {
-  min-width: 2em;
-  height: 2em;
-  display: inline-grid;
-  place-items: center;
-  padding: 0 .55em;
-  border-radius: .5em;
+.foundry-actions span {
+  color: var(--f-muted);
+  font-size: clamp(13px, 1.05vw, 20px);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.foundry-shortcut { white-space: nowrap; }
+.foundry-copy kbd {
+  padding: .08em .36em;
+  border-radius: .33em;
   background: #ffffff0f;
   box-shadow: inset 0 -1px 0 #00000066, inset 0 1px 0 #ffffff12;
   color: var(--f-text);
   font: inherit;
+  font-size: .86em;
 }
 .foundry-search-icon {
   width: 1.2vw;
@@ -294,7 +298,7 @@ body:has(.foundry-preview)::after {
     position: relative;
     inset: auto;
     width: 100%;
-    margin: 24px 0 36px;
+    margin: 24px 0 clamp(28px, 5svh, 48px);
   }
   .foundry-copy h1 {
     font-size: var(--f-display);
@@ -303,17 +307,13 @@ body:has(.foundry-preview)::after {
   .foundry-copy p {
     font-size: 17px;
     line-height: 1.45;
-    max-width: 430px;
-    margin: 20px 0 25px;
+    margin: 16px 0 24px;
   }
-  .foundry-desktop-break {
-    display: none;
-  }
+  .foundry-actions { gap: 16px; }
   .foundry-cta {
     font-size: 16px;
     height: 50px;
-    padding: 0 24px;
-    gap: 34px;
+    padding: 0 16px;
     border-radius: 8px;
   }
   .foundry-search-icon {
@@ -327,6 +327,9 @@ body:has(.foundry-preview)::after {
   }
 }
 @media (max-width: 370px) {
+  .foundry-actions { gap: 12px; }
+  .foundry-actions .foundry-cta { padding-inline: 14px; font-size: 15px; }
+  .foundry-actions svg { display: none; }
   .foundry-stage {
     padding-inline: 16px;
   }
@@ -340,6 +343,11 @@ body:has(.foundry-preview)::after {
     width: calc(100% + 32px);
     margin-inline: -16px;
   }
+}
+@media (max-width: 899px) and (max-height: 700px) {
+  .story-hero { padding-top: 60px; }
+  .foundry-copy { margin-block: 16px 24px; }
+  .foundry-copy p { margin-block: 12px 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .foundry-preview {

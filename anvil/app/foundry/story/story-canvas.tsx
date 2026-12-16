@@ -14,7 +14,7 @@ export default function ShelfCanvas({ progress, departure, clipboardBelt, toolSe
     const root = stage.closest<HTMLElement>(".story-shell")!;
     const hero = stage.querySelector<HTMLElement>(".story-hero")!;
     const shelf = stage.querySelector<HTMLElement>(".story-shelf")!;
-    const compact = window.matchMedia("(max-width: 899px) and (max-height: 740px), (min-aspect-ratio: 2/1)");
+    const compact = window.matchMedia("(max-width: 899px) and (max-height: 740px), (min-aspect-ratio: 2/1), (max-width: 899px) and (min-aspect-ratio: 4/5)");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     let scene: Awaited<ReturnType<(typeof import("./shelf-scene"))["createShelfScene"]>> | undefined;
     let disposed = false;
@@ -35,7 +35,7 @@ export default function ShelfCanvas({ progress, departure, clipboardBelt, toolSe
         width: box.width, height: box.height,
         wordmark: rect(".foundry-wordmark", hero),
         palette: rect(".foundry-palette", hero),
-        gate: rect("#foundry-command-1", hero),
+        gate: rect(".launcher-search", hero),
         file: rect(".shelf-file-anchor", shelf),
         image: rect(".shelf-image-anchor", shelf),
       };

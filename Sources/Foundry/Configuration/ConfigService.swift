@@ -6,6 +6,7 @@ import FoundryServices
 enum WindowMode: String, Codable, CaseIterable, Equatable {
     case standard
     case compact
+    case expanded
 }
 
 struct FoundryConfig: Codable, Equatable, Sendable {

@@ -9,7 +9,7 @@ final class RecordingShellPort: ShellPort {
     var onHotkeyChanged: ((FoundryHotkey) throws -> Void)?
     var onCommandPreferencesChanged: (() -> Void)?
     var onMenuBarIconVisibilityChanged: ((Bool) -> Void)?
-    var onCompactCollapseChanged: ((Bool) -> Void)?
+    var onPanelHeightChanged: ((CGFloat) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onQuickLook: ((URL) -> Void)?
     var onTransientNotice: ((ActionFeedback) -> Void)?
@@ -27,7 +27,7 @@ final class RecordingShellPort: ShellPort {
     func hotkeyChanged(_ hotkey: FoundryHotkey) throws { try onHotkeyChanged?(hotkey) }
     func commandPreferencesChanged() { onCommandPreferencesChanged?() }
     func menuBarIconVisibilityChanged(_ visible: Bool) { onMenuBarIconVisibilityChanged?(visible) }
-    func compactCollapseChanged(_ collapsed: Bool) { onCompactCollapseChanged?(collapsed) }
+    func panelHeightChanged(_ height: CGFloat) { onPanelHeightChanged?(height) }
     func openSettings() { onOpenSettings?() }
     func quickLook(_ url: URL) { onQuickLook?(url) }
     func showTransientNotice(_ feedback: ActionFeedback) { onTransientNotice?(feedback) }

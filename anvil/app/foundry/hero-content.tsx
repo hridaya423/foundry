@@ -1,11 +1,11 @@
 import Image from "next/image";
-import Launcher, { type LauncherTarget } from "./launcher";
+import Launcher, { toolIcon, type LauncherTarget } from "./launcher";
 import { foundryDownloadUrl } from "../site";
 
-export default function FoundryHeroContent({ onOpen }: { onOpen?: (target: LauncherTarget) => void }) {
+export default function FoundryHeroContent({ onOpen }: { onOpen: (target: LauncherTarget) => void }) {
   return (
     <>
-      <Image className="foundry-wordmark" src="/assets/foundry/tiled-wordmark.svg" alt="Foundry" width={1672} height={510} preload fetchPriority="high" loading="eager" unoptimized />
+      <Image className="foundry-wordmark" src="/assets/foundry/tiled-wordmark.svg" alt="Foundry" width={1672} height={510} preload unoptimized />
       <section className="foundry-copy" aria-labelledby="foundry-heading">
         <h1 id="foundry-heading">
           The app you never open.
@@ -13,12 +13,12 @@ export default function FoundryHeroContent({ onOpen }: { onOpen?: (target: Launc
           Opens everything.
         </h1>
         <p>
-          Launch apps, find what you copied, transform files,
-          <br className="foundry-desktop-break" /> run commands. One native launcher.
+          A free, open-source Mac launcher. Press <span className="foundry-shortcut"><kbd>⌘</kbd> <kbd>Space</kbd></span> to
+          open apps, find files or paste a link you copied yesterday.
         </p>
         <div className="foundry-actions">
-          <a href={foundryDownloadUrl} className="foundry-cta">Download</a>
-          <span className="foundry-hotkey"><kbd>⌘</kbd><kbd>Space</kbd> from anywhere</span>
+          <a href={foundryDownloadUrl} className="foundry-cta">{toolIcon("video")} Download for Mac</a>
+          <span>Apple silicon<br />macOS 14 or later</span>
         </div>
       </section>
       <Launcher onOpen={onOpen} />

@@ -84,11 +84,20 @@ enum FoundryTheme {
         static let hero = Font.system(size: 44)
     }
 
-    /// The home widget strip keeps the 1.1 sizes (9–18 pt), denser than the
-    /// ramp, because the user prefers how 1.1 looked.
     enum Strip {
-        static func text(_ size: CGFloat, weight: Font.Weight) -> Font { .system(size: size, weight: weight) }
-        static func mono(_ size: CGFloat, weight: Font.Weight) -> Font { .system(size: size, weight: weight, design: .monospaced) }
+        static let gap: CGFloat = 10
+        static let inset: CGFloat = 14
+        static let symbolSize: CGFloat = 40
+        static let shelfHeight: CGFloat = 50
+        static let calendarCapHeight: CGFloat = 10
+        static let value = Font.system(size: 16, weight: .semibold).monospacedDigit()
+        static let detail = Font.system(size: 12, weight: .medium)
+        static let dateNumber = Font.system(size: 21, weight: .semibold, design: .rounded)
+        static let face = LinearGradient(colors: [.white, Brand.chalkTop], startPoint: .top, endPoint: .bottom)
+        static let cap = LinearGradient(colors: [calendarToday, brand], startPoint: .top, endPoint: .bottom)
+        static let wash = LinearGradient(colors: [Color.primary.opacity(0.085), Color.primary.opacity(0.04)],
+                                         startPoint: .top, endPoint: .bottom)
+        static let edge = LinearGradient(colors: [separator, fillSubtle, fillHover], startPoint: .top, endPoint: .bottom)
     }
 
     /// Computed glyph size (e.g. an initial scaled to its icon box) — the
@@ -131,6 +140,9 @@ enum FoundryTheme {
     static let stroke = Color.primary.opacity(0.18)
 
     static let destructive = adaptive(dark: NSColor(red: 1.0, green: 0.42, blue: 0.45, alpha: 1), light: NSColor(red: 0.80, green: 0.15, blue: 0.18, alpha: 1))
+    static let calendarToday = Color(red: 1, green: 0.56, blue: 0.31)
+    static let meterCPU = adaptive(dark: NSColor(red: 0.99, green: 0.66, blue: 0.41, alpha: 1), light: NSColor(red: 0.74, green: 0.31, blue: 0.09, alpha: 1))
+    static let meterRAM = adaptive(dark: NSColor(red: 0.48, green: 0.85, blue: 0.78, alpha: 1), light: NSColor(red: 0.03, green: 0.48, blue: 0.40, alpha: 1))
     static let success = adaptive(dark: NSColor(red: 0.42, green: 0.86, blue: 0.66, alpha: 1), light: NSColor(red: 0.05, green: 0.47, blue: 0.30, alpha: 1))
     static let warning = adaptive(dark: NSColor(red: 1.0, green: 0.72, blue: 0.34, alpha: 1), light: NSColor(red: 0.62, green: 0.36, blue: 0.0, alpha: 1))
     static let accent = adaptive(dark: NSColor(red: 0.42, green: 0.66, blue: 1.0, alpha: 1), light: NSColor(red: 0.10, green: 0.40, blue: 0.90, alpha: 1))
@@ -165,8 +177,16 @@ enum FoundryTheme {
 
     /// The backdrop's washes, scaled by Panel contrast.
     enum Backdrop {
-        static let darkWash: Double = 0.46
-        static let lightWash: Double = 0.26
+        static let darkWash: Double = 0.72
+        static let lightWash: Double = 0.66
+        static let rim = LinearGradient(
+            stops: [
+                .init(color: .white.opacity(0.42), location: 0),
+                .init(color: .white.opacity(0.12), location: 0.22),
+                .init(color: .white.opacity(0.04), location: 0.62),
+                .init(color: .white.opacity(0.25), location: 1)
+            ], startPoint: .topLeading, endPoint: .bottomTrailing)
+        static let sheen = LinearGradient(colors: [.white.opacity(0.075), .clear], startPoint: .top, endPoint: .center)
         static let glowTop: Double = 0.07
         static let glowMid: Double = 0.016
     }
@@ -213,7 +233,6 @@ enum FoundryTheme {
         static let state = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.14)
         static let overlayIn = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.15)
         static let overlayOut = Animation.timingCurve(0.4, 0, 1, 1, duration: 0.10)
-        static let enterDuration: TimeInterval = 0.10
         static let enterScale: CGFloat = 0.98
         static let pressScale: CGFloat = 0.97
         static let progress = Animation.linear(duration: 0.18)
@@ -261,8 +280,19 @@ enum FoundryTheme {
     }
 
     enum Panel {
-        static let headerHeight: CGFloat = 60
+        static let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
+        static let headerHeight: CGFloat = 64
+        static let meterHeight: CGFloat = 12
+        static let widgetHeight: CGFloat = 74
+        static let widgetInset: CGFloat = 12
+        static let expandedHeight: CGFloat = 495
         static let footerHeight: CGFloat = 38
+        static let dropSpacing: CGFloat = 2
+        static let dropInset: CGFloat = 10
+
+        static func dropChooserHeight(rows: Int) -> CGFloat {
+            Control.row + Control.field * CGFloat(rows) + dropSpacing * CGFloat(max(0, rows - 1)) + dropInset
+        }
     }
 
     /// The website's language (anvil/app/foundry/foundry.css) for brand

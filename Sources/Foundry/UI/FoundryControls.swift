@@ -102,7 +102,7 @@ struct FoundryIconButton: View {
                 .background(isSelected ? FoundryTheme.fillSelected : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.control, style: .continuous))
         }
-        .buttonStyle(FoundryQuietButtonStyle())
+        .buttonStyle(FoundryQuietButtonStyle(highlightsOnHover: true))
         .accessibilityLabel(accessibilityLabel)
         .help(accessibilityLabel)
     }
@@ -133,12 +133,18 @@ struct FoundryActionButton: View {
 }
 
 struct FoundryQuietButtonStyle: ButtonStyle {
+    var highlightsOnHover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .background(hovering ? FoundryTheme.fillHover : Color.clear,
+                in: RoundedRectangle(cornerRadius: FoundryTheme.Radius.control, style: .continuous))
+            .onHover { hovering = highlightsOnHover && $0 }
             .opacity(configuration.isPressed ? FoundryTheme.Alpha.pressed : 1)
-            .scaleEffect(configuration.isPressed ? FoundryTheme.Motion.pressScale : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? FoundryTheme.Motion.pressScale : 1)
+            .animation(reduceMotion ? nil : FoundryTheme.Motion.hover, value: hovering)
             .animation(reduceMotion ? nil : (configuration.isPressed ? FoundryTheme.Motion.press : FoundryTheme.Motion.release), value: configuration.isPressed)
     }
 }

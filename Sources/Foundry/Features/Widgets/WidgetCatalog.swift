@@ -62,7 +62,7 @@ enum WidgetKind: String, Codable, CaseIterable, Sendable, Identifiable {
         case .stock: return "Stock"
         case .cpu: return "CPU"
         case .memory: return "Memory"
-        case .loadAverage: return "System Load"
+        case .loadAverage: return "Load Average"
         case .diskUsage: return "Disk Used"
         case .network: return "Network"
         case .clipboard: return "Clipboard"
@@ -72,13 +72,13 @@ enum WidgetKind: String, Codable, CaseIterable, Sendable, Identifiable {
 
     var summary: LocalizedStringResource {
         switch self {
-        case .agents: return "Recent local coding sessions"
-        case .calendar: return "Month at a glance"
+        case .agents: return "Appears when you have a recent coding session"
+        case .calendar: return "Today and the current week when space allows"
         case .date: return "Today's day and date"
         case .clock: return "Current time and time zone"
         case .system: return "Live CPU and memory load"
         case .battery: return "Charge level and state"
-        case .disk: return "Free space on Macintosh HD"
+        case .disk: return "Free space on your startup disk"
         case .uptime: return "Time since last boot"
         case .thermal: return "System thermal pressure"
         case .weather: return "Current conditions for a city"
@@ -88,7 +88,7 @@ enum WidgetKind: String, Codable, CaseIterable, Sendable, Identifiable {
         case .loadAverage: return "One-minute Unix load average"
         case .diskUsage: return "Used boot volume space"
         case .network: return "Primary local IP address"
-        case .clipboard: return "Current clipboard text size"
+        case .clipboard: return "A summary of the last item you copied"
         case .downloads: return "Recent files in Downloads"
         }
     }

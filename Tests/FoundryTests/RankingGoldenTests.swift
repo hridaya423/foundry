@@ -64,6 +64,19 @@ final class RankingGoldenTests: XCTestCase {
         }
     }
 
+    func testAppNamesAndCompletePhrasesBeatIncidentalSettingsAliases() async throws {
+        let registry = try makeRegistry(extraApps: ["Shortcuts", "Screenshot", "Visual Studio Code"])
+        try await warm(registry)
+        for (query, expected) in [
+            ("shortcuts", "Shortcuts"), ("screen shot", "Screenshot"), ("vscode", "Visual Studio Code"),
+            ("text edit", "TextEdit"), ("file sh", "File Shelf"), ("mps", "Maps"),
+            ("clipbaord", "Clipboard History"), ("calender", "Calendar"), ("safrai", "Safari")
+        ] {
+            let results = await registry.fullResults(matching: query)
+            XCTAssertEqual(results.first?.title, expected, query)
+        }
+    }
+
     func testAnAnswerRanksFirstAndOnlyFallbacksFollowIt() async throws {
         let registry = try makeRegistry()
         try await warm(registry)
@@ -136,7 +149,7 @@ final class RankingGoldenTests: XCTestCase {
         XCTFail("the app index never loaded")
     }
 
-    private func makeRegistry() throws -> CommandRegistry {
+    private func makeRegistry(extraApps: [String] = []) throws -> CommandRegistry {
         let diagnostics = DiagnosticsService()
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("golden-\(UUID().uuidString)", isDirectory: true)
@@ -145,7 +158,7 @@ final class RankingGoldenTests: XCTestCase {
         let appRoot = tmp.appendingPathComponent("Apps", isDirectory: true)
         for name in ["Safari", "Terminal", "Mail", "Notes", "Xcode", "Calendar",
                      "Music", "Photos", "Slack", "Preview", "TextEdit", "Maps",
-                     "Calculator"] {
+                     "Calculator"] + extraApps {
             try writeApp(named: name, to: appRoot)
         }
 

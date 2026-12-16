@@ -8,14 +8,16 @@ import FoundryServices
 final class OnboardingStateTests: XCTestCase {
     private let localState = LocalStateStore()
 
-    private func makeState(imports: [ImportSource] = [], appleIntelligence: Bool = false,
+    private func makeState(imports: [ImportSource] = [],
         loginItem: ((Bool) -> Void)? = { _ in }) -> OnboardingState {
         let diagnostics = DiagnosticsService()
-        let config = ConfigService(diagnostics: diagnostics, url: FileManager.default.temporaryDirectory.appendingPathComponent("foundry-onboarding-\(UUID().uuidString).json"))
+        let config = ConfigService(diagnostics: diagnostics,
+            url: FileManager.default.temporaryDirectory.appendingPathComponent("foundry-onboarding-\(UUID().uuidString).json"))
         let registry = CommandRegistry(providers: [], usageRanking: UsageRankingStore.scratch(diagnostics), diagnostics: diagnostics, configService: config)
-        let panel = CommandPanelState.isolated(registry: registry, actionRunner: ActionRunner.isolated(diagnostics: diagnostics), diagnostics: diagnostics, config: config)
+        let panel = CommandPanelState.isolated(registry: registry, actionRunner: ActionRunner.isolated(diagnostics: diagnostics),
+            diagnostics: diagnostics, config: config)
         return OnboardingState(panel: panel, permissions: PermissionHealthState(accessibilityTrusted: { false }), localState: localState,
-            version: "1.1.0", importSources: { imports }, appleIntelligence: { appleIntelligence }, registerLoginItem: loginItem)
+            version: "1.1.0", importSources: { imports }, registerLoginItem: loginItem)
     }
 
     func testShowsAutomaticallyOnlyForFreshInstallsThatHaveNotCompleted() {
@@ -101,6 +103,39 @@ final class OnboardingStateTests: XCTestCase {
         XCTAssertEqual(state.importSources.map(\.available), [12])
     }
 
+    func testClosingGuideEndsTheTrialEvenIfAnotherResultRunsLater() {
+        let state = makeState()
+        state.go(to: .shortcut)
+        state.abandon(rivals: [], spotlightEnabled: { false })
+        state.completeTryIt()
+        XCTAssertFalse(state.didLaunch)
+    }
+
+    func testSwitchingShortcutsCancelsAPendingSpotlightChange() {
+        let state = makeState()
+        state.useCommandSpace(spotlightEnabled: { true }, disableSpotlight: { true })
+        state.useOptionSpace()
+        XCTAssertFalse(state.isWaitingForSpotlight)
+        state.spotlightPollTick(spotlightEnabled: { false })
+        XCTAssertEqual(state.panel.settings.hotkey, .optionSpace)
+    }
+
+    func testSkippingShortcutSettlesConflictBeforeShowingReceipt() {
+        let state = makeState()
+        state.go(to: .shortcut)
+        state.detectCommandSpaceHolders(rivals: [], spotlightEnabled: { true })
+        state.advance()
+        XCTAssertEqual(state.step, .done)
+        XCTAssertEqual(state.panel.settings.hotkey, .optionSpace)
+        XCTAssertTrue(state.receipt.first?.contains("⌥") == true)
+    }
+
+    func testResumingImportsRestoresSources() {
+        localState.set(\.onboardingStep, OnboardingStep.bringYourStuff.rawValue)
+        let state = makeState(imports: [ImportSource(kind: .alfred, available: 12)])
+        XCTAssertEqual(state.importSources.map(\.available), [12])
+    }
+
     func testTryItCompletesOnlyWhenAResultRuns() {
         let state = makeState()
         state.completeTryIt()
@@ -113,13 +148,34 @@ final class OnboardingStateTests: XCTestCase {
         XCTAssertTrue(state.didLaunch)
     }
 
-    func testTryItLeadNamesARunningAppThatIsNotFoundOrFrontmost() {
-        let running = [(name: "Finder", bundleID: "com.apple.finder"), (name: "Xcode", bundleID: "com.apple.dt.Xcode"),
-            (name: "T3 Code (Nightly)", bundleID: "com.t3.nightly"),
-            (name: "Notes", bundleID: "com.apple.Notes")]
-        XCTAssertEqual(OnboardingState.suggestedLaunch(running: running, frontmost: "com.apple.dt.Xcode"),
-            .init(name: "Notes", prefix: "no"))
-        XCTAssertEqual(OnboardingState.suggestedLaunch(running: [], frontmost: nil), .init(name: "Safari", prefix: "sa"))
+    func testFirstActionOpensSearchWithNoRegistrationOrPermissions() {
+        let state = makeState()
+        let shell = RecordingShellPort()
+        var presentations = 0
+        shell.onEnsurePanelVisible = { presentations += 1 }
+        shell.onHotkeyChanged = { _ in XCTFail("Trying search should not change shortcuts") }
+        state.panel.shell = shell
+        defer { state.panel.shutdown() }
+        state.trySearch()
+        XCTAssertEqual(state.step, .shortcut)
+        XCTAssertTrue(state.panel.isPanelOpen)
+        XCTAssertEqual(state.panel.mode, .search)
+        XCTAssertEqual(state.panel.searchHint, OnboardingState.trialHint)
+        XCTAssertEqual(presentations, 1)
+        XCTAssertTrue(shell.requestedPermissions.isEmpty)
+        XCTAssertFalse(state.didLaunch)
+    }
+
+    func testTypingFromWelcomeStartsAFreshSearchAndPreservesInput() {
+        let state = makeState()
+        defer { state.panel.shutdown() }
+        state.panel.lastClosedAt = Date()
+        state.panel.session.query = "old"
+        state.trySearch(query: "maps")
+        XCTAssertEqual(state.panel.session.query, "maps")
+        XCTAssertFalse(state.panel.compactCollapsed)
+        state.trySearch(query: "ignored")
+        XCTAssertEqual(state.panel.session.query, "maps")
     }
 
     func testShortcutStepDoesNotMoveRivalsWithoutConsent() {
@@ -132,6 +188,9 @@ final class OnboardingStateTests: XCTestCase {
         XCTAssertEqual(state.commandSpaceHolders, ["Spotlight", "Raycast"])
         XCTAssertFalse(moved.value)
         XCTAssertFalse(state.didClaimCommandSpace)
+        XCTAssertTrue(state.shortcutConsequences.contains("Spotlight"))
+        XCTAssertTrue(state.shortcutConsequences.contains("Raycast"))
+        XCTAssertTrue(state.shortcutConsequences.contains("restart"))
         state.useOptionSpace()
         XCTAssertEqual(state.panel.settings.hotkey, .optionSpace)
         XCTAssertFalse(moved.value)
@@ -148,19 +207,22 @@ final class OnboardingStateTests: XCTestCase {
     }
 
     func testReceiptListsOnlyWhatHappened() {
-        let state = makeState(appleIntelligence: true)
+        let state = makeState()
         state.panel.settings.setHotkey(.commandSpace)
         state.go(to: .done)
-        XCTAssertEqual(state.receipt, ["⌘ Space is yours", "Apple Intelligence answers Tab"])
+        XCTAssertEqual(state.receipt, ["⌘Space opens Foundry"])
+        state.panel.settings.setLauncherHotkeyFailed(true)
+        XCTAssertEqual(state.receipt, ["Choose a shortcut in Settings"])
     }
 
     func testFinishRegistersLoginItemOnlyWhenTheRowIsOn() {
         var registered: [Bool] = []
         let on = makeState(loginItem: { registered.append($0) })
+        on.startsAtLogin = true
         on.finish()
         XCTAssertEqual(registered, [true])
         let off = makeState(loginItem: { registered.append($0) })
-        off.startsAtLogin = false
+        XCTAssertFalse(off.startsAtLogin)
         off.finish()
         XCTAssertEqual(registered, [true])
     }
@@ -216,6 +278,8 @@ final class OnboardingStateTests: XCTestCase {
     }
 
     func testSpotlightShortcutParsing() {
+        XCTAssertFalse(SpotlightShortcut.isEnabled(symbolicHotKeys: ["64": ["enabled": true, "value": ["parameters": [32, 49, 524288]]]]))
+        XCTAssertTrue(SpotlightShortcut.isEnabled(symbolicHotKeys: ["64": ["enabled": true, "value": ["parameters": [32, 49, 1048576]]]]))
         XCTAssertTrue(SpotlightShortcut.isEnabled(symbolicHotKeys: nil))
         XCTAssertTrue(SpotlightShortcut.isEnabled(symbolicHotKeys: ["64": ["enabled": true]]))
         XCTAssertFalse(SpotlightShortcut.isEnabled(symbolicHotKeys: ["64": ["enabled": false]]))

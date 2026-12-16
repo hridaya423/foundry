@@ -185,6 +185,64 @@ final class CommandRankingTests: XCTestCase {
         XCTAssertEqual(results.first?.id, "test.relevant")
     }
 
+    func testTitlePrefixesCompeteWithBuiltInAliasesAndRespectConfiguredAliases() async throws {
+        let configURL = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: configURL) }
+        let diagnostics = DiagnosticsService()
+        let config = ConfigService(diagnostics: diagnostics, url: configURL)
+        let registry = CommandRegistry(
+            providers: [
+                SystemCommandProvider(),
+                BuiltInCommandProvider(),
+                TestProvider(results: [command(id: "app.calendar", title: "Calendar"), command(id: "app.calc", title: "Calculator")])
+            ],
+            usageRanking: .scratch(diagnostics), diagnostics: diagnostics, configService: config
+        )
+        let results = await registry.fullResults(matching: "cal")
+        XCTAssertEqual(results.prefix(2).map(\.title), ["Calendar", "Calculator"])
+        let restart = await registry.fullResults(matching: "restart f")
+        XCTAssertEqual(restart.first?.title, "Restart Finder")
+        let file = await registry.fullResults(matching: "file")
+        XCTAssertEqual(file.first?.title, "File Shelf")
+
+        var preference = CommandPreference()
+        preference.aliases = ["calendar preferences"]
+        try config.updateCommandPreference(preference, for: "system.settings")
+        let customized = await registry.fullResults(matching: "cal")
+        XCTAssertEqual(customized.first?.id, "system.settings")
+    }
+
+    func testTyposPreferTheLeadingTitleWordOverIncidentalMentions() async {
+        let registry = CommandRegistry(
+            providers: [SystemCommandProvider(), BuiltInCommandProvider(), TestProvider(results: [command(id: "app.calendar", title: "Calendar")])],
+            usageRanking: .scratch(DiagnosticsService()), diagnostics: DiagnosticsService()
+        )
+        for query in ["calender", "calndar"] {
+            let results = await registry.fullResults(matching: query)
+            XCTAssertEqual(results.first?.title, "Calendar", query)
+        }
+        for query in ["clipbaord", "clipboad", "clipbord"] {
+            let results = await registry.fullResults(matching: query)
+            XCTAssertEqual(results.first?.title, "Clipboard History", query)
+        }
+    }
+
+    func testExactTitleAndWholeWordPrefixBeatShorterPartialMatches() async {
+        let registry = CommandRegistry(
+            providers: [TestProvider(results: [
+                command(id: "test.set", title: "Set", aliases: ["settings"]),
+                command(id: "test.setup", title: "Setup Tool", aliases: ["setup"]),
+                command(id: "test.note", title: "Note Taking Assistant"),
+                command(id: "test.notes", title: "Notes")
+            ])],
+            usageRanking: .scratch(DiagnosticsService()), diagnostics: DiagnosticsService()
+        )
+        let exact = await registry.fullResults(matching: "set")
+        XCTAssertEqual(exact.first?.id, "test.set")
+        let prefix = await registry.fullResults(matching: "note")
+        XCTAssertEqual(prefix.first?.id, "test.note")
+    }
+
     func testExplicitRouteBeatsLexicalCandidates() async {
         let registry = CommandRegistry(
             providers: [TestProvider(results: [

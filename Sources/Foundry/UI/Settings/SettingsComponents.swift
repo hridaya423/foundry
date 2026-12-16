@@ -296,11 +296,7 @@ final class ShortcutRecorderView: NSView {
 
 struct ActiveWidgetRow: View {
     let kind: WidgetKind
-    let isFirst: Bool
-    let isLast: Bool
-    let moveUp: () -> Void
-    let moveDown: () -> Void
-    let remove: () -> Void
+    let board: WidgetBoardState
 
     var body: some View {
         HStack(spacing: 10) {
@@ -308,14 +304,17 @@ struct ActiveWidgetRow: View {
                 .font(FoundryTheme.Glyph.sm)
                 .foregroundStyle(FoundryTheme.textSecondary)
                 .frame(width: 20)
-            SettingsLabel(title: kind.title, subtitle: kind.summary)
+            SettingsLabel(title: kind.title, subtitle: board.missingRequirement(for: kind) ?? kind.summary)
             Spacer()
+            WidgetReplacementMenu(kind: kind, board: board)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             HStack(spacing: 2) {
-                SettingsIconButton(symbol: "chevron.up", label: "Move \(kind.title) up", action: moveUp)
-                    .disabled(isFirst)
-                SettingsIconButton(symbol: "chevron.down", label: "Move \(kind.title) down", action: moveDown)
-                    .disabled(isLast)
-                SettingsIconButton(symbol: "minus", label: "Remove \(kind.title)", action: remove, tint: FoundryTheme.destructive)
+                SettingsIconButton(symbol: "chevron.up", label: "Move \(kind.title) up", action: { board.moveUp(kind) })
+                    .disabled(board.config.enabled.first == kind)
+                SettingsIconButton(symbol: "chevron.down", label: "Move \(kind.title) down", action: { board.moveDown(kind) })
+                    .disabled(board.config.enabled.last == kind)
+                SettingsIconButton(symbol: "minus", label: "Remove \(kind.title)", action: { board.remove(kind) }, tint: FoundryTheme.destructive)
             }
         }
         .padding(.horizontal, 12)

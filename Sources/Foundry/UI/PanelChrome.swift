@@ -2,53 +2,6 @@ import AppKit
 import SwiftUI
 import FoundryDomain
 
-struct FoundrySmoothedRectangle: InsettableShape {
-    var cornerRadius: CGFloat
-    var smoothing: CGFloat = 0.75
-    var insetAmount: CGFloat = 0
-
-    func inset(by amount: CGFloat) -> some InsettableShape {
-        var copy = self
-        copy.insetAmount += amount
-        return copy
-    }
-
-    func path(in rect: CGRect) -> Path {
-        let rect = rect.insetBy(dx: insetAmount, dy: insetAmount)
-        let radius = min(max(cornerRadius, 0), min(rect.width, rect.height) / 2)
-        guard radius > 0 else { return Path(rect) }
-
-        var path = Path()
-        let exponent = 2 + (min(max(smoothing, 0), 1) * 2.5)
-        let segments = 48
-
-        path.move(to: CGPoint(x: rect.minX + radius, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX - radius, y: rect.minY))
-        addSuperellipseCorner(to: &path, center: CGPoint(x: rect.maxX - radius, y: rect.minY + radius), startAngle: -.pi / 2, exponent: exponent,
-            radius: radius, segments: segments)
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - radius))
-        addSuperellipseCorner(to: &path, center: CGPoint(x: rect.maxX - radius, y: rect.maxY - radius), startAngle: 0, exponent: exponent,
-            radius: radius, segments: segments)
-        path.addLine(to: CGPoint(x: rect.minX + radius, y: rect.maxY))
-        addSuperellipseCorner(to: &path, center: CGPoint(x: rect.minX + radius, y: rect.maxY - radius), startAngle: .pi / 2, exponent: exponent,
-            radius: radius, segments: segments)
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + radius))
-        addSuperellipseCorner(to: &path, center: CGPoint(x: rect.minX + radius, y: rect.minY + radius), startAngle: .pi, exponent: exponent,
-            radius: radius, segments: segments)
-        path.closeSubpath()
-        return path
-    }
-
-    private func addSuperellipseCorner(to path: inout Path, center: CGPoint, startAngle: CGFloat, exponent: CGFloat, radius: CGFloat, segments: Int) {
-        for index in 1...segments {
-            let angle = startAngle + (CGFloat(index) / CGFloat(segments) * .pi / 2)
-            let x = copysign(pow(abs(cos(angle)), 2 / exponent), cos(angle)) * radius
-            let y = copysign(pow(abs(sin(angle)), 2 / exponent), sin(angle)) * radius
-            path.addLine(to: CGPoint(x: center.x + x, y: center.y + y))
-        }
-    }
-}
-
 struct ActionRow: View {
     let action: CommandAction
     let shortcut: String?
@@ -95,7 +48,7 @@ struct LauncherSearchField: NSViewRepresentable {
     let placeholder: String
     let onTab: () -> Void
     let onReturn: () -> Void
-    var onJump: (CommandPanelState.SelectionJump) -> Void = { _ in }
+    let onMove: (CommandPanelState.SelectionMove) -> Void
 
     func makeNSView(context: Context) -> LauncherSearchTextField {
         let field = LauncherSearchTextField()
@@ -105,6 +58,7 @@ struct LauncherSearchField: NSViewRepresentable {
         field.font = NSFont.systemFont(ofSize: LauncherSearchTextField.pointSize, weight: .regular)
         field.textColor = .labelColor
         field.placeholderString = placeholder
+        field.setAccessibilityLabel(String(localized: "Search"))
         field.cell?.usesSingleLineMode = true
         field.cell?.isScrollable = true
         field.delegate = context.coordinator
@@ -117,7 +71,7 @@ struct LauncherSearchField: NSViewRepresentable {
         if nsView.stringValue != text {
             nsView.stringValue = text
         }
-        nsView.placeholderString = placeholder
+        if nsView.placeholderString != placeholder { nsView.placeholderString = placeholder }
         nsView.toolTip = text.isEmpty ? nil : text
         nsView.onTab = onTab
         nsView.onReturn = onReturn
@@ -125,12 +79,12 @@ struct LauncherSearchField: NSViewRepresentable {
         context.coordinator.text = $text
         context.coordinator.onTab = onTab
         context.coordinator.onReturn = onReturn
-        context.coordinator.onJump = onJump
+        context.coordinator.onMove = onMove
     }
 
     func makeCoordinator() -> Coordinator {
         let coordinator = Coordinator(text: $text, onTab: onTab, onReturn: onReturn)
-        coordinator.onJump = onJump
+        coordinator.onMove = onMove
         return coordinator
     }
 
@@ -138,7 +92,7 @@ struct LauncherSearchField: NSViewRepresentable {
         var text: Binding<String>
         var onTab: (() -> Void)?
         var onReturn: (() -> Void)?
-        var onJump: ((CommandPanelState.SelectionJump) -> Void)?
+        var onMove: ((CommandPanelState.SelectionMove) -> Void)?
 
         init(text: Binding<String>, onTab: (() -> Void)? = nil, onReturn: (() -> Void)? = nil) {
             self.text = text
@@ -152,23 +106,30 @@ struct LauncherSearchField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
             switch commandSelector {
+            case #selector(NSResponder.moveDown(_:)):
+                onMove?(.down)
+                return true
+            case #selector(NSResponder.moveUp(_:)):
+                onMove?(.up)
+                return true
             case #selector(NSResponder.insertTab(_:)):
                 onTab?()
                 return true
             case #selector(NSResponder.insertBacktab(_:)):
                 return true
             case #selector(NSResponder.moveToBeginningOfDocument(_:)):
-                onJump?(.first)
+                onMove?(.first)
                 return true
             case #selector(NSResponder.moveToEndOfDocument(_:)):
-                onJump?(.last)
+                onMove?(.last)
                 return true
             case #selector(NSResponder.pageUp(_:)), #selector(NSResponder.scrollPageUp(_:)):
-                onJump?(.pageUp)
+                onMove?(.pageUp)
                 return true
             case #selector(NSResponder.pageDown(_:)), #selector(NSResponder.scrollPageDown(_:)):
-                onJump?(.pageDown)
+                onMove?(.pageDown)
                 return true
             case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
                 onReturn?()

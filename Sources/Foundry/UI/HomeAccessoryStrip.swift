@@ -11,82 +11,83 @@ struct HomeAccessoryStrip: View {
         }
     }
 
-    var board: WidgetBoardState
-    var agents: AgentMonitorState
-    var fileShelf: FileShelfState
-    var clipboard: ClipboardHistoryState
-    var onAgentOpen: (() -> Void)? = nil
-    var onShelfOpen: (() -> Void)? = nil
-    var compactMaximum = 4
-    var compactBackground = true
-    var compactHeight: CGFloat = 58
+    let state: CommandPanelState
+    let dismiss: () -> Void
+    private var board: WidgetBoardState { state.widgetBoard }
 
     var body: some View {
-        HStack(spacing: 0) {
-            if fileShelf.files.isEmpty == false {
-                CompactFileShelfWidget(shelf: fileShelf, open: onShelfOpen)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity)
-
-                if displayedWidgets.isEmpty == false {
-                    compactDivider
+        let widgets = state.visibleWidgets
+        VStack(spacing: FoundryTheme.Strip.gap) {
+            if !widgets.isEmpty {
+                HStack(spacing: FoundryTheme.Strip.gap) {
+                    ForEach(widgets) { kind in
+                        Button {
+                            open(kind)
+                        } label: {
+                            widget(for: kind)
+                        }
+                        .help(kind.openLabel)
+                        .accessibilityHint(kind.openLabel)
+                        .contextMenu {
+                            Button(kind.openLabel) { open(kind) }
+                            Divider()
+                            WidgetReplacementMenu(kind: kind, board: board) { state.presentSettings(.widgets) }
+                            Button("Edit Widgets…") { state.presentSettings(.widgets) }
+                            Button("Remove Widget") { board.remove(kind) }
+                        }
+                    }
                 }
+                .buttonStyle(WidgetButtonStyle())
+                .frame(height: FoundryTheme.Panel.widgetHeight)
             }
-
-            ForEach(Array(displayedWidgets.enumerated()), id: \.element.id) { index, kind in
-                compactWidget(for: kind)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity)
-
-                if index < displayedWidgets.count - 1 {
-                    compactDivider
-                }
+            if !state.fileShelf.files.isEmpty {
+                HomeFileShelf(shelf: state.fileShelf, open: state.router.openFileShelf)
             }
         }
-        .padding(.vertical, 3)
-        .frame(height: compactHeight + 6)
-        .background {
-            if compactBackground {
-                RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous)
-                    .fill(FoundryTheme.fillSubtle)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Home accessories")
+        .accessibilityLabel("Home widgets")
     }
 
-    private var displayedWidgets: [WidgetKind] {
-        let availableSlots = max(compactMaximum - (fileShelf.files.isEmpty ? 0 : 1), 0)
-        return board.homeWidgets
-            .filter { $0 != .agents || agents.sessions.isEmpty == false }
-            .prefix(availableSlots)
-            .map { $0 }
-    }
-
-    private var compactDivider: some View {
-        Rectangle()
-            .fill(FoundryTheme.fillTint)
-            .frame(width: 1, height: 28)
-            .accessibilityHidden(true)
+    private func open(_ kind: WidgetKind) {
+        let url: URL?
+        switch kind {
+        case .agents: return state.router.openAgents()
+        case .clipboard: return state.router.openClipboardHistory()
+        case .downloads: url = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        case .disk, .diskUsage: url = URL(fileURLWithPath: "/")
+        case .battery: url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")
+        case .network: url = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension")
+        case .calendar, .date: url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal")
+        case .clock: url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.clock")
+        case .weather: url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.weather")
+        case .stock: url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.stocks")
+        case .system, .cpu, .memory, .loadAverage, .uptime, .thermal:
+            url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor")
+        }
+        guard let url, NSWorkspace.shared.open(url) else {
+            state.showActionFeedback(.failure(String(localized: "Couldn’t open \(String(localized: kind.title))")))
+            return
+        }
+        dismiss()
     }
 
     @ViewBuilder
-    private func compactWidget(for kind: WidgetKind) -> some View {
+    private func widget(for kind: WidgetKind) -> some View {
         switch kind {
         case .agents:
-            AgentWidget(agents: agents, onOpen: onAgentOpen)
+            if let session = state.agents.visibleSessions.first {
+                AgentWidgetRow(session: session, additionalCount: state.agents.hiddenCount)
+            }
         case .calendar, .date:
-            CompactDateWidget()
+            CompactDateWidget(showsWeek: kind == .calendar)
         case .clock:
             ClockWidget()
         case .system:
             SystemWidget(metrics: board.metrics)
         case .battery:
-            StatWidget(symbol: board.metrics.batterySymbol, title: "Battery", value: board.metrics.batteryDisplay,
-                caption: board.metrics.batteryStateLabel, tint: board.metrics.batteryTint)
-        case .disk:
-            StatWidget(symbol: "internaldrive", title: "Storage", value: board.metrics.diskDisplay, caption: "free")
+            BatteryWidget(metrics: board.metrics)
+        case .disk, .diskUsage:
+            StorageWidget(metrics: board.metrics, showsUsed: kind == .diskUsage)
         case .uptime:
             StatWidget(symbol: "clock.arrow.circlepath", title: "Uptime", value: board.metrics.uptimeDisplay, caption: "since boot")
         case .thermal:
@@ -100,191 +101,176 @@ struct HomeAccessoryStrip: View {
         case .memory:
             StatWidget(symbol: "memorychip", title: "Memory", value: board.metrics.memoryDisplay, caption: "\(board.metrics.memoryUsedDisplay) used")
         case .loadAverage:
-            StatWidget(symbol: "waveform.path.ecg", title: "Unix Load", value: board.metrics.loadAverageDisplay, caption: "1 min avg")
-        case .diskUsage:
-            StatWidget(symbol: "chart.pie", title: "Disk", value: board.metrics.diskUsedDisplay, caption: "used · \(board.metrics.diskDisplay) free")
+            StatWidget(symbol: "waveform.path.ecg", title: "Load average", value: board.metrics.loadAverageDisplay, caption: "1 min avg")
         case .network:
-            StatWidget(symbol: "network", title: "Network", value: board.metrics.localIPAddressDisplay, caption: "local IP")
+            VStack(spacing: 3) {
+                Text(board.metrics.localIPAddressDisplay)
+                    .font(FoundryTheme.Strip.value)
+                    .minimumScaleFactor(0.8)
+                Label("Network", systemImage: "network")
+                    .font(FoundryTheme.Strip.detail)
+                    .foregroundStyle(FoundryTheme.textSecondary)
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
         case .clipboard:
-            let summary = Self.clipboardSummary(clipboard.items.max { $0.createdAt < $1.createdAt })
+            let summary = Self.clipboardSummary(state.clipboardHistory.items.max { $0.createdAt < $1.createdAt })
             StatWidget(symbol: "doc.on.clipboard", title: "Clipboard", value: summary.value, caption: summary.caption)
         case .downloads:
-            StatWidget(symbol: "arrow.down.circle", title: "Downloads", value: "\(board.downloads.count) files",
-                caption: board.downloads.newestName ?? "Downloads")
+            let count = board.downloads.count
+            let value = count == 1 ? String(localized: "1 file") : String(localized: "\(count) files")
+            StatWidget(symbol: "arrow.down.circle", title: "Downloads", value: value, caption: board.downloads.newestName ?? "")
         }
     }
 }
 
-private struct CompactFileShelfWidget: View {
-    var shelf: FileShelfState
-    let open: (() -> Void)?
+struct WidgetReplacementMenu: View {
+    let kind: WidgetKind
+    let board: WidgetBoardState
+    var configure: (() -> Void)?
 
     var body: some View {
-        Button {
-            open?()
-        } label: {
-            HStack(spacing: 8) {
-                ZStack(alignment: .bottomTrailing) {
-                    ShelfIconStack(files: Array(shelf.files.prefix(3)))
-                        .scaleEffect(0.76, anchor: .leading)
-                        .frame(width: 58, height: 38, alignment: .leading)
-
-                    if shelf.files.count > 3 {
-                        Text("+\(shelf.files.count - 3)")
-                            .font(FoundryTheme.Strip.mono(10, weight: .semibold))
-                            .foregroundStyle(FoundryTheme.textOnDarkSurface)
-                            .padding(.horizontal, 4)
-                            .frame(height: FoundryTheme.Control.glyph)
-                            .background(FoundryTheme.scrimStrong)
-                            .clipShape(Capsule())
+        Menu("Replace") {
+            let choices = board.choices(replacing: kind)
+            ForEach(WidgetCategory.allCases, id: \.self) { category in
+                Section {
+                    ForEach(choices.filter { $0.category == category }) { replacement in
+                        Button {
+                            board.replace(kind, with: replacement)
+                            if board.missingRequirement(for: replacement) != nil { configure?() }
+                        } label: {
+                            Label { Text(replacement.title) } icon: { Image(systemName: replacement.symbol) }
+                        }
                     }
+                } header: {
+                    Text(category.title)
                 }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("File Shelf")
-                        .font(FoundryTheme.Strip.text(11, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textPrimary)
-                        .lineLimit(1)
-                    Text(shelf.compactSummary)
-                        .font(FoundryTheme.Strip.text(10, weight: .medium))
-                        .foregroundStyle(shelf.isRemovingBackground ? FoundryTheme.accent : FoundryTheme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Image(systemName: "chevron.right")
-                    .font(FoundryTheme.glyph(9, weight: .bold))
-                    .foregroundStyle(FoundryTheme.textQuaternary)
             }
-            .padding(.horizontal, 0)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(PressableButtonStyle())
-        .accessibilityLabel("File Shelf")
-        .accessibilityValue(shelf.compactSummary)
-        .accessibilityHint("Open waiting files")
+        .accessibilityLabel("Replace \(kind.title)")
     }
 }
 
-private enum WidgetChrome {
-    static let glyphRadius: CGFloat = 7
+private extension WidgetKind {
+    var openLabel: LocalizedStringKey {
+        switch self {
+        case .agents: "Open Agents"
+        case .clipboard: "Open Clipboard History"
+        case .downloads: "Open Downloads in Finder"
+        case .disk, .diskUsage: "Open disk in Finder"
+        case .battery: "Open Battery settings"
+        case .network: "Open Network settings"
+        case .calendar, .date: "Open Calendar"
+        case .clock: "Open Clock"
+        case .weather: "Open Weather"
+        case .stock: "Open Stocks"
+        case .system, .cpu, .memory, .loadAverage, .uptime, .thermal: "Open Activity Monitor"
+        }
+    }
+}
+
+struct WidgetSurface: View {
+    @Environment(\.foundryIncreaseContrast) private var increaseContrast
+    var highlighted = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous)
+        shape.fill(FoundryTheme.Strip.wash)
+            .overlay(shape.fill(highlighted ? FoundryTheme.fillHover : .clear))
+            .overlay(shape.strokeBorder(FoundryTheme.Strip.edge, lineWidth: FoundryTheme.hairline))
+            .overlay(shape.strokeBorder(increaseContrast ? FoundryTheme.stroke : .clear, lineWidth: FoundryTheme.hairline))
+    }
+}
+
+private struct WidgetButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, FoundryTheme.Strip.inset)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .background(WidgetSurface(highlighted: hovering || configuration.isPressed))
+            .contentShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous))
+            .scaleEffect(configuration.isPressed && !reduceMotion ? FoundryTheme.Motion.enterScale : 1)
+            .animation(reduceMotion ? nil : FoundryTheme.Motion.press, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : FoundryTheme.Motion.hover, value: hovering)
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct WidgetReadout<Icon: View>: View {
+    let value: String
+    let detail: String
+    var shortDetail: String?
+    var detailColor = FoundryTheme.textSecondary
+    @ViewBuilder var icon: Icon
+
+    var body: some View {
+        HStack(spacing: FoundryTheme.Spacing.sm) {
+            icon
+                .frame(width: FoundryTheme.Strip.symbolSize, height: FoundryTheme.Strip.symbolSize)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(value)
+                    .font(FoundryTheme.Strip.value)
+                    .foregroundStyle(FoundryTheme.textPrimary)
+                    .minimumScaleFactor(0.8)
+                ViewThatFits(in: .horizontal) {
+                    Text(detail)
+                    if let shortDetail { Text(shortDetail) }
+                }
+                .font(FoundryTheme.Strip.detail)
+                .foregroundStyle(detailColor)
+                .minimumScaleFactor(0.9)
+            }
+            .lineLimit(1)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: 146)
+        .accessibilityElement(children: .combine)
+    }
 }
 
 private struct StatWidget: View {
     let symbol: String
-    let title: String
+    let title: LocalizedStringResource
     let value: String
     let caption: String
-    var tint: Color = FoundryTheme.textSecondary
+    var tint: Color = FoundryTheme.textPrimary
 
     var body: some View {
-        HStack(spacing: 8) {
+        WidgetReadout(value: value, detail: String(localized: title)) {
             Image(systemName: symbol)
-                .font(FoundryTheme.glyph(14, weight: .semibold))
+                .font(FoundryTheme.Glyph.lg)
                 .foregroundStyle(tint)
-                .frame(width: 24, height: 24)
-                .background(tint.opacity(FoundryTheme.Alpha.tint))
-                .clipShape(RoundedRectangle(cornerRadius: WidgetChrome.glyphRadius, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(value)
-                    .font(FoundryTheme.Strip.text(12, weight: .semibold))
-                    .foregroundStyle(FoundryTheme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.55)
-
-                Text(title)
-                    .font(FoundryTheme.Strip.text(11, weight: .semibold))
-                    .foregroundStyle(FoundryTheme.textQuaternary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 0)
         }
-        .frame(maxHeight: .infinity)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityValue("\(value), \(caption)")
-    }
-}
-
-private struct AgentWidget: View {
-    var agents: AgentMonitorState
-    var onOpen: (() -> Void)?
-
-    var body: some View {
-        compactContent
-    }
-
-    @ViewBuilder
-    private var compactContent: some View {
-        if let session = agents.visibleSessions.first {
-            AgentWidgetRow(session: session, additionalCount: agents.hiddenCount) {
-                if let onOpen {
-                    onOpen()
-                } else {
-                    agents.open(session)
-                }
-            }
-        }
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(caption.isEmpty ? value : "\(value), \(caption)")
     }
 }
 
 private struct AgentWidgetRow: View {
     let session: AgentSessionCard
     var additionalCount = 0
-    let open: () -> Void
-
-    @State private var isHovering = false
 
     var body: some View {
-        Button(action: open) {
-            HStack(spacing: 7) {
-                AgentProviderBadge(provider: session.provider)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(session.title)
-                        .font(FoundryTheme.Strip.text(11, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Text(statusLabel)
-                        .font(FoundryTheme.Strip.text(10, weight: .medium))
-                        .foregroundStyle(statusColor)
-                        .lineLimit(1)
+        WidgetReadout(value: session.title, detail: statusLabel, detailColor: session.status.color) {
+            AgentProviderIcon(provider: session.provider, size: 34)
+                .overlay(alignment: .bottomTrailing) {
+                    if additionalCount > 0 {
+                        Text("+\(additionalCount)")
+                            .font(FoundryTheme.micro)
+                            .foregroundStyle(FoundryTheme.textOnDarkSurface)
+                            .padding(.horizontal, 4)
+                            .background(FoundryTheme.scrimStrong, in: Capsule())
+                            .fixedSize()
+                            .offset(x: 5, y: 3)
+                    }
                 }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-                if additionalCount > 0 {
-                    Text("+\(additionalCount)")
-                        .font(FoundryTheme.Strip.text(11, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textSecondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(FoundryTheme.fillTint)
-                        .clipShape(Capsule())
-                        .fixedSize()
-                }
-
-                Image(systemName: "arrow.up.right")
-                    .font(FoundryTheme.glyph(8, weight: .bold))
-                    .foregroundStyle(FoundryTheme.textTertiary)
-                    .opacity(isHovering ? FoundryTheme.Alpha.faint : FoundryTheme.Alpha.half)
-                    .frame(width: 16)
-            }
-            .padding(.horizontal, 0)
-            .frame(height: FoundryTheme.Control.field)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .accessibilityElement(children: .combine)
         .accessibilityLabel(session.title)
         .accessibilityValue(statusLabel)
-        .accessibilityHint("Open agent session")
     }
 
     private var statusLabel: String {
@@ -305,63 +291,96 @@ private struct AgentWidgetRow: View {
         guard let updatedAt = session.updatedAt else { return label }
         return "\(label) · \(RelativeDateTimeFormatter.abbreviated.localizedString(for: updatedAt, relativeTo: Date()))"
     }
-
-
-    private var statusColor: Color { session.status.color }
 }
 
-private struct AgentProviderBadge: View {
-    let provider: AgentProviderKind
-
-    var body: some View {
-        AgentProviderIcon(provider: provider, size: 23)
-            .frame(width: 23, height: 23)
-            .background(FoundryTheme.fillHover)
-            .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.control, style: .continuous))
-    }
-}
-
-private struct SystemWidget: View {
+struct SystemWidget: View {
     let metrics: SystemMetrics
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            meter(symbol: "cpu", label: "CPU", value: metrics.cpuPercent, display: metrics.cpuDisplay)
-            meter(symbol: "memorychip", label: "RAM", value: metrics.memoryPercent, display: metrics.memoryDisplay)
+        VStack(spacing: 5) {
+            meter("CPU", value: metrics.cpuPercent, display: metrics.cpuDisplay, color: FoundryTheme.meterCPU)
+            meter("RAM", value: metrics.memoryPercent, display: metrics.memoryDisplay, color: FoundryTheme.meterRAM)
         }
-        .frame(maxHeight: .infinity, alignment: .center)
+        .lineLimit(1)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("System load")
         .accessibilityValue("CPU \(metrics.cpuDisplay), memory \(metrics.memoryDisplay)")
     }
 
-    private func meter(symbol: String, label: String, value: Double, display: String) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: symbol)
-                .font(FoundryTheme.glyph(11, weight: .semibold))
-                .foregroundStyle(FoundryTheme.textSecondary)
-                .frame(width: 15)
-
+    private func meter(_ label: LocalizedStringKey, value: Double, display: String, color: Color) -> some View {
+        HStack(spacing: 8) {
             Text(label)
-                .font(FoundryTheme.Strip.text(10, weight: .semibold))
-                .foregroundStyle(FoundryTheme.textQuaternary)
-                .frame(width: 25, alignment: .leading)
+                .font(FoundryTheme.micro)
+                .foregroundStyle(FoundryTheme.textSecondary)
+                .frame(width: 26, alignment: .leading)
 
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(FoundryTheme.fillTint)
-                    Capsule()
-                        .fill(FoundryTheme.textTertiary)
-                        .frame(width: max(4, geometry.size.width * min(max(value / 100, 0), 1)))
+            Canvas { context, size in
+                let count = max(1, Int((size.width + 2) / 6))
+                let step = (size.width + 2) / CGFloat(count)
+                let filled = Int((Double(count) * value / 100).rounded())
+                for index in 0..<count {
+                    let start = (step * CGFloat(index)).rounded()
+                    let end = (step * CGFloat(index + 1)).rounded()
+                    let rect = CGRect(x: start, y: 0, width: max(1, end - start - 2), height: size.height)
+                    context.fill(Path(roundedRect: rect, cornerRadius: step / 3),
+                        with: .color(index < filled ? color : FoundryTheme.fillEmphasis))
                 }
             }
-            .frame(height: FoundryTheme.Control.track)
+            .frame(height: FoundryTheme.Panel.meterHeight)
 
-            Text(display)
-                .font(FoundryTheme.Strip.mono(10, weight: .semibold))
-                .foregroundStyle(FoundryTheme.textSecondary)
-                .frame(width: 36, alignment: .trailing)
+            Text("100%")
+                .hidden()
+                .overlay(alignment: .trailing) { Text(display) }
+                .font(FoundryTheme.body.monospacedDigit())
+                .foregroundStyle(FoundryTheme.textPrimary)
+                .fixedSize()
         }
+    }
+}
+
+private struct GaugeIcon: View {
+    let symbol: String
+    let fraction: Double
+    let tint: Color
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(FoundryTheme.fillEmphasis, lineWidth: 3)
+            Circle().trim(from: 0, to: min(max(fraction, 0), 1))
+                .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Image(systemName: symbol)
+                .font(FoundryTheme.glyph(15, weight: .medium))
+                .foregroundStyle(FoundryTheme.textPrimary)
+        }
+        .padding(2)
+    }
+}
+
+private struct StorageWidget: View {
+    let metrics: SystemMetrics
+    let showsUsed: Bool
+
+    var body: some View {
+        let total = metrics.diskTotalBytes
+        let free = total > 0 ? Double(metrics.diskFreeBytes) / Double(total) : 0
+        let detail = showsUsed ? String(localized: "Disk used") : String(localized: "Free space")
+        WidgetReadout(value: showsUsed ? metrics.diskUsedDisplay : metrics.diskDisplay, detail: detail) {
+            GaugeIcon(symbol: "internaldrive", fraction: showsUsed && total > 0 ? 1 - free : free, tint: FoundryTheme.accent)
+        }
+    }
+}
+
+private struct BatteryWidget: View {
+    let metrics: SystemMetrics
+
+    var body: some View {
+        let charge = metrics.batteryPercent ?? 0
+        WidgetReadout(value: metrics.batteryDisplay, detail: metrics.batteryStateLabel) {
+            GaugeIcon(symbol: metrics.batterySymbol, fraction: Double(charge) / 100, tint: charge > 20 ? FoundryTheme.success : metrics.batteryTint)
+        }
+        .accessibilityLabel("Battery")
+        .accessibilityValue("\(metrics.batteryDisplay), \(metrics.batteryStateLabel)")
     }
 }
 
@@ -372,38 +391,15 @@ private struct WeatherWidget: View {
     let isStale: Bool
 
     var body: some View {
-        HStack(spacing: 8) {
+        let status = isLoading ? String(localized: "Loading") : String(localized: "Unavailable")
+        let condition = isStale ? String(localized: "Offline · last known") : snapshot?.condition
+        WidgetReadout(value: snapshot.map { "\(Int($0.temperature.rounded()))°" } ?? status, detail: condition ?? city) {
             Image(systemName: snapshot?.symbol ?? "cloud")
-                .font(FoundryTheme.glyph(18, weight: .medium))
-                .foregroundStyle(FoundryTheme.textPrimary)
-                .frame(width: 27)
-
-            VStack(alignment: .leading, spacing: 1) {
-                if let snapshot {
-                    Text("\(Int(snapshot.temperature.rounded()))°")
-                        .font(FoundryTheme.Strip.text(16, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textPrimary)
-                    Text(isStale ? "Offline · last known" : snapshot.condition)
-                        .font(FoundryTheme.Strip.text(10, weight: .regular))
-                        .foregroundStyle(FoundryTheme.textTertiary)
-                        .lineLimit(1)
-                } else {
-                    Text(isLoading ? "Loading" : city.isEmpty ? "Set city" : "Unavailable")
-                        .font(FoundryTheme.Strip.text(12, weight: .medium))
-                        .foregroundStyle(FoundryTheme.textSecondary)
-                    Text(city.isEmpty ? "Widget settings" : city)
-                        .font(FoundryTheme.Strip.text(10, weight: .regular))
-                        .foregroundStyle(FoundryTheme.textTertiary)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: 0)
+                .font(FoundryTheme.Glyph.lg)
+                .symbolRenderingMode(.multicolor)
         }
-        .frame(maxHeight: .infinity)
-        .accessibilityElement(children: .combine)
         .accessibilityLabel("Weather")
-        .accessibilityValue(snapshot.map { "\(Int($0.temperature.rounded())) degrees, \($0.condition)" } ?? (city.isEmpty ? "Not configured" : city))
+        .accessibilityValue(snapshot.map { "\(Int($0.temperature.rounded())) degrees, \($0.condition)" } ?? status)
     }
 }
 
@@ -413,116 +409,151 @@ private struct StockWidget: View {
     let isLoading: Bool
     let isStale: Bool
 
-    private var changeColor: Color {
-        guard let snapshot else { return FoundryTheme.textTertiary }
-        return snapshot.changePercent >= 0 ? FoundryTheme.success : FoundryTheme.destructive
-    }
-
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "chart.line.uptrend.xyaxis")
-                .font(FoundryTheme.glyph(15, weight: .medium))
-                .foregroundStyle(changeColor)
-                .frame(width: 25)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(snapshot?.symbol ?? symbol)
-                    .font(FoundryTheme.Strip.text(12, weight: .semibold))
-                    .foregroundStyle(FoundryTheme.textPrimary)
-                if let snapshot {
-                    Text("\(String(format: "%.2f", snapshot.price)) \(isStale ? "· offline" : snapshot.currency)")
-                        .font(FoundryTheme.Strip.text(10, weight: .regular))
-                        .foregroundStyle(FoundryTheme.textTertiary)
-                } else {
-                    Text(isLoading ? "Loading" : symbol.isEmpty ? "Set symbol" : "Unavailable")
-                        .font(FoundryTheme.Strip.text(10, weight: .regular))
-                        .foregroundStyle(FoundryTheme.textTertiary)
+        let status = isLoading ? String(localized: "Loading") : String(localized: "Unavailable")
+        let change = snapshot.map { String(format: "%+.1f%%", $0.changePercent) }
+        let quote = snapshot.map { String(format: "%.2f", $0.price) + " " + (isStale ? String(localized: "offline") : $0.currency) }
+        let gain = (snapshot?.changePercent ?? 0) >= 0
+        WidgetReadout(value: snapshot?.symbol ?? symbol, detail: quote ?? status) {
+            VStack(spacing: 3) {
+                Image(systemName: gain ? "chart.line.uptrend.xyaxis" : "chart.line.downtrend.xyaxis")
+                    .font(FoundryTheme.Glyph.md)
+                if let change {
+                    Text(change)
+                        .font(FoundryTheme.micro.monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
             }
-
-            Spacer(minLength: 0)
-
-            if let snapshot {
-                Text(String(format: "%+.1f%%", snapshot.changePercent))
-                    .font(FoundryTheme.Strip.mono(10, weight: .semibold))
-                    .foregroundStyle(changeColor)
-            }
+            .foregroundStyle(snapshot == nil ? FoundryTheme.textSecondary : gain ? FoundryTheme.success : FoundryTheme.destructive)
         }
-        .frame(maxHeight: .infinity)
-        .accessibilityElement(children: .combine)
         .accessibilityLabel("Stock")
-        .accessibilityValue(
-            snapshot.map { "\($0.symbol), \(String(format: "%.2f", $0.price)), \(String(format: "%+.1f", $0.changePercent)) percent" } ?? (
-                symbol.isEmpty ? "Not configured" : symbol))
+        .accessibilityValue([snapshot?.symbol ?? symbol, quote ?? status, change].compactMap { $0 }.joined(separator: ", "))
     }
 }
 
 private struct CompactDateWidget: View {
+    let showsWeek: Bool
+
     var body: some View {
         TimelineView(.everyMinute) { context in
-            HStack(spacing: 8) {
-                Image(systemName: "calendar")
-                    .font(FoundryTheme.glyph(14, weight: .semibold))
-                    .foregroundStyle(FoundryTheme.textSecondary)
-                    .frame(width: 23, height: 23)
-                    .background(FoundryTheme.fillTint)
-                    .clipShape(RoundedRectangle(cornerRadius: WidgetChrome.glyphRadius, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(context.date.formatted(.dateTime.day()))
-                        .font(FoundryTheme.Strip.text(18, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textPrimary)
-                        .monospacedDigit()
-                    Text(context.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated)))
-                        .font(FoundryTheme.Strip.text(11, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textSecondary)
-                        .lineLimit(1)
+            let date = context.date
+            ViewThatFits(in: .horizontal) {
+                if showsWeek {
+                    HStack(spacing: FoundryTheme.Spacing.lg) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(date.formatted(.dateTime.weekday(.wide))).font(FoundryTheme.Strip.value)
+                            Text(date.formatted(.dateTime.day().month(.wide)))
+                                .font(FoundryTheme.Strip.detail)
+                                .foregroundStyle(FoundryTheme.textSecondary)
+                        }
+                        week(date)
+                    }
+                    .fixedSize()
+                    week(date)
                 }
-
-                Spacer(minLength: 0)
+                WidgetReadout(value: date.formatted(.dateTime.weekday(.wide)), detail: date.formatted(.dateTime.month(.wide).year())) {
+                    calendarPage(date)
+                }
             }
-            .frame(maxHeight: .infinity)
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel("Date")
-            .accessibilityValue(context.date.formatted(date: .complete, time: .omitted))
+            .accessibilityValue(date.formatted(date: .complete, time: .omitted))
         }
+    }
+
+    private func calendarPage(_ date: Date) -> some View {
+        let page = RoundedRectangle(cornerRadius: FoundryTheme.Radius.control, style: .continuous)
+        return VStack(spacing: 0) {
+            Rectangle().fill(FoundryTheme.Strip.cap)
+                .frame(height: FoundryTheme.Strip.calendarCapHeight)
+                .overlay {
+                    HStack(spacing: FoundryTheme.Spacing.sm) {
+                        ForEach(0..<2, id: \.self) { _ in
+                            Circle().fill(FoundryTheme.Brand.accentSide)
+                                .frame(width: 3, height: 3)
+                        }
+                    }
+                }
+            Text(date.formatted(.dateTime.day()))
+                .font(FoundryTheme.Strip.dateNumber)
+                .foregroundStyle(FoundryTheme.Brand.ink)
+                .frame(maxHeight: .infinity)
+        }
+        .frame(width: 36, height: 38)
+        .background(FoundryTheme.Strip.face)
+        .clipShape(page)
+        .overlay(page.strokeBorder(FoundryTheme.Brand.chalkEdge, lineWidth: FoundryTheme.hairline))
+        .shadow(color: FoundryTheme.scrim, radius: 2, y: 1)
+    }
+
+    private func week(_ date: Date) -> some View {
+        let calendar = Calendar.autoupdatingCurrent
+        let start = calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
+        return HStack(spacing: 0) {
+            ForEach(0..<7, id: \.self) { index in
+                let day = calendar.date(byAdding: .day, value: index, to: start) ?? date
+                let today = calendar.isDate(date, inSameDayAs: day)
+                VStack(spacing: 5) {
+                    Text(day.formatted(.dateTime.weekday(.narrow)))
+                        .font(FoundryTheme.caption)
+                        .foregroundStyle(FoundryTheme.textSecondary)
+                    Text(day.formatted(.dateTime.day()))
+                        .font(FoundryTheme.body.monospacedDigit())
+                        .foregroundStyle(today ? FoundryTheme.Brand.ink : FoundryTheme.textPrimary)
+                        .frame(width: 23, height: 23)
+                        .background(today ? FoundryTheme.calendarToday : .clear, in: Circle())
+                }
+                .frame(width: 27)
+            }
+        }
+        .fixedSize()
     }
 }
 
 private struct ClockWidget: View {
     var body: some View {
         TimelineView(.everyMinute) { context in
-            HStack(spacing: 8) {
-                Image(systemName: "clock")
-                    .font(FoundryTheme.glyph(14, weight: .semibold))
-                    .foregroundStyle(FoundryTheme.textSecondary)
-                    .frame(width: 23, height: 23)
-                    .background(FoundryTheme.fillTint)
-                    .clipShape(RoundedRectangle(cornerRadius: WidgetChrome.glyphRadius, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(Self.time.string(from: context.date))
-                        .font(FoundryTheme.Strip.mono(12, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textPrimary)
-                    Text(TimeZone.current.localizedName(for: .shortStandard, locale: .current) ?? TimeZone.current.identifier)
-                        .font(FoundryTheme.Strip.text(11, weight: .semibold))
-                        .foregroundStyle(FoundryTheme.textQuaternary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
+            let date = context.date
+            WidgetReadout(value: date.formatted(date: .omitted, time: .shortened), detail: zoneLabel(date),
+                          shortDetail: TimeZone.autoupdatingCurrent.abbreviation(for: date)) {
+                dial(date)
+                    .background(FoundryTheme.Strip.face, in: Circle())
+                    .shadow(color: FoundryTheme.scrim, radius: 2, y: 1)
             }
-            .frame(maxHeight: .infinity)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Clock")
-            .accessibilityValue(Self.time.string(from: context.date))
         }
     }
 
-    private static let time: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
-        return formatter
-    }()
+    private func zoneLabel(_ date: Date) -> String {
+        let zone = TimeZone.autoupdatingCurrent
+        let abbreviation = zone.abbreviation(for: date) ?? zone.identifier
+        guard zone.identifier.contains("/"), !zone.identifier.hasPrefix("Etc/"),
+              let place = zone.identifier.split(separator: "/").last else { return abbreviation }
+        let city = place.replacingOccurrences(of: "_", with: " ")
+        return "\(city) · \(abbreviation)"
+    }
+
+    private func dial(_ date: Date) -> some View {
+        let time = Calendar.autoupdatingCurrent.dateComponents([.hour, .minute], from: date)
+        let minutes = Double(time.minute ?? 0)
+        let hours = Double(time.hour ?? 0)
+        return Canvas { context, size in
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            func mark(_ angle: Double, from: CGFloat, to: CGFloat, width: CGFloat, color: Color) {
+                var copy = context
+                copy.rotate(by: .degrees(angle))
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: -from))
+                path.addLine(to: CGPoint(x: 0, y: -to))
+                copy.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
+            }
+            for tick in 0..<12 {
+                let cardinal = tick.isMultiple(of: 3)
+                mark(Double(tick * 30), from: cardinal ? 14 : 16, to: 17, width: cardinal ? 1.6 : 1, color: FoundryTheme.Brand.legend)
+            }
+            mark(hours * 30 + minutes / 2, from: 0, to: 9, width: 2.5, color: FoundryTheme.Brand.ink)
+            mark(minutes * 6, from: -3, to: 14, width: 1.7, color: FoundryTheme.Brand.accentDeep)
+            context.fill(Path(ellipseIn: CGRect(x: -2, y: -2, width: 4, height: 4)), with: .color(FoundryTheme.Brand.ink))
+        }
+    }
 }

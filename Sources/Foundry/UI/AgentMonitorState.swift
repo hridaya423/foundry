@@ -71,9 +71,9 @@ final class AgentMonitorState {
     }
 
     func start() {
+        guard pollingTask == nil else { return }
         startSocket()
         refresh()
-        guard pollingTask == nil else { return }
         pollingTask = Task { @MainActor [weak self] in
             while Task.isCancelled == false {
                 do {

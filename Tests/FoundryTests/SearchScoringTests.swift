@@ -3,6 +3,29 @@ import XCTest
 import FoundryDomain
 
 final class SearchScoringTests: XCTestCase {
+    func testFieldPrecedenceAndBestMatchWithinEachField() {
+        let aliases = SearchScoring.match(query: "set", title: "Tools", aliases: ["settings", "setup"])
+        XCTAssertEqual(aliases?.tier, .aliasPrefix)
+        XCTAssertEqual(aliases?.candidateLength, 5)
+        let exact = SearchScoring.match(query: "set", title: "Set", aliases: ["settings", "setup"])
+        XCTAssertEqual(exact?.tier, .titleExact)
+        XCTAssertTrue(SearchScoring.isBetter(exact!, than: aliases!))
+        XCTAssertEqual(SearchScoring.match(query: "set", title: "Set", aliases: ["setup", "set"])?.tier, .aliasExact)
+
+        let title = SearchScoring.match(query: "kbrd", title: "Keyboard", subtitle: "kbrd", keywords: [], aliases: [])
+        XCTAssertEqual(title?.tier, .titleFuzzy)
+        let keyword = SearchScoring.match(query: "set", title: "Tools", subtitle: nil, keywords: ["settings", "set"], aliases: [])
+        XCTAssertEqual(keyword?.kind, .exact)
+    }
+
+    func testNormalizationKeepsPunctuationAndDiacriticsEquivalent() {
+        XCTAssertEqual(SearchScoring.normalize("  WI-FI__2.0! "), "wi fi 2 0")
+        XCTAssertEqual(SearchScoring.normalize("  WÍ-FÍ__2.0! "), "wi fi 2 0")
+        let match = SearchScoring.match(query: "wifi settings", title: "Wi-Fi Settings")
+        XCTAssertEqual(match?.kind, .tokenMatch)
+        XCTAssertEqual(match?.exactTokenCount, 1)
+    }
+
     func testExactAliasIsStrongestMatch() {
         let match = SearchScoring.match(query: "ship", title: "Deploy Project", aliases: ["ship"])
         XCTAssertEqual(match?.kind, .exact)
@@ -31,6 +54,44 @@ final class SearchScoringTests: XCTestCase {
         XCTAssertEqual(match?.kind, .tokenMatch)
         XCTAssertEqual(match?.exactTokenCount, 2)
         XCTAssertNil(SearchScoring.match(query: "settings open", title: "Open System Settings"))
+    }
+
+    func testInitialsAndJoinedWordsConsumeOnlyTheirOwnTitleTokens() {
+        let match = SearchScoring.match(query: "vs code", title: "Visual Studio Code")
+        XCTAssertEqual(match?.tier, .titleAcronym)
+        XCTAssertEqual(match?.exactTokenCount, 1)
+        XCTAssertEqual(SearchScoring.match(query: "vs co", title: "Visual Studio Code")?.tier, .titleAcronym)
+        XCTAssertEqual(SearchScoring.match(query: "wifi set", title: "Open Wi-Fi Settings")?.tier, .titleToken)
+        XCTAssertNil(SearchScoring.match(query: "vs studio", title: "Visual Studio Code", allowFuzzy: false))
+        XCTAssertNil(SearchScoring.match(query: "vs mail", title: "Visual Studio Code"))
+    }
+
+    func testCompoundNamesAcceptSplitWordsAndJoinedInitials() {
+        XCTAssertEqual(SearchScoring.match(query: "text edit", title: "TextEdit")?.tier, .titleToken)
+        XCTAssertEqual(SearchScoring.match(query: "screen shot", title: "Screenshot")?.tier, .titleToken)
+        XCTAssertEqual(SearchScoring.match(query: "vscode", title: "Visual Studio Code")?.tier, .titleAcronym)
+        XCTAssertEqual(SearchScoring.match(query: "abeditor", title: "Alpha Beta Editor")?.tier, .titleAcronym)
+        XCTAssertNil(SearchScoring.match(query: "edit text", title: "TextEdit", allowFuzzy: false))
+        XCTAssertNil(SearchScoring.match(query: "vscoder", title: "Visual Studio Code", allowFuzzy: false))
+        XCTAssertNil(SearchScoring.match(query: "abeditor", title: "Alpha Other Beta Editor", allowFuzzy: false))
+    }
+
+    func testShortNameAbbreviationBeatsIncidentalLettersInSubtitle() throws {
+        let app = try XCTUnwrap(SearchScoring.match(query: "mps", title: "Maps"))
+        let command = try XCTUnwrap(SearchScoring.match(query: "mps", title: "Unix Timestamp",
+            subtitle: "Convert timestamps and ISO dates", keywords: [], aliases: []))
+        XCTAssertGreaterThan(app.score, command.score)
+    }
+
+    func testAdjacentSwapIsOneEditOnlyForWholeNames() {
+        for (query, title) in [("slcak", "Slack"), ("safrai", "Safari"), ("termianl", "Terminal")] {
+            XCTAssertEqual(SearchScoring.match(query: query, title: title)?.editDistance, 1)
+            XCTAssertNil(SearchScoring.match(query: query, title: title, allowFuzzy: false))
+        }
+        XCTAssertNil(SearchScoring.match(query: "mial", title: "Mail"))
+        XCTAssertNil(SearchScoring.match(query: "safiar", title: "Safari"))
+        XCTAssertNil(SearchScoring.match(query: "trahs", title: "Empty Trash", aliases: ["trash"]))
+        XCTAssertNil(SearchScoring.match(query: "resatrt", title: "Restart Mac", aliases: ["restart"]))
     }
 
     func testFuzzyMatchingHandlesTyposButRejectsShortQueries() {

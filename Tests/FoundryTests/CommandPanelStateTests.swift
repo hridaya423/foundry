@@ -155,6 +155,7 @@ final class CommandPanelStateTests: XCTestCase {
             diagnostics: diagnostics,
             config: config
         )
+        state.settings.setWindowMode(.expanded)
         state.session.results = [CommandResult(
             id: "test.background-download",
             title: "Download",
@@ -496,8 +497,15 @@ final class CommandPanelStateTests: XCTestCase {
         let registry = CommandRegistry(providers: [], usageRanking: UsageRankingStore.scratch(diagnostics), diagnostics: diagnostics, configService: config)
         let state = CommandPanelState.isolated(registry: registry, actionRunner: ActionRunner.isolated(diagnostics: diagnostics), diagnostics: diagnostics, config: config)
 
+        XCTAssertTrue(state.compactCollapsed)
+        XCTAssertTrue(state.showsHomeWidgets)
+        XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.headerHeight + FoundryTheme.Panel.widgetHeight + FoundryTheme.Panel.widgetInset)
+        state.settings.setWindowMode(.expanded)
         XCTAssertFalse(state.compactCollapsed)
+        XCTAssertTrue(state.showsHomeWidgets)
         state.settings.setWindowMode(.compact)
+        XCTAssertFalse(state.showsHomeWidgets)
+        XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.headerHeight)
         XCTAssertTrue(state.compactCollapsed)
 
         state.session.query = "saf"
@@ -581,6 +589,7 @@ final class CommandPanelStateTests: XCTestCase {
                 CommandAction(id: "delete", title: "Delete Snippet", behavior: DeleteSnippetAction(id: "x"))
             ]
         )
+        state.settings.setWindowMode(.expanded)
         state.session.results = [result]
         state.session.selectedResultID = result.id
 
@@ -639,6 +648,7 @@ final class CommandPanelStateTests: XCTestCase {
         let shell = RecordingShellPort()
         shell.onQuickLook = { lookedAt.append($0) }
         state.shell = shell
+        state.settings.setWindowMode(.expanded)
         state.session.results = [
             CommandResult(id: "file./tmp/report.pdf", title: "report.pdf", subtitle: nil, icon: CommandIcon(fallback: "F"), payload: .file(URL(fileURLWithPath: "/tmp/report.pdf")), primaryAction: CommandAction(id: "open", title: "Open", behavior: LogAction("open")), secondaryActions: []),
             CommandResult(id: "app.safari", title: "Safari", subtitle: nil, icon: CommandIcon(fallback: "S"), payload: .command, primaryAction: CommandAction(id: "open", title: "Open", behavior: LogAction("open")), secondaryActions: []),

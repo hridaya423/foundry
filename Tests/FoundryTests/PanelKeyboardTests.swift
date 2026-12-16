@@ -65,6 +65,211 @@ final class PanelKeyboardTests: XCTestCase {
         )
     }
 
+    func testHomeRevealsTheFirstRowBeforeMovingAndCollapsesOnEscape() async {
+        let rows = [result("first"), result("second")]
+        let state = makeState(providers: [HomeProvider(home: rows)])
+        defer { state.shutdown() }
+        state.resetForOpen()
+        XCTAssertTrue(state.compactCollapsed)
+        XCTAssertFalse(state.session.isHomeLoading)
+        state.moveSelectionDown()
+        XCTAssertFalse(state.compactCollapsed)
+        let filled = await waitUntilTrue { state.session.selectedResultID == "first" }
+        XCTAssertTrue(filled)
+        state.moveSelectionDown()
+        XCTAssertEqual(state.session.selectedResultID, "second")
+        XCTAssertTrue(state.handleEscape())
+        XCTAssertTrue(state.compactCollapsed)
+        XCTAssertFalse(state.handleEscape())
+    }
+
+    func testReturnAndActionShortcutsCannotRunAHiddenRow() async {
+        let state = makeState()
+        defer { state.shutdown() }
+        state.settings.setWindowMode(.compact)
+        let row = result("test.hidden", primary: OpenSettingsAction())
+        state.session.results = [row]
+        state.session.selectedResultID = row.id
+        var openedSettings = false
+        let shell = RecordingShellPort()
+        shell.onOpenSettings = { openedSettings = true }
+        state.shell = shell
+        XCTAssertFalse(state.performActionShortcut(ActionShortcut(key: "d", modifiers: [.command])) {})
+        let dismissed = await state.executeSelectedResult()
+        XCTAssertFalse(dismissed)
+        XCTAssertFalse(openedSettings)
+        XCTAssertFalse(state.compactCollapsed)
+    }
+
+    func testBrowsingDoesNotStickAfterTypingReopeningOrCancellingADrop() {
+        let state = makeState()
+        defer { state.shutdown() }
+        state.resetForOpen()
+        state.moveSelectionDown()
+        state.session.query = "hey"
+        XCTAssertFalse(state.compactCollapsed)
+        state.session.query = ""
+        XCTAssertTrue(state.compactCollapsed)
+        state.handleDroppedFiles([URL(fileURLWithPath: #filePath)])
+        XCTAssertFalse(state.compactCollapsed)
+        XCTAssertTrue(state.showsInlineDrop)
+        XCTAssertFalse(state.showsHomeWidgets)
+        XCTAssertLessThan(state.panelHeight, FoundryTheme.Panel.expandedHeight)
+        XCTAssertTrue(state.handleEscape())
+        XCTAssertTrue(state.compactCollapsed)
+        state.moveSelectionDown()
+        state.panelWillClose()
+        state.resetForOpen()
+        XCTAssertTrue(state.compactCollapsed)
+    }
+
+    func testHomeHeightTracksOnlyVisibleWidgetsAndShelfFiles() {
+        let state = makeState()
+        defer { state.shutdown() }
+        for widget in state.widgetBoard.config.enabled where widget != .agents {
+            state.widgetBoard.remove(widget)
+        }
+        XCTAssertTrue(state.visibleWidgets.isEmpty)
+        XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.headerHeight)
+        state.fileShelf.add(urls: [URL(fileURLWithPath: #filePath)])
+        XCTAssertTrue(state.showsHomeWidgets)
+        XCTAssertGreaterThan(state.panelHeight, FoundryTheme.Panel.headerHeight)
+        state.widgetBoard.remove(.agents)
+        for widget in [WidgetKind.calendar, .clock, .system, .disk] { state.widgetBoard.add(widget) }
+        XCTAssertEqual(state.visibleWidgets, [.calendar, .clock, .system, .disk])
+        let withFiles = state.panelHeight
+        state.fileShelf.add(urls: [URL(fileURLWithPath: #filePath).deletingLastPathComponent()])
+        XCTAssertEqual(state.panelHeight, withFiles)
+        state.fileShelf.clear()
+        XCTAssertEqual(state.visibleWidgets, [.calendar, .clock, .system, .disk])
+        XCTAssertLessThan(state.panelHeight, withFiles)
+        XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.headerHeight + FoundryTheme.Panel.widgetHeight + FoundryTheme.Panel.widgetInset)
+        state.session.query = "calc"
+        XCTAssertFalse(state.showsHomeWidgets)
+        XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.expandedHeight)
+    }
+
+    func testShelfPreviewsShowTheNewestFilesAndOpenTheChosenOne() throws {
+        let state = makeState()
+        defer { state.shutdown() }
+        let folder = TestScratch.directory()
+        let files = (1...8).map { folder.appendingPathComponent("Draft \($0).txt") }
+        state.fileShelf.add(urls: files)
+        let previews = state.fileShelf.homeFiles
+        XCTAssertEqual(previews.map(\.url), Array(files.suffix(3).reversed()))
+        let last = try XCTUnwrap(previews.first)
+        state.router.openFileShelf(selecting: last)
+        XCTAssertEqual(state.mode, .fileShelf)
+        XCTAssertEqual(state.fileShelf.selectedFiles, [last])
+        state.fileShelf.remove(id: last.id)
+        XCTAssertEqual(state.fileShelf.homeFiles.map(\.url), [files[6], files[5], files[4]])
+    }
+
+    func testHomeNeverRunsTheOldSelectionWhenTypingStarts() async {
+        let row = result("first")
+        let state = makeState(providers: [HomeProvider(home: [row])])
+        defer { state.shutdown() }
+        state.resetForOpen()
+        state.moveSelectionDown()
+        let filled = await waitUntilTrue { state.session.selectedResultID == row.id }
+        XCTAssertTrue(filled)
+        state.session.query = "new"
+        XCTAssertNil(state.session.selectedResult)
+        state.session.query = ""
+        XCTAssertTrue(state.compactCollapsed)
+        state.moveSelectionDown()
+        XCTAssertEqual(state.session.selectedResultID, row.id)
+    }
+
+    func testFullListRefreshesWhenReopenedAtHome() async {
+        let row = result("first")
+        let state = makeState(providers: [HomeProvider(home: [row])])
+        defer { state.shutdown() }
+        state.settings.setWindowMode(.expanded)
+        state.resetForOpen()
+        let filled = await waitUntilTrue { state.session.selectedResultID == row.id }
+        XCTAssertTrue(filled)
+        state.panelWillClose()
+        state.session.results = []
+        state.resetForOpen()
+        XCTAssertEqual(state.session.selectedResultID, row.id)
+        XCTAssertEqual(state.session.results.first?.id, row.id)
+    }
+
+    func testReopeningAnInterruptedSearchRestartsTheQuery() async {
+        let state = makeState(providers: [BuiltInCommandProvider()])
+        defer { state.shutdown() }
+        state.resetForOpen()
+        state.session.query = "widgets"
+        state.panelWillClose()
+        state.resetForOpen()
+        let restored = await waitUntilTrue { state.session.selectedResult?.title == "Edit Home Widgets" }
+        XCTAssertTrue(restored)
+    }
+
+    func testFastReturnAfterAnEditNeverRunsThePreviousQuery() async {
+        let state = makeState(providers: [BuiltInCommandProvider()])
+        defer { state.shutdown() }
+        state.resetForOpen()
+        state.session.query = "clipboard history"
+        let ready = await waitUntilTrue { state.session.selectedResultID == "foundry.clipboard-history" }
+        XCTAssertTrue(ready)
+        state.session.query = "file shelf"
+        _ = await state.executeSelectedResult()
+        XCTAssertEqual(state.mode, .fileShelf)
+    }
+
+    func testReopeningDuringAnEditDiscardsThePreviousQueryResults() async {
+        let state = makeState(providers: [BuiltInCommandProvider()])
+        defer { state.shutdown() }
+        state.resetForOpen()
+        state.session.query = "clipboard history"
+        let ready = await waitUntilTrue { state.session.selectedResultID == "foundry.clipboard-history" }
+        XCTAssertTrue(ready)
+        state.session.query = "file shelf"
+        state.panelWillClose()
+        state.resetForOpen()
+        let restored = await waitUntilTrue { state.session.selectedResultID == "foundry.file-shelf" }
+        XCTAssertTrue(restored)
+    }
+
+    func testCompletedSearchReopensAtHomeAndStopsPollingWhileHidden() {
+        let state = makeState()
+        defer { state.shutdown() }
+        state.resetForOpen()
+        XCTAssertTrue(state.widgetBoard.isRunning)
+        state.session.query = "cal"
+        XCTAssertFalse(state.widgetBoard.isRunning)
+        state.panelWillClose(afterExecution: true)
+        state.resetForOpen()
+        XCTAssertTrue(state.compactCollapsed)
+        XCTAssertTrue(state.session.query.isEmpty)
+        XCTAssertTrue(state.widgetBoard.isRunning)
+        state.settings.setWindowMode(.compact)
+        XCTAssertFalse(state.widgetBoard.isRunning)
+        state.moveSelectionDown()
+        XCTAssertTrue(state.widgetBoard.isRunning)
+        state.panelWillClose()
+        state.widgetBoard.remove(.battery)
+        state.widgetBoard.add(.clock)
+        XCTAssertFalse(state.widgetBoard.isRunning)
+    }
+
+    func testWidgetCommandOpensItsSettingsFromSearch() async throws {
+        let state = makeState(providers: [BuiltInCommandProvider()])
+        defer { state.shutdown() }
+        state.session.query = "widgets"
+        let found = await waitUntilTrue { state.session.selectedResultID == "foundry.widgets" }
+        XCTAssertTrue(found)
+        let shell = RecordingShellPort()
+        var opened = false
+        shell.onOpenSettings = { opened = true }
+        state.shell = shell
+        _ = await state.executeSelectedResult()
+        XCTAssertTrue(opened)
+        XCTAssertEqual(state.pendingSettingsDeepLink, .widgets)
+    }
+
     // MARK: Escape ordering — Raycast semantics
 
     func testEscapeClearsQueryBeforeClosing() {
@@ -325,6 +530,7 @@ final class PanelKeyboardTests: XCTestCase {
 
     func testNavigableRowsMatchWhatTheViewRendersAtHome() {
         let state = makeState()
+        state.settings.setWindowMode(.expanded)
         // Non-suggestible app rows are filtered out of Home's Recent strip by
         // the view; navigation must not land on them.
         let hiddenApp = appResult("app.hidden", title: "HiddenApp")
@@ -363,6 +569,7 @@ final class PanelKeyboardTests: XCTestCase {
 
     func testSpaceTogglesQuickLookForSelectedFile() {
         let state = makeState()
+        state.settings.setWindowMode(.expanded)
         let shell = RecordingShellPort()
         var previewed: URL?
         shell.onQuickLook = { previewed = $0 }
@@ -379,6 +586,7 @@ final class PanelKeyboardTests: XCTestCase {
 
     func testSpaceTypesNormallyWithoutAFileSelection() {
         let state = makeState()
+        state.settings.setWindowMode(.expanded)
         let shell = RecordingShellPort()
         state.shell = shell
         state.mode = .search
@@ -427,6 +635,7 @@ final class PanelKeyboardTests: XCTestCase {
 
     func testSelectionChangeFollowsThroughToQuickLook() {
         let state = makeState()
+        state.settings.setWindowMode(.expanded)
         let shell = RecordingShellPort()
         var follows = 0
         shell.onQuickLookFollowSelection = { follows += 1 }
@@ -444,8 +653,8 @@ final class PanelKeyboardTests: XCTestCase {
     func testMetaActionsHiddenForEphemeralResults() {
         let state = makeState()
         let file = result("file./tmp/doc.pdf", title: "doc.pdf", payload: .file(URL(fileURLWithPath: "/tmp/doc.pdf")), primary: OpenFileWithAppAction(path: "/tmp/doc.pdf", appPath: ""))
-        state.session.results = [file]
         state.session.query = "doc"
+        state.session.results = [file]
         state.session.selectedResultID = file.id
 
         let behaviors = state.session.selectedActions.map(\.behavior)
@@ -458,8 +667,8 @@ final class PanelKeyboardTests: XCTestCase {
     func testMetaActionsPresentForCommands() {
         let state = makeState()
         let command = result("test.command", title: "Some Command")
-        state.session.results = [command]
         state.session.query = "some"
+        state.session.results = [command]
         state.session.selectedResultID = command.id
 
         let behaviors = state.session.selectedActions.map(\.behavior)
@@ -481,8 +690,8 @@ final class PanelKeyboardTests: XCTestCase {
             primaryAction: CommandAction(id: "test.copy.primary", title: "Copy", behavior: CopyToClipboardAction("7")),
             secondaryActions: []
         )
-        state.session.results = [copy]
         state.session.query = "rand"
+        state.session.results = [copy]
         state.session.selectedResultID = copy.id
         XCTAssertEqual(state.session.preferredActionTitle, "Copy", "the footer must name the action ↵ actually runs")
         state.shutdown()
@@ -507,6 +716,7 @@ final class PanelKeyboardTests: XCTestCase {
 
     func testArrowsInFeatureModesNeverMoveTheHiddenRootList() {
         let state = makeState()
+        state.settings.setWindowMode(.expanded)
         state.session.results = [result("test.one"), result("test.two")]
         state.session.selectedResultID = "test.one"
         for mode in [CommandPanelState.Mode.mediaDownloads, .developerTools, .quickAI, .agents] {
@@ -609,6 +819,7 @@ final class PanelKeyboardTests: XCTestCase {
         let command = result("test.homecmd", title: "Home Command")
         let state = makeState(providers: [HomeProvider(home: [command])])
         state.resetForOpen()
+        state.moveSelectionDown()
         let filled = await waitUntilTrue { state.session.results.isEmpty == false }
         XCTAssertTrue(filled)
         state.session.query = "ho"

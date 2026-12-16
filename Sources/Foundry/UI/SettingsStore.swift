@@ -11,7 +11,6 @@ import FoundryServices
 @MainActor
 @Observable
 final class SettingsStore {
-    var isAgentShelfVisible = true
     var hotkey: FoundryHotkey = .commandSpace
     var hotkeyError: String? = nil
     var launcherHotkeyFailed = false
@@ -65,7 +64,6 @@ final class SettingsStore {
     /// Mirrors a config snapshot onto the store — used at init and after a
     /// backup restore replaces the config wholesale.
     func apply(config: FoundryConfig) {
-        isAgentShelfVisible = config.showAgentShelf
         showMenuBarIcon = config.showMenuBarIcon
         hapticsEnabled = config.hapticsEnabled
         popToRootAfterSeconds = config.popToRootAfterSeconds
@@ -222,7 +220,9 @@ final class SettingsStore {
     }
 
     func setWindowMode(_ mode: WindowMode) {
-        applySetting(\.windowMode, mode, save: configService.updateWindowMode)
+        guard applySetting(\.windowMode, mode, save: configService.updateWindowMode), let panel, panel.isHome else { return }
+        panel.session.isBrowsingHome = false
+        if panel.isPanelOpen { panel.session.refreshResults() }
     }
 
     func showSettingsPersistenceError(_ error: Error) {

@@ -9,7 +9,7 @@ final class CommandSearchCoordinator {
     private let diagnostics: DiagnosticsService
     private var task: Task<Void, Never>?
     private var generation = 0
-    private var searchInFlight = false
+    private(set) var isWaitingForFirstResults = false
     private var searchStartedAt: ContinuousClock.Instant?
     /// Last computed home list. Opening the panel paints this synchronously —
     /// the async refresh only reconciles it, so the first frame is never
@@ -33,12 +33,12 @@ final class CommandSearchCoordinator {
         // not re-tax every keystroke with another full frame.
         let now = ContinuousClock.now
         let coalesceFor: Duration = {
-            guard searchInFlight, let searchStartedAt else { return .zero }
+            guard isWaitingForFirstResults, let searchStartedAt else { return .zero }
             return .milliseconds(16) - (now - searchStartedAt)
         }()
         cancel()
         generation += 1
-        searchInFlight = true
+        isWaitingForFirstResults = true
         searchStartedAt = now
         let currentGeneration = generation
         let registry = registry
@@ -58,7 +58,7 @@ final class CommandSearchCoordinator {
             guard let self, self.isCurrent(currentGeneration) else { return }
             // The immediate pipeline is drained — release the in-flight flag so
             // the next keystroke never pays a coalesce wait on deferred work.
-            self.searchInFlight = false
+            self.isWaitingForFirstResults = false
             if let immediateSpan = self.immediateSpan {
                 diagnostics.endSpan(immediateSpan)
                 self.immediateSpan = nil
@@ -80,6 +80,13 @@ final class CommandSearchCoordinator {
             }
             onComplete(completeResults)
         }
+    }
+
+    func waitForCurrentSearch() async -> Bool {
+        guard let task else { return false }
+        let requested = generation
+        await task.value
+        return !Task.isCancelled && isCurrent(requested)
     }
 
     func cachedHome() -> [CommandResult]? {
@@ -106,7 +113,7 @@ final class CommandSearchCoordinator {
     func cancel() {
         task?.cancel()
         task = nil
-        searchInFlight = false
+        isWaitingForFirstResults = false
         generation += 1
         if let immediateSpan {
             diagnostics.discardSpan(immediateSpan)

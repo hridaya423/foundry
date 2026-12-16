@@ -306,7 +306,16 @@ final class CommandPanelState {
 
     @discardableResult
     func executeSelectedResult() async -> Bool {
-        guard isActionInProgress == false else { return false }
+        guard !isActionInProgress, pendingPrompt == nil else { return false }
+        if resolveSelectedDrop() { return false }
+        if compactCollapsed {
+            toggleHomeResults()
+            return false
+        }
+        if searchCoordinator.isWaitingForFirstResults || (session.isSearchLoading && session.results.isEmpty) {
+            guard await searchCoordinator.waitForCurrentSearch(), !isActionInProgress, pendingPrompt == nil,
+                  pendingDropURLs == nil, !session.isShowingActions else { return false }
+        }
         guard let selectedResult = session.selectedResult else {
             if let request = AIProvider.request(from: session.query) {
                 router.openQuickAI(initialPrompt: request.prompt)

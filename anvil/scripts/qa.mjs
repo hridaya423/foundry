@@ -34,6 +34,25 @@ async function settle(page) {
   await page.waitForTimeout(1200);
 }
 
+async function checkLauncher(page, errors) {
+  const launcher = page.getByRole("region", { name: "Try Foundry" });
+  const search = launcher.getByRole("combobox");
+  await launcher.getByRole("button", { name: "24 × 18" }).click();
+  const answer = launcher.getByRole("img", { name: "432" });
+  const visible = await answer.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    return box.height > 0 && box.top >= 0 && box.bottom <= innerHeight;
+  });
+  if (!visible) errors.push("The calculator answer is cut off");
+  await search.press("Escape");
+  if (await search.getAttribute("aria-expanded") !== "false") errors.push("Escape did not restore the widgets");
+  await search.press("ArrowDown");
+  if (await launcher.getByRole("option", { selected: true }).count() !== 1) errors.push("Down did not select a command");
+  await search.fill("clip");
+  await search.clear();
+  if (await search.getAttribute("aria-expanded") !== "false") errors.push("Clearing the query did not restore the widgets");
+}
+
 async function capture(base, out, config) {
   const { chromium } = await import("playwright");
   const { default: AxeBuilder } = await import("@axe-core/playwright");
@@ -65,6 +84,7 @@ async function capture(base, out, config) {
       violations = result.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length, help: v.help }));
       writeFileSync(join(out, `axe-${name.replace(".png", ".json")}`), JSON.stringify(result.violations, null, 2));
     }
+    if (shot.path === "/" && shot.stop === 0) await checkLauncher(page, errors);
     report.push({ name, status: response?.status(), expectedStatus: shot.status, errors, violations, ...facts, expectsScene: shot.width >= 900 && shot.height > 740 });
     await context.close();
   }

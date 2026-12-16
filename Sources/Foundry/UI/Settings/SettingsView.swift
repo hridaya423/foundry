@@ -53,6 +53,8 @@ struct SettingsView: View {
             category = .snippets
         case .agents:
             category = .agents
+        case .widgets:
+            category = .widgets
         case let .command(id, title):
             category = .commands
             state.settings.prepareCommandCatalog()
@@ -466,7 +468,7 @@ struct SettingsView: View {
 
             SettingsGroup {
                 HStack(spacing: 12) {
-                    SettingsLabel(title: "Return to Home after", subtitle: "Reopen sooner to resume where you were")
+                    SettingsLabel(title: "Return to Home after", subtitle: "Reopen sooner to resume an unfinished search")
                     Spacer()
                     SettingsMenuPicker(title: "Return to Home after", options: [
                         (0, String(localized: "Immediately")), (30, String(localized: "30 seconds")),
@@ -479,7 +481,7 @@ struct SettingsView: View {
             }
             .modifier(anchor("general.popToRoot"))
 
-            compactModeGroup
+            homeLayoutGroup
                 .modifier(anchor("general.compact"))
 
             panelContrastGroup
@@ -605,14 +607,15 @@ struct SettingsView: View {
         [("Space", " "), ("Return", "\n"), ("Tab", "\t"), ("Quote", "'"), ("Backtick", "`")]
     }
 
-    private var compactModeGroup: some View {
+    private var homeLayoutGroup: some View {
         SettingsGroup {
-            SettingsToggleRow(
-                title: "Compact panel",
-                subtitle: "Show only the search bar until you type",
-                isOn: state.settings.windowMode == .compact,
-                set: { state.settings.setWindowMode($0 ? .compact : .standard) }
-            )
+            HStack(spacing: 12) {
+                SettingsLabel(title: "Home layout", subtitle: state.settings.windowMode.detail)
+                Spacer()
+                SettingsMenuPicker(title: "Home layout", options: WindowMode.allCases.map { ($0, String(localized: $0.title)) },
+                    selection: state.settings.windowMode, select: state.settings.setWindowMode)
+            }
+            .padding(12)
         }
     }
 
@@ -805,27 +808,19 @@ struct SettingsView: View {
 
     private var widgetsContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionLabel(title: "Home strip", value: "\(state.widgetBoard.config.enabled.count)/\(WidgetBoardConfig.maxEnabled)")
+            homeLayoutGroup
+            SettingsSectionLabel(title: "Home widgets", value: "\(state.widgetBoard.config.enabled.count)/\(WidgetBoardConfig.maxEnabled)")
             SettingsGroup {
                 if state.widgetBoard.config.enabled.isEmpty {
-                        Text("No Home widgets yet. Add one below.")
+                    Text("Add a widget below to show it under Search.")
                         .font(FoundryTheme.bodySecondary)
                         .foregroundStyle(FoundryTheme.textTertiary)
                         .padding(.vertical, 5)
                 } else {
                     VStack(spacing: 0) {
-                        ForEach(Array(state.widgetBoard.config.enabled.enumerated()), id: \.element) { index, kind in
-                            ActiveWidgetRow(
-                                kind: kind,
-                                isFirst: index == 0,
-                                isLast: index == state.widgetBoard.config.enabled.count - 1,
-                                moveUp: { state.widgetBoard.moveUp(kind) },
-                                moveDown: { state.widgetBoard.moveDown(kind) },
-                                remove: { state.widgetBoard.remove(kind) }
-                            )
-                            if index < state.widgetBoard.config.enabled.count - 1 {
-                                SettingsDivider()
-                            }
+                        ForEach(state.widgetBoard.config.enabled) { kind in
+                            ActiveWidgetRow(kind: kind, board: state.widgetBoard)
+                            if kind != state.widgetBoard.config.enabled.last { SettingsDivider() }
                         }
                     }
                 }
@@ -856,22 +851,11 @@ struct SettingsView: View {
                 }
             }
 
-            SettingsSectionLabel(title: "Available widgets")
-            if state.widgetBoard.isFull {
-                Text("Remove a widget to add another.")
-                    .font(FoundryTheme.bodySecondary)
-                    .foregroundStyle(FoundryTheme.textTertiary)
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, 5)
-            } else if state.widgetBoard.config.available.isEmpty {
-                Text("All available widgets are already on Home.")
-                    .font(FoundryTheme.bodySecondary)
-                    .foregroundStyle(FoundryTheme.textTertiary)
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, 5)
-            } else {
+            let available = state.widgetBoard.choices()
+            if !available.isEmpty {
+                SettingsSectionLabel(title: "Available widgets")
                 ForEach(WidgetCategory.allCases, id: \.self) { category in
-                    let kinds = state.widgetBoard.config.available.filter { $0.category == category }
+                    let kinds = available.filter { $0.category == category }
                     if kinds.isEmpty == false {
                         Text(category.title)
                             .font(FoundryTheme.micro)

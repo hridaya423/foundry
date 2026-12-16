@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { animate, motion, useMotionValue, useMotionValueEvent, useScroll, useSpring, useTransform, type MotionStyle } from "motion/react";
 import FoundryHeroContent from "../hero-content";
+import type { LauncherTarget } from "../launcher";
 import { GitHubLink } from "../site-chrome";
 import { Mark } from "../mark";
 import { PaletteButton } from "../palette";
@@ -76,6 +77,21 @@ export default function ShelfStory({ inspect, initialProgress, appSize }: { insp
     scrollToProgress(value);
   }
 
+  function openExample({ progress, section }: LauncherTarget) {
+    if (animated) {
+      goTo(progress);
+      return;
+    }
+    if (section === "#tools") {
+      toolSelection.jump(toolBeat(progress).selected);
+      toolReveal.jump(1);
+    }
+    if (section === "#file-shelf") setStillStep(1);
+    const destination = root.current?.querySelector<HTMLElement>(section);
+    destination?.scrollIntoView();
+    destination?.focus({ preventScroll: true });
+  }
+
   function scrollToProgress(value: number) {
     const element = track.current;
     if (!element || root.current?.dataset.scene !== "ready") return;
@@ -85,8 +101,11 @@ export default function ShelfStory({ inspect, initialProgress, appSize }: { insp
 
   useEffect(() => {
     delete document.documentElement.dataset.arriving;
-    router.prefetch("/methodology");
-  }, [router]);
+  }, []);
+
+  useEffect(() => {
+    if (zone === "after") router.prefetch("/methodology");
+  }, [router, zone]);
 
   useEffect(() => {
     if (!animated || restored.current) return;
@@ -165,10 +184,10 @@ export default function ShelfStory({ inspect, initialProgress, appSize }: { insp
       <div ref={track} id="content" className="story-track">
         <div className="story-stage">
           <motion.div className="foundry-stage story-hero" style={{ transform: heroTransform, "--story-copy-opacity": copyOpacity } as MotionStyle} data-stop="0" data-active={!animated || zone === "hero"}>
-            <FoundryHeroContent onOpen={(target) => animated ? goTo(target.progress) : document.querySelector(target.section)?.scrollIntoView()} />
+            <FoundryHeroContent onOpen={openExample} />
           </motion.div>
           <ShelfCanvas progress={progress} departure={departure} clipboardBelt={clipboardSelection} toolSelection={toolSelection} toolReveal={toolReveal} toolTransition={toolTransition} toolPrevious={toolPrevious} onModeChange={setAnimated} />
-          <motion.section style={{ opacity: shelfOpacity, transform: shelfTransform }} className="story-shelf" id="file-shelf" aria-labelledby="shelf-heading" data-stop={shelfStops[1].progress} data-active={!animated || zone === "shelf"}>
+          <motion.section style={{ opacity: shelfOpacity, transform: shelfTransform }} className="story-shelf" id="file-shelf" tabIndex={-1} aria-labelledby="shelf-heading" data-stop={shelfStops[1].progress} data-active={!animated || zone === "shelf"}>
             <motion.header className="shelf-heading" style={{ opacity: headingOpacity, transform: headingTransform }}>
               <h2 id="shelf-heading">Convert files<br />without opening another&nbsp;app.</h2>
               <p>Change formats. Remove backgrounds.</p>

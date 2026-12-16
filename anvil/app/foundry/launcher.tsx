@@ -1,14 +1,11 @@
 "use client";
 
-import { useEffect, useId, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { shelfCells, shelfStops } from "./story/shelf-motion";
+import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { shelfCells } from "./story/shelf-motion";
 import { tileText } from "./story/tile-glyphs";
-import { toolStop } from "./story/tools-motion";
 import { clipboardItems } from "./story/clipboard-motion";
-import { calculate } from "./calculate";
+import { launcherResults } from "./launcher-commands";
 import "./launcher.css";
-import { easeOut } from "./tokens";
 
 export type LauncherTarget = { progress: number; section: string };
 
@@ -26,16 +23,6 @@ const icons: Record<string, ReactNode> = {
   link: icon(<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" />),
 };
 
-const commands = [
-  { id: "clipboard", name: "Clipboard History", keywords: "copy paste history clip", target: { progress: 1.3, section: "#clipboard" } },
-  { id: "convert", name: "Convert Image", keywords: "png heic jpg webp image file background photo", target: { progress: shelfStops[1].progress, section: "#file-shelf" } },
-  { id: "calculator", name: "Calculator", keywords: "math sum calc", target: { progress: toolStop(0), section: "#tools" } },
-  { id: "translation", name: "Translate", keywords: "translation language french hello", target: { progress: toolStop(1), section: "#tools" } },
-  { id: "snippets", name: "Snippets", keywords: "text expand keyword thx", target: { progress: toolStop(2), section: "#tools" } },
-  { id: "video", name: "Download Video", keywords: "youtube link mp4 save video", target: { progress: toolStop(4), section: "#tools" } },
-];
-const calculatorIndex = 2;
-const demo = ["clip", "24*18", "hello", "png"];
 const image = shelfCells.filter((cell) => cell.kind === "image");
 const imageSize = { columns: Math.max(...image.map((cell) => cell.column)) + 1, rows: Math.max(...image.map((cell) => cell.row)) + 1 };
 
@@ -62,7 +49,7 @@ function Preview({ id, expression, answer }: { id: string; expression: string; a
   if (id === "calculator") return (
     <div className="launcher-preview-calc">
       <p className="launcher-preview-label">{(answer === null ? "24*18" : expression).replace(/\*/g, " × ")}</p>
-      <Tiles text={answer ?? "432"} />
+      {answer && (answer.length > 7 || answer.includes("e")) ? <strong>{answer}</strong> : <Tiles text={answer ?? "432"} />}
     </div>
   );
   if (id === "clipboard") return (
@@ -97,158 +84,203 @@ function Preview({ id, expression, answer }: { id: string; expression: string; a
   );
   return (
     <div className="launcher-preview-video">
-      <p className="launcher-preview-label">youtube.com/watch?v=aircAruvnKk</p>
+      <p className="launcher-preview-label">youtu.be/aqz-KE-bpKQ</p>
       <div className="launcher-progress"><i /></div>
-      <p><strong>MP4</strong> · Saved to Downloads</p>
+      <p><strong>MP4</strong> · Sample download</p>
     </div>
   );
 }
 
-export default function Launcher({ onOpen }: { onOpen?: (target: LauncherTarget) => void }) {
-  const [query, setQuery] = useState("");
-  const [typed, setTyped] = useState("");
-  const [engaged, setEngaged] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [pressed, setPressed] = useState(false);
-  const [selected, setSelected] = useState(1);
-  const [pick, setPick] = useState(0);
-  const [copied, setCopied] = useState(false);
-  const id = useId();
-  const current = engaged ? query : typed;
-  const text = current.trim().toLowerCase();
-  const answer = calculate(current);
-  const matches = commands.map((command) => !text || answer !== null || `${command.name} ${command.keywords}`.toLowerCase().includes(text));
-  const visible = commands.flatMap((_, index) => matches[index] ? [index] : []);
-  const active = !text ? selected : answer !== null ? calculatorIndex : visible[Math.min(pick, visible.length - 1)] ?? -1;
-  const shown = active < 0 ? null : commands[active];
-  const rowId = (index: number) => index === 1 ? "foundry-command-1" : `${id}-${index}`;
-
+function LocalTime() {
+  const [now, setNow] = useState<Date | null>(null);
   useEffect(() => {
-    if (engaged || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    let cancelled = false;
-    const timers: number[] = [];
-    const wait = (ms: number) => new Promise<void>((resolve) => { timers.push(window.setTimeout(resolve, ms)); });
-    const away = () => scrollY > 40 || document.hidden;
-    async function play() {
-      await wait(1800);
-      for (let round = 0; !cancelled; round++) {
-        while (!cancelled && away()) { setTyped(""); await wait(500); }
-        const word = demo[round % demo.length];
-        for (let length = 1; length <= word.length && !cancelled && !away(); length++) { setTyped(word.slice(0, length)); await wait(75 + Math.random() * 70); }
-        await wait(520); setPressed(true); await wait(170); setPressed(false);
-        await wait(2300);
-        for (let length = word.length - 1; length >= 0 && !cancelled; length--) { setTyped(word.slice(0, length)); await wait(26); }
-        await wait(1100);
-      }
+    let timer: number;
+    function tick() {
+      const date = new Date();
+      setNow(date);
+      timer = window.setTimeout(tick, 60000 - date.getTime() % 60000);
     }
-    play();
-    return () => { cancelled = true; timers.forEach(clearTimeout); setTyped(""); };
-  }, [engaged]);
+    tick();
+    return () => clearTimeout(timer);
+  }, []);
+  const minutes = now?.getMinutes() ?? 0;
+  const hours = now?.getHours() ?? 0;
+  return (
+    <div className="launcher-clock">
+      {icon(<>
+        <circle cx="12" cy="12" r="10" />
+        <path d="M12 12V6" transform={`rotate(${hours * 30 + minutes / 2} 12 12)`} />
+        <path d="M12 12V4" transform={`rotate(${minutes * 6} 12 12)`} stroke="var(--f-orange-light)" />
+      </>)}
+      <span>
+        <strong>{now?.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) ?? "Clock"}</strong>
+        {now?.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) ?? "Local time"}
+      </span>
+    </div>
+  );
+}
 
-  function search(value: string) {
+const thumbnail = new Map<string, string>();
+for (const { subject, column, row, color } of image) {
+  if (subject) thumbnail.set(color, (thumbnail.get(color) ?? "") + `M${column} ${row}h.92v.92h-.92z`);
+}
+
+export default function Launcher({ onOpen }: { onOpen: (target: LauncherTarget) => void }) {
+  const [query, setQuery] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const [selected, setSelected] = useState(0);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const input = useRef<HTMLInputElement>(null);
+  const id = useId();
+  const { results, answer } = launcherResults(query);
+  const active = results[selected];
+
+  function search(value: string, open = value.length > 0) {
     setQuery(value);
-    setPick(0);
-    setCopied(false);
+    setSelected(0);
+    setExpanded(open);
+    setCopyState("idle");
   }
 
-  function release() {
-    if (!query && !focused) setEngaged(false);
+  function choose(value: string) {
+    search(value, true);
+    if (matchMedia("(pointer: coarse)").matches) {
+      input.current?.blur();
+    } else {
+      input.current?.focus({ preventScroll: true });
+    }
   }
 
-  function run(index = active) {
+  async function run(command = active) {
+    if (!command) return;
     if (answer !== null) {
-      navigator.clipboard?.writeText(answer).then(() => setCopied(true), () => {});
+      try {
+        await navigator.clipboard.writeText(answer);
+        if (input.current?.value === query) setCopyState("copied");
+      } catch {
+        if (input.current?.value === query) setCopyState("failed");
+      }
       return;
     }
-    if (index >= 0) onOpen?.(commands[index].target);
-  }
-
-  function point(index: number) {
-    if (!engaged || !matches[index]) return;
-    if (text) setPick(visible.indexOf(index)); else setSelected(index);
+    search("");
+    input.current?.blur();
+    onOpen(command.target);
   }
 
   function key(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      if (text) setPick((Math.min(pick, visible.length - 1) + step + visible.length) % visible.length);
-      else setSelected((selected + step + commands.length) % commands.length);
+      if (!results.length) return;
+      const down = event.key === "ArrowDown";
+      setExpanded(true);
+      const first = down ? 0 : results.length - 1;
+      const next = (selected + (down ? 1 : -1) + results.length) % results.length;
+      setSelected(expanded ? next : first);
     } else if (event.key === "Enter") {
       event.preventDefault();
-      run();
-    } else if (event.key === "Escape" && query) {
-      search("");
+      if (expanded) void run();
+      else setExpanded(true);
     }
   }
 
   return (
-    <MotionConfig reducedMotion="user">
     <section
-      className="foundry-palette launcher"
+      className="launcher-demo"
       aria-label="Try Foundry"
-      data-demo={!engaged || undefined}
-      onPointerEnter={() => setEngaged(true)}
-      onPointerLeave={release}
+      data-expanded={expanded || undefined}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing || !expanded) return;
+        event.preventDefault();
+        search("");
+        input.current?.focus({ preventScroll: true });
+      }}
     >
-      <div className="launcher-search">
-        <span className="launcher-search-icon">{icon(<><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></>)}</span>
-        <input
-          type="text"
-          value={query}
-          onChange={(event) => search(event.target.value)}
-          onKeyDown={key}
-          onFocus={() => { setFocused(true); setEngaged(true); }}
-          onBlur={() => { setFocused(false); if (!query) setEngaged(false); }}
-          placeholder={engaged ? "Try 24*18, hello or png" : typed ? "" : "Search commands..."}
-          aria-label="Search Foundry commands"
-          role="combobox"
-          aria-expanded="true"
-          aria-controls={`${id}-results`}
-          aria-activedescendant={active >= 0 ? rowId(active) : undefined}
-          autoComplete="off"
-          spellCheck={false}
-        />
-        {!engaged && typed && <span className="launcher-ghost" aria-hidden="true">{typed}<i /></span>}
-      </div>
-      <div className="launcher-main">
-        <div className="launcher-results" role="listbox" id={`${id}-results`} aria-label="Commands">
-          {commands.map((command, index) => (
-            <div
-              key={command.id}
-              id={rowId(index)}
-              className="launcher-row"
-              role="option"
-              aria-selected={index === active}
-              aria-disabled={!matches[index] || undefined}
-              data-dim={!matches[index] || undefined}
-              onPointerMove={() => point(index)}
-              onClick={() => matches[index] && run(index)}
-            >
-              {index === active && <motion.span layoutId={`${id}-selection`} className="launcher-selection" transition={{ duration: .12, ease: easeOut }} />}
-              <span className="launcher-icon">{icons[command.id]}</span>
-              <span className="launcher-name">{command.name}</span>
-              {index === active && <span className="launcher-enter" data-pressed={pressed || undefined} aria-hidden="true"><Key>↵</Key></span>}
-            </div>
-          ))}
+      <div className="foundry-palette launcher">
+        <div className="launcher-search">
+          <span className="launcher-search-icon">{icon(<><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4 4" /></>)}</span>
+          <input
+            ref={input}
+            type="text"
+            value={query}
+            onChange={(event) => search(event.target.value)}
+            onKeyDown={key}
+            placeholder="Search commands…"
+            aria-label="Search Foundry commands"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={expanded}
+            aria-controls={`${id}-results`}
+            aria-activedescendant={expanded && active ? `${id}-${active.id}` : undefined}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            maxLength={100}
+          />
+          <button
+            type="button"
+            className="launcher-toggle"
+            aria-expanded={expanded}
+            aria-controls={`${id}-results`}
+            aria-label={expanded ? "Close commands" : "Browse commands"}
+            onClick={() => {
+              if (expanded) search("");
+              else choose("");
+            }}
+          >
+            {expanded ? "Close" : "Browse"} <Key>{expanded ? "esc" : "↓"}</Key>
+          </button>
         </div>
-        <div className="launcher-preview" aria-live={engaged ? "polite" : "off"}>
-          <AnimatePresence mode="popLayout" initial={false}>
-            <motion.div
-              key={shown ? `${shown.id}:${shown.id === "calculator" ? answer : ""}` : "none"}
-              className="launcher-preview-body"
-              initial={{ opacity: 0, y: 10, filter: "blur(4px)" }}
-              animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-              exit={{ opacity: 0, y: -8, filter: "blur(4px)" }}
-              transition={{ duration: .32, ease: easeOut }}
-            >
-              {shown ? <Preview id={shown.id} expression={current.trim()} answer={answer} /> : <p className="launcher-preview-label">No commands match “{current.trim()}”.</p>}
-            </motion.div>
-          </AnimatePresence>
-          {answer !== null && engaged && <p className="launcher-copy"><Key>↵</Key>{copied ? "Copied" : "Copy answer"}</p>}
+        {!expanded && (
+          <div className="launcher-widgets">
+            <button type="button" onClick={() => choose("png")}>
+              <svg viewBox="0 0 16 16" aria-hidden="true" className="launcher-thumbnail">
+                {Array.from(thumbnail, ([color, path]) => <path key={color} fill={color} d={path} />)}
+              </svg>
+              <span><strong>File Shelf</strong>1 HEIC</span>
+            </button>
+            <button type="button" onClick={() => choose("clip")}>
+              <span className="launcher-clip-icon">{icons.clipboard}</span>
+              <span><strong>Clipboard</strong>{clipboardItems.length} items</span>
+            </button>
+            <LocalTime />
+          </div>
+        )}
+        <div className="launcher-main" hidden={!expanded} data-single={results.length === 1 || undefined}>
+          <div className="launcher-results" role="listbox" id={`${id}-results`} aria-label="Commands">
+            {expanded && results.map((command, index) => (
+              <div
+                key={command.id}
+                id={`${id}-${command.id}`}
+                className="launcher-row"
+                role="option"
+                aria-selected={index === selected}
+                onPointerMove={() => setSelected(index)}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => run(command)}
+              >
+                <span className="launcher-icon">{icons[command.id]}</span>
+                <span className="launcher-name">{answer !== null ? "Copy answer" : command.name}</span>
+                {index === selected && <span className="launcher-enter" aria-hidden="true"><Key>↵</Key></span>}
+              </div>
+            ))}
+          </div>
+          {expanded && <div className="launcher-preview" role="status">
+            {active ? <div className="launcher-preview-body" key={active.id}>
+              <Preview id={active.id} expression={query.trim()} answer={answer} />
+              {answer !== null && copyState !== "idle" && <p className="launcher-copy">
+                {copyState === "copied" ? "Copied" : `Copy failed. Select ${answer} to copy it.`}
+              </p>}
+            </div> : <p>No matching commands.<br />Try “clip” or “24 × 18”.</p>}
+          </div>}
         </div>
       </div>
+      {!expanded && <div className="launcher-examples">
+        Try
+        {["24 × 18", "hello", ";thx", "png"].map((example) =>
+          <button type="button" key={example} onClick={() => choose(example)}>{example}</button>)}
+      </div>}
     </section>
-    </MotionConfig>
   );
 }

@@ -5,8 +5,7 @@ import FoundryServices
 
 @MainActor
 final class PanelController: NSObject, NSWindowDelegate {
-    private static let rootSize = NSSize(width: 750, height: 495)
-    private static let compactHeight: CGFloat = 68
+    private static let rootSize = NSSize(width: 750, height: FoundryTheme.Panel.expandedHeight)
 
     private let state: CommandPanelState
     private let diagnostics: DiagnosticsService
@@ -50,9 +49,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    func setCompactCollapsed(_ collapsed: Bool) {
+    func setHeight(_ height: CGFloat) {
         guard let panel else { return }
-        let height = collapsed ? Self.compactHeight : Self.rootSize.height
         var frame = panel.frame
         guard frame.height != height else { return }
         frame.origin.y += frame.height - height
@@ -75,30 +73,30 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.setFrame(frame(for: panel), display: false)
         panel.ignoresMouseEvents = false
         panel.inputEnabled = true
-        let fades = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion == false
-        panel.alphaValue = fades ? 0 : 1
+        panel.alphaValue = 1
         panel.contentView?.layoutSubtreeIfNeeded()
         panel.displayIfNeeded()
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
-        if fades {
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = FoundryTheme.Motion.enterDuration
-                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-                panel.animator().alphaValue = 1
-            }, completionHandler: { [weak panel] in
-                MainActor.assumeIsolated { panel?.invalidateShadow() }
-            })
-        }
         CATransaction.setCompletionBlock { [diagnostics] in
             diagnostics.mark("panel.firstFrame")
         }
         CATransaction.flush()
+        let openingQuery = state.mode == .search ? state.session.query : nil
+        let isResuming = state.lastClosedAt != nil
         DispatchQueue.main.async { [weak panel, diagnostics] in
             diagnostics.endSpan(span)
             guard let panel, panel.isVisible else { return }
             if panel.isKeyWindow == false { panel.makeKeyAndOrderFront(nil) }
-            (panel.firstResponder as? NSTextView)?.selectAll(nil)
+            guard let editor = panel.firstResponder as? NSTextView, !editor.hasMarkedText() else { return }
+            if let openingQuery {
+                guard !openingQuery.isEmpty, editor.string == openingQuery else { return }
+                if !isResuming {
+                    editor.setSelectedRange(NSRange(location: openingQuery.utf16.count, length: 0))
+                    return
+                }
+            }
+            editor.selectAll(nil)
         }
     }
 
@@ -136,7 +134,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     func hide(reason: HideReason = .dismissed) {
         quickLook.close()
         SelectionSnapshot.clear()
-        state.panelWillClose()
+        state.panelWillClose(afterExecution: reason == .executed)
         guard let panel else {
             completePendingPaste()
             return
@@ -153,7 +151,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             self.restoreFocusIfNeeded()
             self.completePendingPaste()
         }
-        guard reason == .dismissed else { return finishHide() }
+        guard reason == .dismissed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return finishHide() }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = FoundryTheme.Motion.exitDuration
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -289,7 +287,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         // A seventh down the usable height, in points: 140 pt on a 14" MacBook,
         // where the 1.1 release sat and the user prefers it.
         let topInset = visibleFrame.height / 7
-        let height = state.compactCollapsed ? Self.compactHeight : Self.rootSize.height
+        let height = state.panelHeight
         let origin = CGPoint(
             x: visibleFrame.midX - Self.rootSize.width / 2,
             y: max(visibleFrame.minY, visibleFrame.maxY - height - topInset)

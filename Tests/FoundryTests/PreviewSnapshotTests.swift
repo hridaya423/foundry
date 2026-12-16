@@ -234,6 +234,7 @@ final class PreviewSnapshotTests: XCTestCase {
         try renderPanel(state, named: "actions", dir: dir)
         state.session.toggleActions()
         state.session.results = []
+        state.settings.setWindowMode(.expanded)
         state.session.isHomeLoading = true
         try renderPanel(state, named: "loading", dir: dir)
         state.session.isHomeLoading = false
@@ -296,12 +297,14 @@ final class PreviewSnapshotTests: XCTestCase {
         state.checkForUpdateIfDue()
         await waitUntil { state.availableUpdate != nil }
         try renderPanel(state, named: "home-update", dir: dir)
+        state.toggleHomeResults()
+        try renderPanel(state, named: "home-update-expanded", dir: dir)
         state.shutdown()
     }
 
     private func renderPanel(_ state: CommandPanelState, named prefix: String, dir: String) throws {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 736, height: 474), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 750, height: state.panelHeight), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: appearance)
             let host = NSHostingView(rootView: CommandPanelView(state: state) {}.background(Color(nsColor: .windowBackgroundColor)))
             host.frame = window.contentLayoutRect

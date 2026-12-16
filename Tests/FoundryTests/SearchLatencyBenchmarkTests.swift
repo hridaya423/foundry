@@ -4,6 +4,37 @@ import FoundryServices
 
 @MainActor
 final class SearchLatencyBenchmarkTests: XCTestCase {
+    func testImmediateCommandCatalogLatency() async throws {
+        guard let out = ProcessInfo.processInfo.environment["FOUNDRY_CATALOG_BENCH_OUT"] else { throw XCTSkip("set FOUNDRY_CATALOG_BENCH_OUT") }
+        let diagnostics = DiagnosticsService()
+        let registry = CommandRegistry(
+            providers: [SystemCommandProvider(), WindowManagementProvider(), BuiltInCommandProvider()],
+            usageRanking: .scratch(diagnostics), diagnostics: diagnostics
+        )
+        let queries = ["settings", "clip", "wifi", "emoji", "left", "kbrd", "sys", "slep", "open sys"]
+        let prefixes = queries.flatMap { query in (1...query.count).map { String(query.prefix($0)) } }
+        var results: [String: [String]] = [:]
+        var samples: [Double] = []
+        for round in 0...20 {
+            for prefix in prefixes {
+                let start = ContinuousClock.now
+                let phase = await registry.immediateSearchPhase(matching: prefix)
+                let elapsed = Self.ms(ContinuousClock.now - start)
+                XCTAssertEqual(phase.completedProviderIDs.count, 3)
+                let ids = phase.results.map(\.id)
+                if round == 0 {
+                    results[prefix] = ids
+                } else {
+                    samples.append(elapsed)
+                    XCTAssertEqual(ids, results[prefix], prefix)
+                }
+            }
+        }
+        let report: [String: Any] = ["phase.wall.ms": Self.summary(samples), "orderedIDs": results]
+        let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: URL(fileURLWithPath: out))
+    }
+
     func testTypingLatencyThroughDefaultRegistry() async throws {
         guard let out = ProcessInfo.processInfo.environment["FOUNDRY_BENCH_OUT"] else { throw XCTSkip("set FOUNDRY_BENCH_OUT") }
         let diagnostics = DiagnosticsService()

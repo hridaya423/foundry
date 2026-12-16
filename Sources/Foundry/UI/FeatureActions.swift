@@ -232,6 +232,7 @@ extension CommandPanelState {
     }
 
     func toggleActions(dismiss: @escaping @MainActor @Sendable () -> Void) {
+        if compactCollapsed { return toggleHomeResults() }
         guard mode != .search else { return session.toggleActions() }
         if session.isShowingActions { return session.isShowingActions = false }
         guard let listed = featureActions(dismiss: dismiss), listed.actions.isEmpty == false else { return }

@@ -124,9 +124,13 @@ final class PanelRouter {
         panel?.emojiPicker.reset()
     }
 
-    func openFileShelf() {
+    func openFileShelf(selecting file: ShelfFile? = nil) {
         beginFeatureMode(.fileShelf)
-        panel?.fileShelf.selectFirst()
+        if let file {
+            panel?.fileShelf.select(id: file.id)
+        } else {
+            panel?.fileShelf.selectFirst()
+        }
     }
 
     func openClipboardHistory() {
@@ -209,12 +213,8 @@ final class PanelRouter {
             return true
         }
         if mode == .search {
-            // Raycast semantics: Esc clears the query first, then a second
-            // Esc dismisses the panel.
-            guard panel.session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
-                return false
-            }
-            panel.session.query = ""
+            guard !panel.session.query.isEmpty || panel.session.isBrowsingHome else { return false }
+            panel.session.resetHome()
             return true
         }
         if panel.feature(for: mode)?.clearFilter() == true {
@@ -234,16 +234,8 @@ final class PanelRouter {
         panel.session.isSearchLoading = false
         panel.session.isHomeLoading = false
         resetTransientFeatures()
-        panel.session.query = ""
+        panel.session.resetHome()
         panel.quickAI.resetTransientState()
-        panel.session.selectedResultID = nil
-        panel.session.isShowingActions = false
-        panel.session.selectedActionID = nil
-        panel.session.refreshHomeResults()
-        panel.widgetBoard.start()
-        if panel.settings.isAgentShelfVisible {
-            panel.agents.start()
-        }
     }
 
     static func regularRunningAppBundleIDs() -> Set<String> {

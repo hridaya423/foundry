@@ -206,7 +206,7 @@ export default function ClipboardStory({ progress, focus, animated }: {
   return (
     <motion.section
       className="clipboard-section"
-      id="clipboard"
+      id="clipboard" tabIndex={-1}
       aria-labelledby="clipboard-heading"
       data-stop="1.3"
       data-active={!animated || active}

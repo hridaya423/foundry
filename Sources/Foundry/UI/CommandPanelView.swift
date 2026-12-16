@@ -7,27 +7,13 @@ struct CommandPanelView: View {
     @Bindable var state: CommandPanelState
     let dismiss: () -> Void
 
-    private var fileShelf: FileShelfState
-    private var agents: AgentMonitorState
-    private var widgetBoard: WidgetBoardState
-
     @FocusState private var inputFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.foundryIncreaseContrast) private var increaseContrast
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isDropTargeted = false
     @State private var showsLoadingHairline = false
     @State private var visibleResultIDs: Set<String> = []
-    /// Replayed on every open: the content settles from 97% (1.1's entrance).
-
-    init(state: CommandPanelState, dismiss: @escaping () -> Void) {
-        self.state = state
-        self.dismiss = dismiss
-        self.fileShelf = state.fileShelf
-        self.agents = state.agents
-        self.widgetBoard = state.widgetBoard
-    }
 
     private var selectedAnswer: CommandResult? {
         guard let selectedResult = state.session.selectedResult,
@@ -42,21 +28,11 @@ struct CommandPanelView: View {
     }
 
     private var isHome: Bool {
-        state.mode == .search
-            && state.session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && selectedAnswer == nil
+        state.isHome && selectedAnswer == nil
     }
 
     private var nativeGlassEnabled: Bool {
         FoundryMaterialPolicy.currentRendering(reduceTransparency: reduceTransparency) == .nativeGlass
-    }
-
-    private var shouldShowHomeAccessory: Bool {
-        guard state.mode == .search,
-              state.session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        return fileShelf.files.isEmpty == false
-            || agents.visibleSessions.isEmpty == false
-            || widgetBoard.homeWidgets.contains { $0 != .agents }
     }
 
     var body: some View {
@@ -64,7 +40,7 @@ struct CommandPanelView: View {
             FeatureHeader(
                 showBack: state.mode != .search,
                 onBack: state.showHome,
-                showsHairline: nativeGlassEnabled == false,
+                showsHairline: !state.compactCollapsed && !state.showsHomeWidgets,
                 content: { surfaceHeader },
                 trailing: { surfaceHeaderTrailing }
             )
@@ -81,11 +57,15 @@ struct CommandPanelView: View {
                 showsLoadingHairline = true
             }
 
-            if state.compactCollapsed == false {
-                if shouldShowHomeAccessory {
-                    homeAccessoryStrip
-                }
+            if state.showsHomeWidgets {
+                HomeAccessoryStrip(state: state, dismiss: dismiss)
+                    .padding(.horizontal, FoundryTheme.Panel.widgetInset)
+                    .padding(.bottom, state.compactCollapsed ? FoundryTheme.Panel.widgetInset : 4)
+            }
 
+            if state.showsInlineDrop {
+                dropChooserSurface
+            } else if !state.compactCollapsed {
                 surfaceContent
                     .id(surfaceSpec.id)
 
@@ -124,8 +104,8 @@ struct CommandPanelView: View {
         let decorated = base
             .background(FoundryBackdrop(intensity: state.settings.themeIntensity, isOpaque: reduceTransparency))
             .overlay(shellChrome)
-            .clipShape(FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.panel, smoothing: 0.75))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(FoundryTheme.Panel.shape)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
         let highlighted = decorated
             .environment(\.foundryHoverHighlightsArmed, state.session.hoverHighlightsArmed)
@@ -144,7 +124,7 @@ struct CommandPanelView: View {
                         .padding(.horizontal, 12)
                         .frame(minHeight: FoundryTheme.Control.compact)
                 }
-                    .padding(.bottom, 50)
+                    .padding(.bottom, state.compactCollapsed ? FoundryTheme.Spacing.md : 50)
                     .padding(.horizontal, 18)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             }
@@ -187,7 +167,7 @@ struct CommandPanelView: View {
             }
             .overlay(alignment: .bottom) {
                 ZStack(alignment: .bottom) {
-                    if state.pendingDropURLs != nil {
+                    if state.pendingDropURLs != nil && !state.showsInlineDrop {
                         overlayScrim { state.pendingDropURLs = nil }
                         FoundryGlassSurface(role: .floatingOverlay, shape: RoundedRectangle(cornerRadius: FoundryTheme.Radius.popover, style: .continuous)) {
                             dropChooserSurface
@@ -216,8 +196,11 @@ struct CommandPanelView: View {
                     state.diagnostics.mark("results.paintCommitted")
                 }
             }
-            .onChange(of: state.compactCollapsed) { _, collapsed in
-                state.shell?.compactCollapseChanged(collapsed)
+            .onChange(of: state.widgetBoard.config.enabled.contains(.agents)) { _, _ in
+                state.updateHomePolling()
+            }
+            .onChange(of: state.panelHeight) { _, height in
+                state.shell?.panelHeightChanged(height)
             }
             .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted, perform: handleFileDrop)
             .onDeleteCommand {
@@ -255,11 +238,11 @@ struct CommandPanelView: View {
     private var shellChrome: some View {
         ZStack {
             if needsVisibleBorder {
-                FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.panel, smoothing: 0.75)
+                FoundryTheme.Panel.shape
                     .strokeBorder(borderStroke, lineWidth: 1)
             }
-            FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.panel, smoothing: 0.75)
-                .strokeBorder(innerHighlight, lineWidth: 0.5)
+            FoundryTheme.Panel.shape
+                .strokeBorder(FoundryTheme.Backdrop.rim, lineWidth: 1)
         }
         .allowsHitTesting(false)
     }
@@ -282,10 +265,6 @@ struct CommandPanelView: View {
 
     private func overlayAnimation(_ shown: Bool) -> Animation? {
         reduceMotion ? nil : (shown ? FoundryTheme.Motion.overlayIn : FoundryTheme.Motion.overlayOut)
-    }
-
-    private var innerHighlight: Color {
-        colorScheme == .dark ? FoundryTheme.onDarkFaint : FoundryTheme.onLightFaint
     }
 
     /// Per-mode metadata that isn't a view: the transition identity and the
@@ -391,6 +370,11 @@ struct CommandPanelView: View {
         case .scriptOutput:
             FeatureTitle(symbol: "terminal", title: LocalizedStringResource(stringLiteral: state.scriptOutput?.title ?? "Script Output"))
         case .search:
+            Image(systemName: state.session.isShowingActions ? "bolt" : "magnifyingglass")
+                .font(FoundryTheme.glyph(19, weight: .medium))
+                .foregroundStyle(FoundryTheme.textSecondary)
+                .frame(width: 22)
+                .accessibilityHidden(true)
             searchField
         }
     }
@@ -497,7 +481,8 @@ struct CommandPanelView: View {
     private var searchField: some View {
         LauncherSearchField(
             text: searchText,
-            placeholder: state.session.isShowingActions ? "Search actions…" : state.searchHint ?? "Search for apps and commands…",
+            placeholder: state.session.isShowingActions ? String(localized: "Search actions…")
+                : state.searchHint ?? String(localized: "Search apps and commands…"),
             onTab: {
                 guard state.session.isShowingActions == false else { return }
                 state.router.openQuickAI(initialPrompt: state.session.query)
@@ -505,7 +490,7 @@ struct CommandPanelView: View {
             onReturn: {
                 executeSelectedResult()
             },
-            onJump: { state.moveSelection($0) }
+            onMove: state.moveSelection
         )
         .frame(maxWidth: .infinity, alignment: .leading)
         .focused($inputFocused)
@@ -525,26 +510,40 @@ struct CommandPanelView: View {
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.7)))
             }
 
-            Button {
-                state.router.openQuickAI(initialPrompt: state.session.query)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkles")
-                        .font(FoundryTheme.Glyph.xs)
-                    Text("Ask AI")
-                        .font(FoundryTheme.body)
-                    Text("Tab")
-                        .font(FoundryTheme.Glyph.xs)
-                        .foregroundStyle(FoundryTheme.textQuaternary)
-                        .opacity(state.session.isShowingActions ? 0 : 1)
+            if !state.session.isShowingActions {
+                Button {
+                    state.router.openQuickAI(initialPrompt: state.session.query)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(FoundryTheme.Glyph.sm)
+                        Text("Ask AI")
+                            .font(FoundryTheme.body)
+                        KeycapHint(text: "Tab")
+                    }
+                    .foregroundStyle(FoundryTheme.textSecondary)
+                    .frame(height: FoundryTheme.Control.compact)
+                    .padding(.horizontal, 8)
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(FoundryTheme.textSecondary)
-                .frame(height: FoundryTheme.Control.compact)
-                .padding(.horizontal, 8)
+                .buttonStyle(FoundryQuietButtonStyle(highlightsOnHover: true))
+                .accessibilityLabel("Ask AI")
+                .help("Ask AI with Tab")
             }
-            .buttonStyle(FoundryQuietButtonStyle())
-            .accessibilityLabel("Ask AI")
-            .help("Ask AI with Tab")
+
+            if state.isHome, state.settings.windowMode != .expanded, !state.session.isShowingActions, state.pendingDropURLs == nil {
+                FoundryIconButton(
+                    systemName: state.compactCollapsed ? "chevron.down" : "chevron.up",
+                    accessibilityLabel: state.compactCollapsed ? String(localized: "Show results (↓)") : String(localized: "Hide results (Esc)"),
+                    action: state.toggleHomeResults
+                )
+                .overlay(alignment: .topTrailing) {
+                    if state.compactCollapsed, homeNotice != nil {
+                        Circle().fill(FoundryTheme.brand).frame(width: 6, height: 6)
+                            .accessibilityLabel(homeNotice ?? "")
+                    }
+                }
+            }
 
             if state.isActionInProgress {
                 FoundryIconButton(
@@ -618,33 +617,11 @@ struct CommandPanelView: View {
         }
     }
 
-    private var homeAccessoryStrip: some View {
-        HomeAccessoryStrip(
-            board: widgetBoard,
-            agents: agents,
-            fileShelf: fileShelf,
-            clipboard: state.clipboardHistory,
-            onAgentOpen: state.router.openAgents,
-            onShelfOpen: state.router.openFileShelf,
-            compactMaximum: 4,
-            compactBackground: false,
-            compactHeight: 44
-        )
-        .padding(.horizontal, 10)
-        .frame(height: FoundryTheme.Control.rowDouble)
-        .background(FoundryTheme.fillSubtle)
-        .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous))
-        .padding(.horizontal, 16)
-        .padding(.bottom, 4)
-        .animation(reduceMotion ? nil : FoundryTheme.Motion.state, value: fileShelf.files.count)
-        .animation(reduceMotion ? nil : FoundryTheme.Motion.state, value: agents.sessions.count)
-    }
-
     private var dropOverlay: some View {
-        FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.panel, smoothing: 0.75)
+        FoundryTheme.Panel.shape
             .fill(isDropTargeted ? FoundryTheme.fillSelected : Color.clear)
             .overlay(
-            FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.panel, smoothing: 0.75)
+            FoundryTheme.Panel.shape
                     .strokeBorder(isDropTargeted ? FoundryTheme.textQuaternary : Color.clear, style: StrokeStyle(lineWidth: 1.5, dash: [8, 7]))
             )
             .overlay {
@@ -659,7 +636,7 @@ struct CommandPanelView: View {
                     .padding(.horizontal, 22)
                     .padding(.vertical, 16)
                     .background(FoundryTheme.scrim)
-                    .clipShape(FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.popover, smoothing: 0.75))
+                    .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.popover, style: .continuous))
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: FoundryTheme.Motion.enterScale)))
                 }
             }

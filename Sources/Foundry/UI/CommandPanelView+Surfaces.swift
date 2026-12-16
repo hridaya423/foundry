@@ -8,22 +8,22 @@ extension CommandPanelView {
     var dropChooserSurface: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("Dropped \(state.pendingDropURLs?.count ?? 0) file\((state.pendingDropURLs?.count ?? 0) == 1 ? "" : "s")")
+                Text(dropTitle)
                     .font(FoundryTheme.micro)
-                    .foregroundStyle(FoundryTheme.textQuaternary)
+                    .foregroundStyle(FoundryTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer()
-                Text("esc")
-                    .font(FoundryTheme.micro)
-                    .foregroundStyle(FoundryTheme.textQuaternary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(FoundryTheme.fillTint)
-                    .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.badge, style: .continuous))
+                Button { state.pendingDropURLs = nil } label: {
+                    KeycapHint(text: "esc")
+                }
+                .buttonStyle(FoundryQuietButtonStyle())
+                .accessibilityLabel("Cancel")
             }
             .padding(.horizontal, 20)
             .frame(height: FoundryTheme.Control.row)
 
-            VStack(spacing: 2) {
+            VStack(spacing: FoundryTheme.Panel.dropSpacing) {
                 ForEach(Array(state.dropChoices.enumerated()), id: \.offset) { index, choice in
                     Button {
                         state.resolveDrop(choice)
@@ -49,8 +49,14 @@ extension CommandPanelView {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.bottom, 10)
+            .padding(.bottom, FoundryTheme.Panel.dropInset)
         }
+    }
+
+    private var dropTitle: String {
+        let files = state.pendingDropURLs ?? []
+        if files.count == 1, let file = files.first { return file.lastPathComponent }
+        return String(localized: "\(files.count) files")
     }
 
     func overlayScrim(dismiss: @escaping () -> Void) -> some View {

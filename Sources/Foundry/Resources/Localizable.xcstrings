@@ -36,9 +36,6 @@
     "%@ Is Taken. Choose Another Shortcut…" : {
 
     },
-    "%@ answers Tab" : {
-
-    },
     "%@ characters" : {
 
     },
@@ -67,21 +64,8 @@
     "%@ is not running" : {
 
     },
-    "%@ is taken by another app. Record a different shortcut." : {
-
-    },
     "%@ moved to ⌥ Space" : {
 
-    },
-    "%@ opened. %@ works from any app." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "%1$@ opened. %2$@ works from any app."
-          }
-        }
-      }
     },
     "%@ opens Foundry" : {
 
@@ -108,12 +92,6 @@
           }
         }
       }
-    },
-    "%@ use ⌘ Space." : {
-
-    },
-    "%@ uses ⌘ Space." : {
-
     },
     "%@ · %@" : {
       "localizations" : {
@@ -230,9 +208,6 @@
     "%lld%%" : {
 
     },
-    "%lld°" : {
-
-    },
     "+ %lld more" : {
 
     },
@@ -263,6 +238,9 @@
     "1 year" : {
 
     },
+    "100%" : {
+
+    },
     "3 months" : {
 
     },
@@ -285,6 +263,9 @@
           }
         }
       }
+    },
+    "A summary of the last item you copied" : {
+
     },
     "AI Settings…" : {
 
@@ -325,6 +306,9 @@
 
     },
     "Add a running app to the exclusion list" : {
+
+    },
+    "Add a widget below to show it under Search." : {
 
     },
     "Add an API key before listing models." : {
@@ -373,9 +357,6 @@
     "Aliases" : {
 
     },
-    "All available widgets are already on Home." : {
-
-    },
     "All pages — e.g. 1-3, 5" : {
 
     },
@@ -416,7 +397,7 @@
         }
       }
     },
-    "Another app has ⌘ Space." : {
+    "Appears when you have a recent coding session" : {
 
     },
     "Apply" : {
@@ -532,6 +513,9 @@
     "Cancel download" : {
 
     },
+    "Cancel recording" : {
+
+    },
     "Cancel ⌘." : {
 
     },
@@ -556,6 +540,15 @@
 
     },
     "Change Download Folder…" : {
+
+    },
+    "Change other shortcuts?" : {
+
+    },
+    "Change who uses ⌘ Space…" : {
+
+    },
+    "Changing shortcuts" : {
 
     },
     "Charge level and state" : {
@@ -597,7 +590,19 @@
     "Choose a model available through ChatGPT" : {
 
     },
+    "Choose a shortcut in Settings" : {
+
+    },
+    "Choose another shortcut" : {
+
+    },
     "Choose or drop files to convert" : {
+
+    },
+    "Choose what you see when you open Foundry." : {
+
+    },
+    "Choose your shortcut" : {
 
     },
     "City name" : {
@@ -709,9 +714,6 @@
 
     },
     "Commands" : {
-
-    },
-    "Compact panel" : {
 
     },
     "Complete ChatGPT sign-in in your browser." : {
@@ -861,6 +863,9 @@
 
     },
     "Copy answer" : {
+
+    },
+    "Copy saved snippets into Foundry. The originals stay in place." : {
 
     },
     "Copy text, files, or images while Foundry is running and they will appear here." : {
@@ -1194,15 +1199,11 @@
     "Couldn't stop the process on port %lld" : {
 
     },
-    "Couldn’t change %@. Change its hotkey in %@ settings." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Couldn’t change %1$@. Change its hotkey in %2$@ settings."
-          }
-        }
-      }
+    "Couldn’t change %@’s shortcut." : {
+
+    },
+    "Couldn’t open %@" : {
+
     },
     "Count words, characters, lines, and paragraphs as you type." : {
 
@@ -1225,9 +1226,6 @@
 
     },
     "Credential stored in Keychain." : {
-
-    },
-    "Current clipboard text size" : {
 
     },
     "Current conditions for a city" : {
@@ -1295,6 +1293,9 @@
     "Disk Used" : {
 
     },
+    "Disk used" : {
+
+    },
     "Dismiss" : {
 
     },
@@ -1360,16 +1361,6 @@
     "Drop to shelve, convert or compress" : {
 
     },
-    "Dropped %lld file%@" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Dropped %1$lld file%2$@"
-          }
-        }
-      }
-    },
     "Duplicate" : {
 
     },
@@ -1388,6 +1379,9 @@
       }
     },
     "Edit Snippet" : {
+
+    },
+    "Edit Widgets…" : {
 
     },
     "Edited %@" : {
@@ -1417,6 +1411,9 @@
     "Endpoint" : {
 
     },
+    "Enter a city below to show the weather" : {
+
+    },
     "Enter a decimal value, prefixed value like 0xff, or radix notation like 16 ff." : {
 
     },
@@ -1437,6 +1434,9 @@
     "Enter a new name." : {
 
     },
+    "Enter a ticker below to show a quote" : {
+
+    },
     "Enter a valid Ollama endpoint." : {
 
     },
@@ -1447,9 +1447,6 @@
 
     },
     "Enter an absolute HTTP or HTTPS endpoint without embedded credentials." : {
-
-    },
-    "Everything on your Mac, one keystroke away." : {
 
     },
     "Expand after" : {
@@ -1610,16 +1607,13 @@
     "Foundry could not load its settings. Editing is disabled until they are reset. %@" : {
 
     },
-    "Foundry lives in the menu bar" : {
+    "Foundry couldn’t register %@. Select Change to record a new shortcut." : {
 
     },
     "Foundry menu" : {
 
     },
     "Foundry moves and resizes the frontmost window. Nothing else." : {
-
-    },
-    "Foundry reads what you already saved. Nothing in the other app changes." : {
 
     },
     "Foundry relies on a private, undocumented Codex endpoint that OpenAI has not published and may change or shut down without notice. OAuth credentials are stored only in the macOS Keychain; Foundry never reads browser cookies." : {
@@ -1632,19 +1626,28 @@
         }
       }
     },
+    "Foundry will move %@ to ⌥ Space and restart any of those apps that are running." : {
+
+    },
+    "Foundry will turn off Spotlight’s ⌘ Space shortcut." : {
+
+    },
     "Foundry won’t open after a restart. Start it at login?" : {
 
     },
     "Foundry works without any of these. Each one unlocks specific features, and macOS asks only when you use them." : {
 
     },
-    "Free space on Macintosh HD" : {
+    "Free space" : {
+
+    },
+    "Free space on your startup disk" : {
+
+    },
+    "Full list" : {
 
     },
     "Generate" : {
-
-    },
-    "Get started" : {
 
     },
     "Give ⌘ Space Back" : {
@@ -1682,16 +1685,25 @@
     "Hid every app" : {
 
     },
+    "Hidden on Macs without a battery" : {
+
+    },
+    "Hide results (Esc)" : {
+
+    },
     "Hide settings for %@" : {
+
+    },
+    "Hold Command, Option or Control and press a key. Press Escape to cancel." : {
 
     },
     "Home" : {
 
     },
-    "Home accessories" : {
+    "Home layout" : {
 
     },
-    "Home strip" : {
+    "Home widgets" : {
 
     },
     "Hotkey" : {
@@ -1811,9 +1823,6 @@
     "Its API key is deleted from the Keychain." : {
 
     },
-    "Its icon opens the panel and Settings." : {
-
-    },
     "JSON" : {
 
     },
@@ -1830,6 +1839,12 @@
 
     },
     "Keep typing a file name." : {
+
+    },
+    "Keep your shortcut available after a restart." : {
+
+    },
+    "Keep ⌘ Space for %@. Use ⌥ Space for Foundry or record your own." : {
 
     },
     "Keychain credential stored" : {
@@ -1863,6 +1878,12 @@
 
     },
     "Live updates are off. Open Settings › Agents." : {
+
+    },
+    "Load Average" : {
+
+    },
+    "Load average" : {
 
     },
     "Loading" : {
@@ -1910,9 +1931,6 @@
     "Models" : {
 
     },
-    "Month at a glance" : {
-
-    },
     "Move %@ down" : {
 
     },
@@ -1934,9 +1952,6 @@
       }
     },
     "Moved “%@” to Trash" : {
-
-    },
-    "Moving %@ to ⌥ Space" : {
 
     },
     "Name" : {
@@ -1967,9 +1982,6 @@
 
     },
     "No %@ in your history" : {
-
-    },
-    "No Home widgets yet. Add one below." : {
 
     },
     "No QR code found in %@" : {
@@ -2114,9 +2126,6 @@
     "Now a key" : {
 
     },
-    "Now open something" : {
-
-    },
     "OK" : {
 
     },
@@ -2136,6 +2145,9 @@
     "Offline" : {
 
     },
+    "Offline · last known" : {
+
+    },
     "Ollama returned invalid model data." : {
 
     },
@@ -2148,9 +2160,6 @@
           }
         }
       }
-    },
-    "One keystroke opens everything" : {
-
     },
     "One placeholder to fill in" : {
 
@@ -2186,10 +2195,34 @@
     "Open Actions (⌘K) to change the folder." : {
 
     },
+    "Open Activity Monitor" : {
+
+    },
     "Open Agent Settings" : {
 
     },
+    "Open Agents" : {
+
+    },
+    "Open Battery settings" : {
+
+    },
+    "Open Calendar" : {
+
+    },
+    "Open Clipboard History" : {
+
+    },
+    "Open Clock" : {
+
+    },
     "Open Download Folder" : {
+
+    },
+    "Open Downloads in Finder" : {
+
+    },
+    "Open File Shelf" : {
 
     },
     "Open Foundry" : {
@@ -2201,10 +2234,16 @@
     "Open Foundry from anywhere" : {
 
     },
-    "Open Keyboard Shortcuts" : {
+    "Open Foundry or Settings from the menu bar" : {
+
+    },
+    "Open Keyboard Settings" : {
 
     },
     "Open Link" : {
+
+    },
+    "Open Network settings" : {
 
     },
     "Open Settings" : {
@@ -2213,19 +2252,22 @@
     "Open Source Page" : {
 
     },
+    "Open Stocks" : {
+
+    },
+    "Open Weather" : {
+
+    },
     "Open With the Default App" : {
 
     },
     "Open With…" : {
 
     },
-    "Open agent session" : {
+    "Open disk in Finder" : {
 
     },
     "Open network" : {
-
-    },
-    "Open waiting files" : {
 
     },
     "Opened %@" : {
@@ -2340,30 +2382,19 @@
     "Preparing command catalog…" : {
 
     },
-    "Press %@, type %@, and press Return to open %@." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Press %1$@, type %2$@, and press Return to open %3$@."
-          }
-        }
-      }
+    "Press %@ whenever you need Foundry again." : {
+
     },
-    "Press %@, type %@, and press Return." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Press %1$@, type %2$@, and press Return."
-          }
-        }
-      }
+    "Press %@, type an app’s name and press Return." : {
+
     },
     "Press shortcut…" : {
 
     },
     "Press the new shortcut" : {
+
+    },
+    "Press ↓ to see widgets and results." : {
 
     },
     "Press ⌘1 to show everything." : {
@@ -2473,6 +2504,9 @@
         }
       }
     },
+    "RAM" : {
+
+    },
     "Ran “%@”" : {
 
     },
@@ -2502,10 +2536,7 @@
     "Recent files in Downloads" : {
 
     },
-    "Recent local coding sessions" : {
-
-    },
-    "Record Your Own" : {
+    "Record a shortcut" : {
 
     },
     "Recording a new shortcut" : {
@@ -2573,7 +2604,7 @@
     "Remove Profile…" : {
 
     },
-    "Remove a widget to add another." : {
+    "Remove Widget" : {
 
     },
     "Remove all %lld files from the shelf?" : {
@@ -2606,10 +2637,13 @@
     "Renamed to “%@”" : {
 
     },
-    "Reopen sooner to resume where you were" : {
+    "Reopen sooner to resume an unfinished search" : {
 
     },
     "Replace" : {
+
+    },
+    "Replace %@" : {
 
     },
     "Replace the selection in %@" : {
@@ -2670,6 +2704,9 @@
           }
         }
       }
+    },
+    "Result selected. Return to the guide to set your shortcut." : {
+
     },
     "Resume" : {
 
@@ -2751,7 +2788,19 @@
     "Scripts in this folder are not trusted" : {
 
     },
+    "Search" : {
+
+    },
+    "Search & widgets" : {
+
+    },
     "Search Files" : {
+
+    },
+    "Search actions…" : {
+
+    },
+    "Search apps and commands…" : {
 
     },
     "Search chats…" : {
@@ -2767,6 +2816,15 @@
 
     },
     "Search folders" : {
+
+    },
+    "Search for Maps" : {
+
+    },
+    "Search from any app" : {
+
+    },
+    "Search only" : {
 
     },
     "Search sensitivity" : {
@@ -2804,10 +2862,7 @@
     "Set Up" : {
 
     },
-    "Set city" : {
-
-    },
-    "Set symbol" : {
+    "Setting up ⌘ Space" : {
 
     },
     "Settings" : {
@@ -2862,10 +2917,13 @@
     "Show in menu bar" : {
 
     },
-    "Show only the search bar until you type" : {
+    "Show results (↓)" : {
 
     },
     "Show settings for %@" : {
+
+    },
+    "Show widgets and results from the start." : {
 
     },
     "Shut Down" : {
@@ -2902,10 +2960,10 @@
     "Skin tone (⌘1–6)" : {
 
     },
-    "Skip" : {
+    "Skip setup" : {
 
     },
-    "Skip setup" : {
+    "Skip trial" : {
 
     },
     "Skipped folders" : {
@@ -2970,9 +3028,6 @@
     "Snippets" : {
 
     },
-    "So the shortcut works after a restart." : {
-
-    },
     "Some commands couldn't load: %@" : {
 
     },
@@ -2980,12 +3035,6 @@
 
     },
     "Source language" : {
-
-    },
-    "Spotlight still has ⌘ Space." : {
-
-    },
-    "Spotlight’s ⌘ Space turned off" : {
 
     },
     "Start Foundry automatically when you sign in" : {
@@ -3007,9 +3056,6 @@
           }
         }
       }
-    },
-    "Starts when you log in" : {
-
     },
     "Step %lld of %lld" : {
       "localizations" : {
@@ -3045,6 +3091,9 @@
     "Subtle taps for drops, snippet expansion, and celebrations" : {
 
     },
+    "Suggested" : {
+
+    },
     "Suggested shortcut" : {
 
     },
@@ -3076,12 +3125,6 @@
 
     },
     "System thermal pressure" : {
-
-    },
-    "Tab" : {
-
-    },
-    "Take ⌘ Space" : {
 
     },
     "Target language" : {
@@ -3166,12 +3209,6 @@
     "That’s it. %@, a few letters, Return." : {
 
     },
-    "That’s the whole idea" : {
-
-    },
-    "That’s the whole idea. %@ opened." : {
-
-    },
     "The file no longer exists" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3237,6 +3274,9 @@
     "Timestamp" : {
 
     },
+    "Today and the current week when space allows" : {
+
+    },
     "Today's day and date" : {
 
     },
@@ -3281,6 +3321,12 @@
     "Try a feeling or an object, like “happy” or “pizza”." : {
 
     },
+    "Try search" : {
+
+    },
+    "Try search again" : {
+
+    },
     "Try this profile after temporary provider failures" : {
 
     },
@@ -3297,12 +3343,6 @@
         }
       }
     },
-    "Turning off Spotlight’s ⌘ Space" : {
-
-    },
-    "Type %@ and press Return" : {
-
-    },
     "Type a decimal, hex (0x), octal (0o) or binary (0b) number." : {
 
     },
@@ -3312,7 +3352,16 @@
     "Type a keyword and your query, for example “g swift concurrency”. Use {argument}, {clipboard}, {selection}, {date} or {time} in the link. {selection} needs Accessibility access." : {
 
     },
+    "Type an app name and press Return" : {
+
+    },
+    "Type an app name or try" : {
+
+    },
     "Type an app, a file, or something you copied" : {
+
+    },
+    "Type or press ↓ to see results." : {
 
     },
     "Unavailable" : {
@@ -3370,6 +3419,9 @@
 
     },
     "Use “%@” with…" : {
+
+    },
+    "Use ⌘ Space for Foundry" : {
 
     },
     "Use ⌥ Space" : {
@@ -3464,10 +3516,16 @@
     "You can download it again later." : {
 
     },
+    "You can still search while Foundry changes the shortcut." : {
+
+    },
     "You're running Foundry straight from the disk image, so macOS is keeping it in a temporary sandbox. Features like launch at login won't work until it's installed. Quit, drag Foundry into Applications from the DMG window, then open it again." : {
 
     },
     "Your item is copied. Press ⌘V to paste it now." : {
+
+    },
+    "Your search shortcut" : {
 
     },
     "^[%lld script](inflect: true) · %@" : {
@@ -3487,9 +3545,6 @@
 
     },
     "e.g. AAPL" : {
-
-    },
-    "esc" : {
 
     },
     "files" : {
@@ -3525,6 +3580,9 @@
       }
     },
     "nothing copied" : {
+
+    },
+    "offline" : {
 
     },
     "or click to choose images, documents,\nmedia or archives" : {
@@ -3577,7 +3635,7 @@
     "↵" : {
 
     },
-    "⌘ Space is yours" : {
+    "⌘ Space is unavailable. Try ⌥ Space or record your own." : {
 
     },
     "✋%@" : {

@@ -21,7 +21,6 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         state.markPresented()
         let window = window ?? makeWindow()
         self.window = window
-        keyboard.start()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         window.center()
@@ -61,6 +60,11 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         keyboard.resync()
+        keyboard.start()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        keyboard.stop()
     }
 
     func windowWillClose(_ notification: Notification) {

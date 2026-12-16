@@ -33,18 +33,17 @@ struct BrandHeadline: View {
     }
 }
 
-/// The orange call to action with its Return keycap. Until the step's task
-/// is done it waits as a quiet outline, and Return doesn't press it.
 struct BrandPrimaryButtonStyle: ButtonStyle {
     static let height: CGFloat = 44
-    var ready = true
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: FoundryTheme.Radius.row, style: .continuous)
         HStack(spacing: 12) {
             configuration.label
-            if ready {
+            if enabled {
                 Image(systemName: "return")
                     .font(FoundryTheme.Glyph.xs.weight(.semibold))
                     .frame(width: 22, height: 22)
@@ -53,15 +52,15 @@ struct BrandPrimaryButtonStyle: ButtonStyle {
         }
         .font(Brand.button)
         .tracking(Brand.bodyTracking)
-        .foregroundStyle(ready ? Brand.ink : Brand.text)
+        .foregroundStyle(enabled ? Brand.ink : Brand.text)
         .padding(.horizontal, 16)
         // One width on every step, so Back never moves.
         .frame(minWidth: 172, minHeight: Self.height)
-        .background(shape.fill(ready ? Brand.accent : Brand.rowTop))
-        .overlay(shape.strokeBorder(Brand.line, lineWidth: 1).opacity(ready ? 0 : 1))
-        .animation(Brand.Motion.state, value: ready)
+        .background(shape.fill(enabled ? Brand.accent : Brand.rowTop))
+        .overlay(shape.strokeBorder(Brand.line, lineWidth: 1).opacity(enabled ? 0 : 1))
+        .animation(Brand.Motion.state, value: enabled)
         .brightness(hovering && configuration.isPressed == false ? 0.04 : 0)
-        .scaleEffect(configuration.isPressed ? 0.97 : 1)
+        .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
         .animation(configuration.isPressed ? Brand.Motion.press : Brand.Motion.release, value: configuration.isPressed)
         .animation(Brand.Motion.state, value: hovering)
         .onHover { hovering = $0 }
@@ -70,6 +69,7 @@ struct BrandPrimaryButtonStyle: ButtonStyle {
 
 /// The website's row surface as a button.
 struct BrandSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -80,22 +80,21 @@ struct BrandSecondaryButtonStyle: ButtonStyle {
             .padding(.horizontal, 16)
             .frame(height: FoundryTheme.Control.row)
             .background(BrandRowSurface(radius: 6, lifted: hovering))
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
             .animation(configuration.isPressed ? Brand.Motion.press : Brand.Motion.release, value: configuration.isPressed)
             .onHover { hovering = $0 }
     }
 }
 
 struct BrandQuietButtonStyle: ButtonStyle {
-    /// For ways out the user rarely needs, like skipping setup.
-    var dim = false
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Brand.quiet)
             .tracking(Brand.bodyTracking)
-            .foregroundStyle(hovering ? Brand.text : (dim ? Brand.faint : Brand.muted))
+            .foregroundStyle(hovering ? Brand.text : Brand.muted)
+            .frame(minHeight: FoundryTheme.Control.row)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? FoundryTheme.Alpha.pressed : 1)
             .animation(Brand.Motion.state, value: hovering)
@@ -224,7 +223,6 @@ struct ProgressTiles: View {
 /// Staggered entrance for a step's pieces.
 struct Reveal<Content: View>: View {
     let index: Int
-    var after: Double = 0
     @ViewBuilder var content: Content
     @State private var shown = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -234,7 +232,7 @@ struct Reveal<Content: View>: View {
             .opacity(shown ? 1 : 0)
             .offset(y: shown || reduceMotion ? 0 : Brand.Motion.rise)
             .onAppear {
-                withAnimation(Brand.Motion.enter.delay(after + Double(index) * Brand.Motion.stagger)) {
+                withAnimation(reduceMotion ? nil : Brand.Motion.enter.delay(Double(index) * Brand.Motion.stagger)) {
                     shown = true
                 }
             }

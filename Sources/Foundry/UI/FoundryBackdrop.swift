@@ -36,11 +36,13 @@ struct FoundryBackdrop: View {
     var isOpaque = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.foundryIncreaseContrast) private var increaseContrast
 
     private var panelWash: Color {
-        colorScheme == .dark
-            ? FoundryTheme.dark(FoundryTheme.Backdrop.darkWash * intensity)
-            : FoundryTheme.light(FoundryTheme.Backdrop.lightWash * intensity)
+        let strength = increaseContrast ? 1 : pow(min(1, max(0, intensity)), 2)
+        return colorScheme == .dark
+            ? FoundryTheme.dark(FoundryTheme.Backdrop.darkWash * strength)
+            : FoundryTheme.light(FoundryTheme.Backdrop.lightWash * strength)
     }
 
     var body: some View {
@@ -59,18 +61,15 @@ struct FoundryBackdrop: View {
             } else {
                 #if compiler(>=6.2)
                 if #available(macOS 26.0, *) {
-                    ZStack {
-                        Color.clear
-                            .glassEffect(.regular, in: FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.panel, smoothing: 0.75))
-                        FoundrySmoothedRectangle(cornerRadius: FoundryTheme.Radius.panel, smoothing: 0.75)
-                            .fill(panelWash)
-                    }
+                    Color.clear.glassEffect(.regular, in: FoundryTheme.Panel.shape)
                 } else {
                     legacyGlass
                 }
                 #else
                 legacyGlass
                 #endif
+                panelWash
+                FoundryTheme.Backdrop.sheen
             }
         }
         .ignoresSafeArea()
@@ -79,6 +78,5 @@ struct FoundryBackdrop: View {
     @ViewBuilder
     private var legacyGlass: some View {
         VisualEffectView(material: .hudWindow, blendingMode: .behindWindow)
-        panelWash
     }
 }

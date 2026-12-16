@@ -11,7 +11,7 @@ protocol ShellPort: AnyObject {
     func hotkeyChanged(_ hotkey: FoundryHotkey) throws
     func commandPreferencesChanged()
     func menuBarIconVisibilityChanged(_ visible: Bool)
-    func compactCollapseChanged(_ collapsed: Bool)
+    func panelHeightChanged(_ height: CGFloat)
     /// Makes the panel visible without resetting session state — for
     /// prompts that must surface while the panel is hidden (e.g. a
     /// destructive action invoked by hotkey).

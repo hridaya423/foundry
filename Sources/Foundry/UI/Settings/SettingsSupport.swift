@@ -1,5 +1,23 @@
 import SwiftUI
 
+extension WindowMode {
+    var title: LocalizedStringResource {
+        switch self {
+        case .standard: "Search & widgets"
+        case .compact: "Search only"
+        case .expanded: "Full list"
+        }
+    }
+
+    var detail: LocalizedStringResource {
+        switch self {
+        case .standard: "Type or press ↓ to see results."
+        case .compact: "Press ↓ to see widgets and results."
+        case .expanded: "Show widgets and results from the start."
+        }
+    }
+}
+
 enum SettingsCategory: String, CaseIterable, Identifiable {
     case general
     case commands

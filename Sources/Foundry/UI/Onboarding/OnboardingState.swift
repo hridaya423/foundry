@@ -1,10 +1,7 @@
 import AppKit
 import Foundation
 import FoundryServices
-#if canImport(FoundationModels)
-import FoundationModels
 import Observation
-#endif
 
 enum OnboardingStep: Int, CaseIterable {
     case welcome
@@ -28,6 +25,9 @@ enum SpotlightShortcut {
 
     static func isEnabled(symbolicHotKeys: [String: Any]?) -> Bool {
         guard let entry = symbolicHotKeys?[symbolicHotKeyID] as? [String: Any] else { return true }
+        if let value = entry["value"] as? [String: Any], let keys = value["parameters"] as? [Int], keys.count == 3 {
+            guard keys[1] == Int(FoundryHotkey.commandSpace.keyCode), keys[2] == Int(NSEvent.ModifierFlags.command.rawValue) else { return false }
+        }
         if let enabled = entry["enabled"] as? Bool { return enabled }
         if let enabled = entry["enabled"] as? Int { return enabled != 0 }
         return true
@@ -79,9 +79,8 @@ final class OnboardingState {
     private(set) var commandSpaceHolders: [String] = []
     private(set) var commandSpaceUnreachable = false
     private(set) var importSources: [ImportSource] = []
-    private(set) var chosenAI: String?
-    var startsAtLogin = true
-    var isWaitingForSpotlight = false
+    var startsAtLogin: Bool
+    private(set) var isWaitingForSpotlight = false
 
     let panel: CommandPanelState
     let permissions: PermissionHealthState
@@ -92,22 +91,24 @@ final class OnboardingState {
     private let version: String
     private var spotlightPoll: Timer?
     private let detectImportSources: () -> [ImportSource]
-    private let appleIntelligence: () -> Bool
     private let registerLoginItem: (Bool) -> Void
 
     init(panel: CommandPanelState, permissions: PermissionHealthState, localState: LocalStateStore = .shared,
         version: String = OnboardingState.currentVersion,
         importSources: @escaping () -> [ImportSource] = OnboardingState.detectImportSources,
-        appleIntelligence: @escaping () -> Bool = { OnboardingState.appleIntelligenceAvailable },
         registerLoginItem: ((Bool) -> Void)? = nil) {
         self.panel = panel
         self.permissions = permissions
         self.localState = localState
         self.version = version
         self.detectImportSources = importSources
-        self.appleIntelligence = appleIntelligence
+        self.startsAtLogin = panel.settings.launchAtLoginAvailable && panel.settings.launchAtLoginEnabled
         self.registerLoginItem = registerLoginItem ?? { [weak panel] in panel?.settings.setLaunchAtLogin($0) }
         self.step = localState.get(\.onboardingStep).flatMap(OnboardingStep.init(rawValue:)) ?? .welcome
+        if step == .bringYourStuff || step == .done {
+            self.importSources = importSources()
+            if self.importSources.isEmpty { step = .done }
+        }
     }
 
     static var currentVersion: String {
@@ -128,13 +129,14 @@ final class OnboardingState {
     private func neighbour(of step: OnboardingStep, forward: Bool) -> OnboardingStep? {
         guard var candidate = OnboardingStep(rawValue: step.rawValue + (forward ? 1 : -1)) else { return nil }
         if candidate == .bringYourStuff {
-            if forward { importSources = detectImportSources() }
+            if forward, importSources.isEmpty { importSources = detectImportSources() }
             if importSources.isEmpty { candidate = forward ? .done : .shortcut }
         }
         return candidate
     }
 
     func advance() {
+        if step == .shortcut, needsShortcutChoice { useOptionSpace() }
         guard let next = neighbour(of: step, forward: true) else { return finish() }
         go(to: next)
     }
@@ -147,14 +149,16 @@ final class OnboardingState {
     func go(to next: OnboardingStep) {
         step = next
         if next == .bringYourStuff, importSources.isEmpty { importSources = detectImportSources() }
-        if next == .done { chooseAI() }
         localState.set(\.onboardingStep, next.rawValue)
         onStepChanged?(next)
     }
 
     func finish() {
-        settleShortcut()
-        if startsAtLogin { registerLoginItem(true) }
+        guard hasEnded == false else { return }
+        if needsShortcutChoice { useOptionSpace() }
+        if startsAtLogin != (panel.settings.launchAtLoginAvailable && panel.settings.launchAtLoginEnabled) {
+            registerLoginItem(startsAtLogin)
+        }
         end()
         onStepChanged?(.done)
         onFinish?()
@@ -164,19 +168,12 @@ final class OnboardingState {
     func abandon(rivals: [LauncherRival] = LauncherRival.all,
         spotlightEnabled: () -> Bool = SpotlightShortcut.isEnabledOnThisMac) {
         guard hasEnded == false else { return }
-        settleShortcut(rivals: rivals, spotlightEnabled: spotlightEnabled)
+        if step != .done, !didClaimCommandSpace, panel.settings.hotkey == .commandSpace,
+           commandSpaceUnreachable || spotlightEnabled() || rivals.contains(where: { $0.holdsCommandSpace() }) {
+            useOptionSpace()
+        }
         end()
         onFinish?()
-    }
-
-    /// If ⌘ Space is still someone else's and the user never agreed to take
-    /// it, Foundry falls back to ⌥ Space so it is never left without a shortcut.
-    private func settleShortcut(rivals: [LauncherRival] = LauncherRival.all,
-        spotlightEnabled: () -> Bool = SpotlightShortcut.isEnabledOnThisMac) {
-        guard didClaimCommandSpace == false, panel.settings.hotkey == .commandSpace else { return }
-        if commandSpaceUnreachable || spotlightEnabled() || rivals.contains(where: { $0.holdsCommandSpace() }) {
-            panel.settings.setHotkey(.optionSpace)
-        }
     }
 
     private var hasEnded = false
@@ -195,22 +192,45 @@ final class OnboardingState {
         hasEnded = false
         didLaunch = false
         openedWithoutLaunch = false
+        startsAtLogin = panel.settings.launchAtLoginAvailable && panel.settings.launchAtLoginEnabled
+        importSources = []
+        takeovers = []
+        didClaimCommandSpace = false
+        didClaimSpotlight = false
+        spotlightHoldsCommandSpace = false
+        commandSpaceUnreachable = false
+        commandSpaceHolders = []
+        stopWaitingForSpotlight()
         go(to: .welcome)
     }
+
+    var trialActive: Bool { !hasEnded && step == .shortcut && !didLaunch }
+
+    func trySearch(query: String = "") {
+        guard !hasEnded, step == .welcome || step == .shortcut, !panel.isPanelOpen else { return }
+        if step == .welcome { advance() }
+        panel.lastClosedAt = nil
+        panel.resetForOpen()
+        if trialActive { panel.searchHint = Self.trialHint }
+        if !query.isEmpty { panel.session.query = query }
+        panel.shell?.ensurePanelVisible()
+    }
+
+    static let trialHint = String(localized: "Type an app name and press Return")
 
     /// Fires once when the first real launch happens during the shortcut step.
     var onDidTryPanel: (() -> Void)?
 
     /// A result ran from the panel. Opening and closing it is not enough.
     func completeTryIt() {
-        guard step == .shortcut, didLaunch == false else { return }
+        guard trialActive else { return }
         didLaunch = true
         panel.searchHint = nil
         onDidTryPanel?()
     }
 
     func panelClosedWithoutLaunch() {
-        guard step == .shortcut, didLaunch == false else { return }
+        guard trialActive else { return }
         openedWithoutLaunch = true
     }
 
@@ -222,36 +242,55 @@ final class OnboardingState {
 
     func detectCommandSpaceHolders(rivals: [LauncherRival] = LauncherRival.all,
         spotlightEnabled: () -> Bool = SpotlightShortcut.isEnabledOnThisMac) {
-        guard didClaimCommandSpace == false else { return }
+        guard !changingShortcut else { return }
         commandSpaceHolders = (spotlightEnabled() ? ["Spotlight"] : []) + rivals.filter { $0.holdsCommandSpace() }.map(\.name)
     }
 
+    var changingShortcut: Bool {
+        isWaitingForSpotlight || takeovers.contains { $0.status == .working }
+    }
+
+    var shortcutUnavailable: Bool {
+        panel.settings.launcherHotkeyFailed || commandSpaceUnreachable || changingShortcut
+            || (panel.settings.hotkey == .commandSpace && takeovers.contains { $0.status == .failed })
+    }
+
+    var shortcutConsequences: String {
+        let others = commandSpaceHolders.filter { $0 != "Spotlight" }
+        var changes: [String] = []
+        if commandSpaceHolders.contains("Spotlight") {
+            changes.append(String(localized: "Foundry will turn off Spotlight’s ⌘ Space shortcut."))
+        }
+        if !others.isEmpty {
+            let names = others.formatted(.list(type: .and))
+            changes.append(String(localized: "Foundry will move \(names) to ⌥ Space and restart any of those apps that are running."))
+        }
+        return changes.joined(separator: " ")
+    }
+
+    func confirmCommandSpace() {
+        let approved = commandSpaceHolders
+        guard !approved.isEmpty else { return }
+        claimCommandSpace(rivals: LauncherRival.all.filter { approved.contains($0.name) },
+                          spotlightEnabled: { approved.contains("Spotlight") && SpotlightShortcut.isEnabledOnThisMac() })
+    }
+
+    var needsShortcutChoice: Bool {
+        panel.settings.hotkey == .commandSpace && (commandSpaceUnreachable || (!didClaimCommandSpace && !commandSpaceHolders.isEmpty))
+    }
+
     func useOptionSpace() {
+        setShortcut(.optionSpace)
+    }
+
+    func setShortcut(_ shortcut: FoundryHotkey) {
+        stopWaitingForSpotlight()
+        if shortcut != .commandSpace { didClaimCommandSpace = false }
+        panel.settings.setHotkey(shortcut)
+        guard panel.settings.hotkey == shortcut else { return }
         commandSpaceHolders = []
         commandSpaceUnreachable = false
-        panel.settings.setHotkey(.optionSpace)
-    }
-
-    struct SuggestedLaunch: Equatable {
-        let name: String
-        let prefix: String
-    }
-
-    /// A running app that is not Foundry, Finder or the frontmost app; Safari otherwise.
-    static func suggestedLaunch(running: [(name: String, bundleID: String)], frontmost: String?) -> SuggestedLaunch {
-        let excluded: Set<String> = ["com.apple.finder", Bundle.main.bundleIdentifier ?? "app.foundry", frontmost ?? ""]
-        let name = running.first { app in
-            excluded.contains(app.bundleID) == false && app.name.count <= 14
-                && app.name.allSatisfy { $0.isLetter || $0 == " " } && app.name.count >= 2
-        }?.name ?? "Safari"
-        return SuggestedLaunch(name: name, prefix: String(name.prefix(2)).lowercased())
-    }
-
-    static func suggestedLaunchOnThisMac() -> SuggestedLaunch {
-        let running = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
-            .compactMap { app in app.localizedName.flatMap { name in app.bundleIdentifier.map { (name: name, bundleID: $0) } } }
-        return suggestedLaunch(running: running, frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        spotlightHoldsCommandSpace = false
     }
 
     nonisolated static func detectImportSources() -> [ImportSource] {
@@ -280,8 +319,8 @@ final class OnboardingState {
 
     var receipt: [String] {
         var lines: [String] = []
-        if panel.settings.hotkey == .commandSpace {
-            lines.append(String(localized: "⌘ Space is yours"))
+        if shortcutUnavailable || needsShortcutChoice {
+            lines.append(String(localized: "Choose a shortcut in Settings"))
         } else {
             lines.append(String(localized: "\(panel.settings.hotkey.displayName) opens Foundry"))
         }
@@ -289,22 +328,7 @@ final class OnboardingState {
         lines += importSources.compactMap { source in
             source.imported.flatMap { $0 > 0 ? String(localized: "\($0) snippets from \(source.name)") : nil }
         }
-        if let chosenAI { lines.append(String(localized: "\(chosenAI) answers Tab")) }
         return lines
-    }
-
-    private func chooseAI() {
-        if appleIntelligence() {
-            makeDefault(kind: .appleFoundationModels)
-            chosenAI = "Apple Intelligence"
-        } else if let kind = detectedLocalKind,
-                  let profile = panel.aiSettings.aiProfiles.first(where: { $0.kind == kind }) {
-            if profile.enabled == false { panel.aiSettings.setAIProfileEnabled(true, id: profile.id) }
-            panel.aiSettings.setDefaultAIProfile(profile.id)
-            chosenAI = kind.displayName
-        } else {
-            chosenAI = nil
-        }
     }
 
     private var spotlightTicks = 0
@@ -327,9 +351,9 @@ final class OnboardingState {
     func claimCommandSpace(rivals: [LauncherRival] = LauncherRival.all,
         spotlightEnabled: @escaping @Sendable () -> Bool = SpotlightShortcut.isEnabledOnThisMac,
         disableSpotlight: () -> Bool = SpotlightShortcut.disableOnThisMac) {
+        commandSpaceUnreachable = false
         didClaimCommandSpace = true
         if spotlightEnabled() { didClaimSpotlight = true }
-        useCommandSpace(spotlightEnabled: spotlightEnabled, disableSpotlight: disableSpotlight)
         for rival in rivals where takeovers.contains(where: { $0.id == rival.id }) == false && rival.holdsCommandSpace() {
             takeovers.append(Takeover(id: rival.id, name: rival.name, status: .working))
             Task { @MainActor [weak self] in
@@ -337,11 +361,27 @@ final class OnboardingState {
                 guard let self, let index = self.takeovers.firstIndex(where: { $0.id == rival.id }) else { return }
                 self.takeovers[index].status = released ? .done : .failed
                 if released {
+                    if self.didClaimCommandSpace { self.registerCommandSpaceIfReady() }
                     self.localState.update { state in
                         if state.releasedLaunchers.contains(rival.id) == false { state.releasedLaunchers.append(rival.id) }
                     }
                 }
             }
+        }
+        useCommandSpace(spotlightEnabled: spotlightEnabled, disableSpotlight: disableSpotlight)
+    }
+
+    private func registerCommandSpaceIfReady() {
+        guard !hasEnded, !changingShortcut, takeovers.allSatisfy({ $0.status == .done }) else { return }
+        if panel.settings.hotkey == .commandSpace, panel.settings.launcherHotkeyFailed {
+            // SettingsStore skips unchanged values, including a failed registration at launch.
+            do {
+                try panel.shell?.hotkeyChanged(.commandSpace)
+            } catch {
+                panel.settings.setLauncherHotkeyFailed(true)
+            }
+        } else {
+            setShortcut(.commandSpace)
         }
     }
 
@@ -349,7 +389,7 @@ final class OnboardingState {
         disableSpotlight: () -> Bool = SpotlightShortcut.disableOnThisMac) {
         guard spotlightEnabled() else {
             spotlightHoldsCommandSpace = false
-            panel.settings.setHotkey(.commandSpace)
+            registerCommandSpaceIfReady()
             return
         }
         spotlightTicks = 0
@@ -366,10 +406,11 @@ final class OnboardingState {
     }
 
     func spotlightPollTick(spotlightEnabled: () -> Bool) {
+        guard isWaitingForSpotlight else { return }
         guard spotlightEnabled() else {
             spotlightHoldsCommandSpace = false
             stopWaitingForSpotlight()
-            panel.settings.setHotkey(.commandSpace)
+            registerCommandSpaceIfReady()
             return
         }
         spotlightTicks += 1
@@ -386,42 +427,5 @@ final class OnboardingState {
         spotlightPoll?.invalidate()
         spotlightPoll = nil
         isWaitingForSpotlight = false
-    }
-
-    static var appleIntelligenceAvailable: Bool {
-        #if canImport(FoundationModels)
-            if #available(macOS 26, *), case .available = SystemLanguageModel.default.availability { return true }
-        #endif
-        return false
-    }
-
-    func detectLocalModel() async -> AIProviderKind? {
-        let candidates: [(AIProviderKind, String)] = [
-            (.ollama, "http://127.0.0.1:11434/api/tags"),
-            (.openAICompatible, "http://127.0.0.1:1234/v1/models")
-        ]
-        for (kind, urlString) in candidates {
-            guard let url = URL(string: urlString) else { continue }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 0.4
-            let probe = request
-            if (await BestEffort.attempt("onboarding reachability probe") { try await URLSession.shared.data(for: probe) }) != nil {
-                return kind
-            }
-        }
-        return nil
-    }
-
-    private(set) var detectedLocalKind: AIProviderKind?
-
-    func refreshLocalModelDetection() {
-        Task { @MainActor [weak self] in
-            self?.detectedLocalKind = await self?.detectLocalModel() ?? nil
-        }
-    }
-
-    private func makeDefault(kind: AIProviderKind) {
-        guard let profile = panel.aiSettings.aiProfiles.first(where: { $0.kind == kind && $0.enabled }) else { return }
-        panel.aiSettings.setDefaultAIProfile(profile.id)
     }
 }

@@ -116,6 +116,10 @@ final class FileShelfState {
         return selectedFiles.contains { canTryExperimentalBackgroundRemoval(for: $0) }
     }
 
+    var homeFiles: [ShelfFile] {
+        files.suffix(3).reversed()
+    }
+
     var compactSummary: String {
         if isRemovingBackground {
             return backgroundRemovalStatus.isEmpty ? "Processing…" : backgroundRemovalStatus

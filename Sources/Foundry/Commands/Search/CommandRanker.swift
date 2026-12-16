@@ -26,13 +26,14 @@ final class CommandRanker: Sendable {
         return candidates
             .map { candidate in
                 let preference = preferences[candidate.result.id]
+                let configuredAliases = (preference?.aliases ?? []).map(SearchScoring.normalize)
                 let match = normalizedQuery.flatMap { normalizedQuery in
                     SearchScoring.matchPrepared(
                         query: normalizedQuery,
                         normalizedTitle: candidate.result.normalizedSearchTitle,
                         normalizedSubtitle: candidate.result.normalizedSearchSubtitle,
                         normalizedKeywords: candidate.result.normalizedSearchKeywords,
-                        normalizedAliases: candidate.result.normalizedSearchAliases + (preference?.aliases ?? []).map(SearchScoring.normalize),
+                        normalizedAliases: candidate.result.normalizedSearchAliases + configuredAliases,
                         sensitivity: sensitivity
                     )
                 }
@@ -41,6 +42,16 @@ final class CommandRanker: Sendable {
                     base = 0
                 } else if let computed = candidate.result.payload.computedScore {
                     base = computed
+                } else if let match, match.field == .alias, let prepared = normalizedQuery {
+                    let text = prepared.normalized
+                    if match.tier == .aliasExact {
+                        base = configuredAliases.contains(text) ? match.score : SearchMatchTier.titleExact.score
+                    } else if configuredAliases.contains(where: { $0.hasPrefix(text) || text.hasPrefix($0 + " ") }) {
+                        base = match.score
+                    } else {
+                        // A built-in alias may cover only the first word of a longer request.
+                        base = match.matchedTokenCount == prepared.tokenCount ? SearchMatchTier.titlePrefix.score : SearchMatchTier.titleContains.score
+                    }
                 } else {
                     // Results a provider matched through channels we don't
                     // re-score (file contents, process tables) sit below the
@@ -86,6 +97,14 @@ final class CommandRanker: Sendable {
 
                 // Deterministic tie-breaks — a strict weak ordering, so the
                 // sort is stable and repeatable.
+                if let normalizedQuery {
+                    let lhsNamed = lhs.candidate.result.normalizedSearchTitle == normalizedQuery.normalized
+                    let rhsNamed = rhs.candidate.result.normalizedSearchTitle == normalizedQuery.normalized
+                    if lhsNamed != rhsNamed { return lhsNamed }
+                }
+                let lhsCovered = lhs.match?.matchedTokenCount ?? 0
+                let rhsCovered = rhs.match?.matchedTokenCount ?? 0
+                if lhsCovered != rhsCovered { return lhsCovered > rhsCovered }
                 let lhsExact = lhs.match?.exactTokenCount ?? 0
                 let rhsExact = rhs.match?.exactTokenCount ?? 0
                 if lhsExact != rhsExact { return lhsExact > rhsExact }

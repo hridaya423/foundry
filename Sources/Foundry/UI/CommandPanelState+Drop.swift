@@ -109,7 +109,7 @@ extension CommandPanelState {
             showActionFeedback(.info(String(localized: "Those \(noun) already on File Shelf")))
         }
         if mode == .search {
-            if session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if isHome && !compactCollapsed {
                 session.refreshHomeResults()
             }
         } else if mode != .fileShelf, result.addedCount > 0 {

@@ -262,8 +262,8 @@ extension ShellController: ShellPort {
         statusItemController.setVisible(visible)
     }
 
-    func compactCollapseChanged(_ collapsed: Bool) {
-        panelController.setCompactCollapsed(collapsed)
+    func panelHeightChanged(_ height: CGFloat) {
+        panelController.setHeight(height)
     }
 
     func ensurePanelVisible() {

@@ -6,11 +6,45 @@ import FoundryServices
 
 // Keyboard dispatch: mode shortcuts, action shortcuts, paste, arrows.
 extension CommandPanelState {
-    var compactCollapsed: Bool {
-        settings.windowMode == .compact
-            && mode == .search
-            && session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && session.isShowingActions == false
+    var isHome: Bool {
+        mode == .search && session.query.allSatisfy(\.isWhitespace)
+    }
+
+    private var isRestingHome: Bool {
+        isHome && settings.windowMode != .expanded && !session.isBrowsingHome
+            && !session.isShowingActions && pendingPrompt == nil
+    }
+
+    var compactCollapsed: Bool { isRestingHome && pendingDropURLs == nil }
+    var showsInlineDrop: Bool { isRestingHome && pendingDropURLs != nil }
+
+    var showsHomeWidgets: Bool {
+        guard isHome, !showsInlineDrop, settings.windowMode != .compact || !compactCollapsed else { return false }
+        return !fileShelf.files.isEmpty || !visibleWidgets.isEmpty
+    }
+
+    var visibleWidgets: [WidgetKind] {
+        widgetBoard.homeWidgets.filter { $0 != .agents || !agents.visibleSessions.isEmpty }
+    }
+
+    var panelHeight: CGFloat {
+        if showsInlineDrop {
+            return FoundryTheme.Panel.headerHeight + FoundryTheme.Panel.dropChooserHeight(rows: dropChoices.count)
+        }
+        guard compactCollapsed else { return FoundryTheme.Panel.expandedHeight }
+        guard showsHomeWidgets else { return FoundryTheme.Panel.headerHeight }
+        let hasWidgets = !visibleWidgets.isEmpty
+        let hasFiles = !fileShelf.files.isEmpty
+        return FoundryTheme.Panel.headerHeight + FoundryTheme.Panel.widgetInset
+            + (hasWidgets ? FoundryTheme.Panel.widgetHeight : 0)
+            + (hasFiles ? FoundryTheme.Strip.shelfHeight : 0)
+            + (hasWidgets && hasFiles ? FoundryTheme.Strip.gap : 0)
+    }
+
+    func toggleHomeResults() {
+        guard isHome, settings.windowMode != .expanded else { return }
+        session.isBrowsingHome.toggle()
+        session.refreshResults()
     }
 
     func performModeShortcut(_ shortcut: ActionShortcut, dismiss: @escaping @MainActor () -> Void) -> Bool {
@@ -28,7 +62,7 @@ extension CommandPanelState {
             return openFavorite(at: digit - 1, dismiss: dismiss)
         }
         if mode == .search {
-            guard shortcut.key == "y",
+            guard !compactCollapsed, shortcut.key == "y",
                   case let .file(url)? = session.selectedResult?.payload else { return false }
             shell?.quickLook(url)
             return true
@@ -44,7 +78,8 @@ extension CommandPanelState {
 
     @discardableResult
     func performActionShortcut(_ shortcut: ActionShortcut, dismiss: @escaping @MainActor () -> Void) -> Bool {
-        guard mode == .search, pendingDropURLs == nil, isActionInProgress == false, let result = session.selectedResult,
+        guard mode == .search, !compactCollapsed, pendingDropURLs == nil, pendingPrompt == nil,
+              !isActionInProgress, !searchCoordinator.isWaitingForFirstResults, let result = session.selectedResult,
               let actionID = session.actionShortcuts.first(where: { $0.value == shortcut })?.key,
               let action = session.selectedActions.first(where: { $0.id == actionID }) else { return false }
         Task { @MainActor in
@@ -55,7 +90,7 @@ extension CommandPanelState {
 
     var quickLookURL: URL? {
         if mode == .fileShelf { return fileShelf.selectedFile?.url }
-        guard mode == .search, case let .file(url)? = session.selectedResult?.payload else { return nil }
+        guard mode == .search, !compactCollapsed, case let .file(url)? = session.selectedResult?.payload else { return nil }
         return url
     }
 
@@ -79,14 +114,16 @@ extension CommandPanelState {
         return true
     }
 
-    enum SelectionJump {
-        case first, last, pageUp, pageDown
+    enum SelectionMove {
+        case up, down, first, last, pageUp, pageDown
     }
 
-    func moveSelection(_ jump: SelectionJump) {
+    func moveSelection(_ move: SelectionMove) {
         let page = 7
-        let far = max(session.navigableResults.count, 10_000)
-        switch jump {
+        var far: Int { max(session.navigableResults.count, 10_000) }
+        switch move {
+        case .up: moveSelectionUp()
+        case .down: moveSelectionDown()
         case .first: moveSelection(offset: -far)
         case .last: moveSelection(offset: far)
         case .pageUp: moveSelection(offset: -page)
@@ -116,6 +153,10 @@ extension CommandPanelState {
     private func moveSelection(offset: Int) {
         if pendingDropURLs != nil {
             dropSelection = min(max(dropSelection + offset, 0), dropChoices.count - 1)
+            return
+        }
+        if compactCollapsed {
+            toggleHomeResults()
             return
         }
         if session.featureActions != nil { return session.moveSelection(offset: offset) }

@@ -37,11 +37,15 @@ export default function ToolsStory({ progress, animated, selection, reveal, tran
   function changeSelected(next: number) {
     if (next === selected) return;
     clearTimeout(leavingTimer.current);
-    setLeaving(window.matchMedia("(prefers-reduced-motion: reduce)").matches ? null : selected);
-    leavingTimer.current = setTimeout(() => setLeaving(null), 200);
+    if (animated) {
+      setLeaving(selected);
+      leavingTimer.current = setTimeout(() => setLeaving(null), 200);
+    }
     setSelected(next);
   }
+  useMotionValueEvent(selection, "change", changeSelected);
   useMotionValueEvent(progress, "change", value => {
+    if (!animated) return;
     setActive(value >= toolsEnter + .12 && value < toolsEnd);
     const beat = toolBeat(value);
     if (manualBeat.current !== beat.selected) {
@@ -49,7 +53,6 @@ export default function ToolsStory({ progress, animated, selection, reveal, tran
       transition.jump(beat.transition);
       previous.set(beat.selected > 0 ? beat.selected - 1 : beat.selected);
       selection.set(beat.selected);
-      changeSelected(beat.selected);
       reveal.jump(beat.reveal);
     }
   });
@@ -57,9 +60,10 @@ export default function ToolsStory({ progress, animated, selection, reveal, tran
     if (index === selected) return;
     manualBeat.current = toolBeat(progress.get()).selected;
     previous.set(selected);
-    changeSelected(index);
-    transition.jump(0);
-    animate(transition, 1, { duration: .3, ease: easeOut });
+    if (animated) {
+      transition.jump(0);
+      animate(transition, 1, { duration: .3, ease: easeOut });
+    }
     reveal.jump(0);
     selection.set(index);
   }
@@ -72,7 +76,7 @@ export default function ToolsStory({ progress, animated, selection, reveal, tran
     tabs.current?.querySelector<HTMLButtonElement>(`#tool-tab-${toolExamples[next].id}`)?.focus({ preventScroll: true });
   }
   const item = toolExamples[selected];
-  return <motion.section id="tools" className="tools-section" aria-labelledby="tools-heading" style={{ opacity }} data-stop={toolsStop} data-active={!animated || active}>
+  return <motion.section id="tools" tabIndex={-1} className="tools-section" aria-labelledby="tools-heading" style={{ opacity }} data-stop={toolsStop} data-active={!animated || active}>
     <header className="tools-heading"><h2 id="tools-heading">No new tab<br />for that.</h2></header>
     <motion.div ref={tabs} className="tools-nav" role="tablist" aria-label="Explore tools" onKeyDown={onKeyDown} style={{ opacity: controlsOpacity }}>
       {toolExamples.map((tool, index) => <button key={tool.id} id={`tool-tab-${tool.id}`} role="tab" aria-selected={selected === index} aria-controls="tool-panel" tabIndex={selected === index ? 0 : -1} onClick={() => select(index)}>{tool.name}</button>)}

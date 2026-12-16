@@ -1,5 +1,4 @@
 import AppKit
-import Carbon
 import FoundryDomain
 import SwiftUI
 
@@ -17,7 +16,7 @@ struct OnboardingView: View {
     /// Offscreen renders never become key.
     var opensImmediately = false
     @State private var demoKeys: Set<String> = []
-    @State private var launch = OnboardingState.SuggestedLaunch(name: "Safari", prefix: "sa")
+    @State private var confirmingShortcut = false
 
     static let size = CGSize(width: 880, height: 580)
     private static let margin: CGFloat = 64
@@ -27,12 +26,10 @@ struct OnboardingView: View {
     /// Every list starts the same distance under its headline.
     private static let listGap: CGFloat = 36
     private static let welcomeMarkHeight: CGFloat = 350
-    /// The headline and footer wait for most of the cast, not all of it.
-    private static let welcomeCastBeat = 0.8
-
     private var panel: CommandPanelState { state.panel }
-    private var permissions: PermissionHealthState { state.permissions }
     private var hotkey: FoundryHotkey { panel.settings.hotkey }
+    private var shownShortcut: FoundryHotkey { state.needsShortcutChoice ? .optionSpace : hotkey }
+    private var chordReady: Bool { !state.needsShortcutChoice && !state.shortcutUnavailable }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -42,10 +39,10 @@ struct OnboardingView: View {
                 EllipticalGradient(colors: [Brand.accentGlow, .clear])
                     .frame(width: 680, height: 260)
                     .offset(x: 80, y: 230)
-                    .opacity(state.didLaunch ? 1 : 0)
-                    .animation(Brand.Motion.enter, value: state.didLaunch)
+                    .opacity(state.didLaunch && chordReady ? 1 : 0)
+                    .animation(Brand.Motion.enter, value: state.didLaunch && chordReady)
                     .allowsHitTesting(false)
-                ChalkKeyboard(modifiers: chord.modifiers, keyCode: chord.keyCode, hot: state.didLaunch) { key, lit in
+                ChalkKeyboard(modifiers: chord.modifiers, keyCode: chord.keyCode, hot: state.didLaunch && chordReady) { key, lit in
                     keyboard.isPressed(key) || demoKeys.contains(key.id) || (lit && keyboard.flashing)
                 }
                     .padding(.top, Self.keyboardTop)
@@ -58,17 +55,8 @@ struct OnboardingView: View {
                     .id(state.step)
                     .transition(stepTransition)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                // The cast plays alone; the footer arrives with the headline.
-                Reveal(index: 1, after: reduceMotion ? 0 : (state.step == .welcome ? Self.welcomeCastBeat : 0)) { footer }
+                footer
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                if state.step != .welcome && state.step != .done && awaitingLaunch == false {
-                    Button("Skip setup") { state.abandon() }
-                        .buttonStyle(BrandQuietButtonStyle(dim: true))
-                        .padding(.top, 30)
-                        .padding(.trailing, Self.margin)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .transition(.opacity)
-                }
             }
         }
         .frame(width: Self.size.width, height: Self.size.height)
@@ -80,36 +68,55 @@ struct OnboardingView: View {
             if state == .key { windowSeen = true }
         }
         .onAppear {
+            let dialog = $confirmingShortcut
+            keyboard.onType = { [state] text in
+                guard state.step == .welcome, !state.panel.isPanelOpen else { return false }
+                state.trySearch(query: text)
+                return true
+            }
             keyboard.onRecord = { [state] recorded in
-                if recorded == .commandSpace { state.claimCommandSpace() } else { state.panel.settings.setHotkey(recorded) }
+                if recorded == .commandSpace {
+                    state.detectCommandSpaceHolders()
+                    if !state.commandSpaceHolders.isEmpty {
+                        dialog.wrappedValue = true
+                        return
+                    }
+                }
+                state.setShortcut(recorded)
             }
             keyboard.onCommandSpace = { [state] in state.commandSpaceReachedWindow() }
         }
         .onChange(of: panel.presentationToken) { _, _ in
-            if state.step == .shortcut, state.didLaunch == false {
-                panel.searchHint = String(localized: "Type \(launch.prefix) and press Return")
+            if state.trialActive {
+                panel.searchHint = OnboardingState.trialHint
+                if chordReady { keyboard.flash() }
             }
-            keyboard.flash()
         }
         .onChange(of: panel.isPanelOpen) { _, isOpen in
-            guard isOpen == false else { return }
+            guard !isOpen, state.trialActive else { return }
             panel.searchHint = nil
             state.panelClosedWithoutLaunch()
         }
         .onChange(of: state.step) { _, step in
             keyboard.isRecording = false
-            announce(Self.spokenTitle(for: step, receipt: state.receipt))
+            if panel.isPanelOpen == false { announce(Self.spokenTitle(for: step, receipt: state.receipt)) }
         }
         .onChange(of: state.didLaunch) { _, launched in
-            if launched { announce(String(localized: "That’s the whole idea. \(launch.name) opened.")) }
+            if launched { announce(String(localized: "Result selected. Return to the guide to set your shortcut.")) }
         }
         .onExitCommand { state.abandon() }
+        .confirmationDialog("Change other shortcuts?", isPresented: $confirmingShortcut, titleVisibility: .visible) {
+            Button("Use ⌘ Space for Foundry", role: .destructive) { state.confirmCommandSpace() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(state.shortcutConsequences)
+        }
     }
 
     static func spokenTitle(for step: OnboardingStep, receipt: [String]) -> String {
         switch step {
         case .welcome: String(localized: "Welcome to Foundry")
-        case .shortcut: String(localized: "One keystroke opens everything")
+        case .shortcut: String(localized: "Your search shortcut")
         case .bringYourStuff: String(localized: "Bring your snippets")
         case .done: receipt.joined(separator: ". ")
         }
@@ -126,7 +133,7 @@ struct OnboardingView: View {
     }
 
     private var chord: (modifiers: UInt32, keyCode: UInt32?) {
-        keyboard.isRecording ? (keyboard.heldModifiers, nil) : (hotkey.modifiers, hotkey.keyCode)
+        keyboard.isRecording ? (keyboard.heldModifiers, nil) : (shownShortcut.modifiers, shownShortcut.keyCode)
     }
 
     @ViewBuilder
@@ -153,131 +160,105 @@ struct OnboardingView: View {
             CastMark()
                 .frame(height: Self.welcomeMarkHeight)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            Reveal(index: 0, after: reduceMotion ? 0 : Self.welcomeCastBeat) {
-                BrandHeadline(lines: ["Welcome", "to Foundry"],
-                              lead: "Everything on your Mac, one keystroke away.",
-                              large: true)
+            VStack(alignment: .leading, spacing: 18) {
+                BrandHeadline(lines: ["Welcome", "to Foundry"], large: true)
+                HStack(spacing: 10) {
+                    Text("Type an app name or try")
+                        .font(Brand.lead)
+                        .foregroundStyle(Brand.muted)
+                    Button { state.trySearch(query: "maps") } label: {
+                        HStack(spacing: 4) {
+                            ForEach(["M", "A", "P", "S"], id: \.self) { BrandKbd(key: $0) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Search for Maps")
+                    .help("Search for Maps")
+                }
             }
+            .frame(maxWidth: 390, alignment: .leading)
         }
         .padding(.horizontal, Self.margin)
         .padding(.top, 72)
-        // The lead's baseline sits on the mark's base; its descenders hang below.
-        .padding(.bottom, Self.size.height - 72 - Self.welcomeMarkHeight - 5)
+        .padding(.bottom, Self.size.height - 72 - Self.welcomeMarkHeight)
     }
 
     // MARK: Shortcut
 
     private var shortcutStep: some View {
         page {
-            Group {
-                if state.didLaunch {
-                    BrandHeadline(lines: ["That’s the whole idea"],
-                                  lead: "\(launch.name) opened. \(hotkey.spokenName) works from any app.")
-                } else if state.openedWithoutLaunch {
-                    BrandHeadline(lines: ["Now open something"], lead: "Press \(hotkey.spokenName), type \(launch.prefix), and press Return.")
-                } else {
-                    BrandHeadline(lines: ["One keystroke opens everything"],
-                                  lead: "Press \(hotkey.spokenName), type \(launch.prefix), and press Return to open \(launch.name).")
-                }
-            }
-            .id(state.didLaunch ? 2 : (state.openedWithoutLaunch ? 1 : 0))
-            .transition(.opacity)
-            .animation(Brand.Motion.step, value: state.openedWithoutLaunch)
-            .animation(Brand.Motion.step, value: state.didLaunch)
+            shortcutHeadline
             Spacer(minLength: 0)
-                .task { await demonstratePress() }
-            HStack(alignment: .top, spacing: 20) {
-                Reveal(index: 1) { shortcutControls }
+            HStack(alignment: .center, spacing: 20) {
+                ShortcutField(recording: keyboard.isRecording, suggested: state.needsShortcutChoice,
+                              keys: keyboard.isRecording ? heldKeys : hotkeyKeys) { keyboard.isRecording.toggle() }
                 Spacer(minLength: 0)
-                Reveal(index: 2) { shortcutStatus }
-                    .padding(.top, 10)
+                if !keyboard.isRecording { shortcutStatus }
             }
             .frame(height: Self.size.height - Self.controlsTop, alignment: .top)
         }
         .onAppear {
-            launch = OnboardingState.suggestedLaunchOnThisMac()
-            state.detectCommandSpaceHolders()
-            state.refreshLocalModelDetection()
+            if !opensImmediately { state.detectCommandSpaceHolders() }
+        }
+        .task(id: chordReady && !keyboard.isRecording && windowState == .key && !reduceMotion && !panel.isPanelOpen) {
+            guard chordReady, !keyboard.isRecording, windowState == .key, !reduceMotion, !panel.isPanelOpen else { return }
+            await demonstratePress()
         }
     }
 
-    private var shortcutControls: some View {
-        ShortcutField(recording: keyboard.isRecording,
-                      keys: keyboard.isRecording ? heldKeys : hotkeyKeys) { keyboard.isRecording.toggle() }
-    }
-
-    private var needsConsent: Bool {
-        hotkey == .commandSpace && state.didClaimCommandSpace == false && state.commandSpaceHolders.isEmpty == false
+    @ViewBuilder
+    private var shortcutHeadline: some View {
+        if keyboard.isRecording {
+            BrandHeadline(lines: ["Record a shortcut"], lead: "Hold Command, Option or Control and press a key. Press Escape to cancel.")
+        } else if state.needsShortcutChoice {
+            let holders = state.commandSpaceHolders.formatted(.list(type: .and))
+            BrandHeadline(lines: ["Choose your shortcut"],
+                          lead: holders.isEmpty ? "⌘ Space is unavailable. Try ⌥ Space or record your own."
+                              : "Keep ⌘ Space for \(holders). Use ⌥ Space for Foundry or record your own.")
+        } else if state.changingShortcut {
+            BrandHeadline(lines: ["Setting up ⌘ Space"], lead: "You can still search while Foundry changes the shortcut.")
+        } else if state.shortcutUnavailable {
+            BrandHeadline(lines: ["Choose another shortcut"],
+                          lead: "Foundry couldn’t register \(hotkey.readableName). Select Change to record a new shortcut.")
+        } else if state.didLaunch {
+            BrandHeadline(lines: ["Search from any app"], lead: "Press \(hotkey.readableName) whenever you need Foundry again.")
+        } else {
+            BrandHeadline(lines: ["Your search shortcut"],
+                          lead: "Press \(hotkey.readableName), type an app’s name and press Return.")
+        }
     }
 
     @ViewBuilder
     private var shortcutStatus: some View {
-        VStack(alignment: .trailing, spacing: 10) {
-            if needsConsent {
-                let holders = state.commandSpaceHolders.formatted(.list(type: .and))
-                StatusLine(kind: .problem, text: state.commandSpaceHolders.count == 1 ? "\(holders) uses ⌘ Space." : "\(holders) use ⌘ Space.")
-                HStack(spacing: 14) {
-                    Button("Use ⌥ Space") { state.useOptionSpace() }
-                        .buttonStyle(BrandQuietButtonStyle())
-                    Button("Take ⌘ Space") { state.claimCommandSpace() }
-                        .buttonStyle(BrandSecondaryButtonStyle())
-                }
-            } else if state.commandSpaceUnreachable && hotkey == .commandSpace {
-                StatusLine(kind: .problem, text: "Another app has ⌘ Space.")
-                HStack(spacing: 14) {
-                    Button("Record Your Own") { keyboard.isRecording = true }
-                        .buttonStyle(BrandQuietButtonStyle())
-                    Button("Use ⌥ Space") { state.useOptionSpace() }
-                        .buttonStyle(BrandSecondaryButtonStyle())
-                }
-            } else if panel.settings.launcherHotkeyFailed {
-                StatusLine(kind: .problem, text: "\(hotkey.spokenName) is taken by another app. Record a different shortcut.")
-            }
-            if state.didClaimSpotlight {
-                if state.spotlightHoldsCommandSpace {
-                    HStack(spacing: 14) {
-                        StatusLine(kind: .problem, text: "Spotlight still has ⌘ Space.")
-                        Button("Open Keyboard Shortcuts") { state.openSpotlightShortcutSettings() }
-                            .buttonStyle(BrandQuietButtonStyle())
-                    }
-                } else if state.isWaitingForSpotlight {
-                    StatusLine(kind: .working, text: "Turning off Spotlight’s ⌘ Space")
-                } else {
-                    StatusLine(kind: .done, text: "Spotlight’s ⌘ Space turned off")
-                }
-            }
-            ForEach(state.takeovers) { takeover in
-                switch takeover.status {
-                case .working: StatusLine(kind: .working, text: "Moving \(takeover.name) to ⌥ Space")
-                case .done: StatusLine(kind: .done, text: "\(takeover.name) moved to ⌥ Space")
-                case .failed: StatusLine(kind: .problem, text: "Couldn’t change \(takeover.name). Change its hotkey in \(takeover.name) settings.")
-                }
-            }
+        if state.spotlightHoldsCommandSpace {
+            Button("Open Keyboard Settings") { state.openSpotlightShortcutSettings() }
+                .buttonStyle(BrandSecondaryButtonStyle())
+        } else if let error = panel.settings.hotkeyError ?? panel.settings.settingsPersistenceError {
+            StatusLine(kind: .problem, text: "\(error)")
+        } else if state.needsShortcutChoice && !state.commandSpaceHolders.isEmpty {
+            Button("Change who uses ⌘ Space…") { confirmingShortcut = true }
+                .buttonStyle(BrandSecondaryButtonStyle())
+        } else if state.changingShortcut {
+            StatusLine(kind: .working, text: "Changing shortcuts")
+        } else if let failed = state.takeovers.first(where: { $0.status == .failed }) {
+            StatusLine(kind: .problem, text: "Couldn’t change \(failed.name)’s shortcut.")
+        } else if state.didLaunch {
+            Button("Try search again") { state.trySearch() }
+                .buttonStyle(BrandSecondaryButtonStyle())
         }
-        .animation(Brand.Motion.state, value: state.takeovers)
-        .animation(Brand.Motion.state, value: needsConsent)
     }
 
-    /// Presses the chord on the keycaps once, and again only after the user sits idle.
     private func demonstratePress() async {
-        guard reduceMotion == false else { return }
-        var delay: Duration = .seconds(1.4)
-        while state.didLaunch == false, state.openedWithoutLaunch == false, state.step == .shortcut {
-            do {
-                try await Task.sleep(for: delay)
-                for key in BoardKey.macBook.joined() where key.isLit(modifiers: chord.modifiers, keyCode: chord.keyCode) {
-                    demoKeys.insert(key.id)
-                    try await Task.sleep(for: .milliseconds(140))
-                }
-                try await Task.sleep(for: .milliseconds(320))
-                demoKeys.removeAll()
-                delay = .seconds(6)
-            } catch {
-                demoKeys.removeAll()
-                return
+        defer { demoKeys.removeAll() }
+        do {
+            try await Task.sleep(for: .milliseconds(700))
+            for key in BoardKey.macBook.joined().flatMap({ [$0] + $0.below }) where key.isLit(modifiers: chord.modifiers, keyCode: chord.keyCode) {
+                demoKeys.insert(key.id)
+                try await Task.sleep(for: .milliseconds(100))
             }
-        }
-        demoKeys.removeAll()
+            try await Task.sleep(for: .milliseconds(180))
+        } catch {}
     }
 
     // MARK: Bring your stuff
@@ -285,7 +266,7 @@ struct OnboardingView: View {
     private var bringYourStuffStep: some View {
         page {
             Reveal(index: 0) {
-                BrandHeadline(lines: ["Bring your snippets"], lead: "Foundry reads what you already saved. Nothing in the other app changes.")
+                BrandHeadline(lines: ["Bring your snippets"], lead: "Copy saved snippets into Foundry. The originals stay in place.")
             }
             Reveal(index: 1) {
                 BrandList {
@@ -333,40 +314,58 @@ struct OnboardingView: View {
         let receipt = state.receipt
         return page {
             Reveal(index: 0) {
-                BrandHeadline(lines: [LocalizedStringKey(receipt.first ?? "")])
+                BrandHeadline(lines: ["\(receipt.first ?? "")"], lead: "Choose what you see when you open Foundry.")
             }
             Reveal(index: 1) {
                 BrandList {
-                    ForEach(receipt.dropFirst(), id: \.self) { line in
-                        HStack(spacing: 12) {
-                            Image(systemName: "checkmark").foregroundStyle(Brand.accent)
-                            Text(line).font(Brand.rowTitle).tracking(Brand.bodyTracking).foregroundStyle(Brand.text)
-                            Spacer()
+                    HStack(spacing: 16) {
+                        BrandRowText(title: "Home layout", detail: String(localized: panel.settings.windowMode.detail))
+                        Picker("Home layout", selection: Binding(get: { panel.settings.windowMode }, set: panel.settings.setWindowMode)) {
+                            ForEach(WindowMode.allCases, id: \.self) { mode in
+                                Text(mode.title).tag(mode)
+                            }
                         }
-                        .padding(.horizontal, 18)
-                        .frame(height: FoundryTheme.Control.rowDouble)
-                        .accessibilityElement(children: .combine)
-                        BrandDivider()
+                        .labelsHidden()
+                        .fixedSize()
                     }
-                    Toggle(isOn: Binding(get: { state.startsAtLogin && panel.settings.launchAtLoginAvailable }, set: { state.startsAtLogin = $0 })) {
-                        BrandRowText(title: "Starts when you log in", detail: String(localized: "So the shortcut works after a restart."))
-                    }
-                    .toggleStyle(BrandToggleStyle())
-                    .disabled(panel.settings.launchAtLoginAvailable == false)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 14)
-                    BrandDivider()
-                    BrandRowText(title: "Foundry lives in the menu bar", detail: String(localized: "Its icon opens the panel and Settings."))
+                    if panel.settings.launchAtLoginAvailable {
+                        BrandDivider()
+                        Toggle(isOn: Binding(get: { state.startsAtLogin }, set: { state.startsAtLogin = $0 })) {
+                            BrandRowText(title: "Launch at login", detail: String(localized: "Keep your shortcut available after a restart."))
+                        }
+                        .toggleStyle(BrandToggleStyle())
                         .padding(.horizontal, 18)
                         .padding(.vertical, 14)
+                    }
+                    if panel.settings.showMenuBarIcon {
+                        BrandDivider()
+                        HStack(spacing: 12) {
+                            Image(nsImage: MarkTiles.menuBarImage).foregroundStyle(Brand.text).accessibilityHidden(true)
+                            BrandRowText(title: "Open Foundry or Settings from the menu bar")
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                    }
                 }
             }
             .padding(.top, Self.listGap)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(receipt.dropFirst(), id: \.self) { line in
+                    StatusLine(kind: .done, text: "\(line)")
+                }
+                if let error = panel.settings.settingsPersistenceError {
+                    StatusLine(kind: .problem, text: "\(error)")
+                }
+            }
+            .padding(.top, 16)
         }
     }
 
     private var hotkeyKeys: [String] {
-        HotkeyFormatter.modifierString(hotkey.modifiers).map(String.init) + [HotkeyFormatter.keyName(hotkey.keyCode) ?? "?"]
+        let modifiers = HotkeyFormatter.modifierString(shownShortcut.modifiers)
+        return modifiers.map(String.init) + [String(shownShortcut.displayName.dropFirst(modifiers.count))]
     }
 
     private var heldKeys: [String] {
@@ -386,26 +385,38 @@ struct OnboardingView: View {
                     .buttonStyle(BrandQuietButtonStyle())
                     .keyboardShortcut(.leftArrow, modifiers: [])
             }
-            if awaitingLaunch {
-                Button("Skip") { state.advance() }
-                    .buttonStyle(BrandQuietButtonStyle(dim: true))
-            } else {
-                Button(primaryTitle) { state.advance() }
-                    .buttonStyle(BrandPrimaryButtonStyle(ready: true))
-                    .keyboardShortcut(.defaultAction)
+            if state.step == .welcome || state.step == .bringYourStuff {
+                Button("Skip setup") { state.abandon() }
+                    .buttonStyle(BrandQuietButtonStyle())
             }
+            if state.step == .shortcut && !state.didLaunch && !state.needsShortcutChoice && !state.changingShortcut {
+                Button("Skip trial") { state.advance() }
+                    .buttonStyle(BrandQuietButtonStyle())
+            }
+            Button(primaryTitle) {
+                if state.step == .shortcut && state.needsShortcutChoice {
+                    state.useOptionSpace()
+                } else if state.step == .welcome || (state.step == .shortcut && !state.didLaunch) {
+                    state.trySearch()
+                } else {
+                    state.advance()
+                }
+            }
+            .buttonStyle(BrandPrimaryButtonStyle())
+            .keyboardShortcut(.defaultAction)
+            .disabled(keyboard.isRecording || (state.step == .shortcut && state.didLaunch && state.changingShortcut))
         }
         .frame(height: BrandPrimaryButtonStyle.height)
         .padding(.horizontal, Self.margin)
         .padding(.bottom, 36)
     }
 
-    /// The shortcut step's primary appears once a launch works.
-    private var awaitingLaunch: Bool { state.step == .shortcut && state.didLaunch == false }
-
     private var primaryTitle: LocalizedStringKey {
         switch state.step {
-        case .welcome: "Get started"
+        case .welcome: "Try search"
+        case .shortcut where state.needsShortcutChoice: "Use ⌥ Space"
+        case .shortcut where state.openedWithoutLaunch && !state.didLaunch: "Try search again"
+        case .shortcut where !state.didLaunch: "Try search"
         case .done: "Open Foundry"
         default: "Continue"
         }
@@ -413,10 +424,7 @@ struct OnboardingView: View {
 }
 
 private extension FoundryHotkey {
-    /// "⌘ Space", the way people say it, for running text.
-    var spokenName: String {
-        HotkeyFormatter.modifierString(modifiers) + " " + (HotkeyFormatter.keyName(keyCode) ?? "?")
-    }
+    var readableName: String { HotkeyFormatter.spoken(displayName) }
 }
 
 private struct RecordingDot: View {
@@ -458,6 +466,7 @@ private struct StatusLine: View {
 /// The launcher chord as one field, recorded in place the way Raycast does it.
 private struct ShortcutField: View {
     let recording: Bool
+    let suggested: Bool
     let keys: [String]
     let action: () -> Void
     @State private var hovering = false
@@ -465,7 +474,7 @@ private struct ShortcutField: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 14) {
-                Text("Shortcut")
+                Text(suggested ? "Suggested" : "Shortcut")
                     .foregroundStyle(Brand.muted)
                 HStack(spacing: 4) {
                     ForEach(keys.indices, id: \.self) { BrandKbd(key: keys[$0]) }
@@ -498,8 +507,8 @@ private struct ShortcutField: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .animation(Brand.Motion.state, value: recording)
-        .accessibilityLabel(recording ? Text("Recording a new shortcut") : Text("Shortcut \(keys.joined(separator: " "))"))
-        .accessibilityHint("Records a new shortcut")
+        .accessibilityLabel(recording ? Text("Recording a new shortcut") : Text("Shortcut \(HotkeyFormatter.spoken(keys.joined()))"))
+        .accessibilityHint(recording ? "Cancel recording" : "Records a new shortcut")
     }
 }
 

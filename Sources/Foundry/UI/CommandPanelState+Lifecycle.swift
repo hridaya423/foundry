@@ -20,13 +20,9 @@ extension CommandPanelState {
         let shouldRestore = lastClosedAt.map { now().timeIntervalSince($0) < settings.popToRootAfterSeconds } ?? false
         session.isSearchLoading = false
         clipboardHistory.start()
-        widgetBoard.start()
-        if settings.isAgentShelfVisible {
-            agents.start()
-        } else {
-            agents.stopPolling()
-        }
-        if shouldRestore {
+        if shouldRestore && !isHome {
+            if mode == .agents { agents.start() }
+            if mode == .search && session.results.isEmpty { session.refreshResults() }
             session.isShowingActions = false
             session.selectedActionID = nil
             return
@@ -35,27 +31,39 @@ extension CommandPanelState {
         router.resetTransientFeatures()
         clipboardHistory.reset()
         snippets.reset()
-        session.query = ""
         quickAI.resetTransientState()
-        session.selectedResultID = nil
-        session.isShowingActions = false
-        session.selectedActionID = nil
-        // Explicit: `query = ""` only re-triggers refreshResults when it
-        // actually changes, so without this an open→close→reopen cycle
-        // stranded Home on an empty "Loading" state.
-        session.refreshHomeResults()
+        session.resetHome()
     }
 
-    func panelWillClose() {
+    func updateHomePolling() {
+        guard isPanelOpen, mode == .search else { return }
+        if isHome && (settings.windowMode != .compact || session.isBrowsingHome) {
+            widgetBoard.start()
+            if widgetBoard.config.enabled.contains(.agents) {
+                agents.start()
+            } else {
+                agents.stopPolling()
+            }
+        } else if widgetBoard.isRunning {
+            router.stopTransientPolling()
+        }
+    }
+
+    func panelWillClose(afterExecution: Bool = false) {
         detachActiveAction()
         cancelPrompt()
+        pendingDropURLs = nil
         isPanelOpen = false
         session.isCommandHeld = false
         if searchHint == Self.firstRunHint { searchHint = nil }
-        lastClosedAt = now()
+        lastClosedAt = afterExecution ? nil : now()
         session.homeRefreshID = UUID()
         session.isSearchLoading = false
         session.isHomeLoading = false
+        if session.resultsQuery != session.query {
+            session.results = []
+            session.selectedResultID = nil
+        }
         searchCoordinator.cancel()
         widgetBoard.stop()
         router.resetTransientFeatures()
@@ -75,6 +83,7 @@ extension CommandPanelState {
         aiSettings.shutdown()
         cancelActiveAction()
         clipboardHistory.stop()
+        widgetBoard.stop()
         agents.stop()
         fileShelf.shutdown()
     }

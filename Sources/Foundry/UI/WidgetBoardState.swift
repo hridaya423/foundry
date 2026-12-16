@@ -24,8 +24,10 @@ final class WidgetBoardState {
     private let weatherService = WeatherService()
     private let stockService = StockService()
 
+    private(set) var isRunning = false
     private var metricsTask: Task<Void, Never>?
     private var networkTask: Task<Void, Never>?
+    private var nextNetworkRefresh: ContinuousClock.Instant?
     private var downloadsTask: Task<Void, Never>?
     private var weatherTask: Task<Void, Never>?
     private var stockTask: Task<Void, Never>?
@@ -53,7 +55,7 @@ final class WidgetBoardState {
             normalized.enabled.removeAll { $0 == .agents }
         }
         normalized.enabled = Array(normalized.enabled.prefix(WidgetBoardConfig.maxEnabled))
-        config = normalized
+        apply(normalized)
         if normalized != saved {
             do {
                 try configService.updateWidgets(normalized, showAgentShelf: normalized.enabled.contains(.agents))
@@ -64,31 +66,47 @@ final class WidgetBoardState {
     }
 
     var homeWidgets: [WidgetKind] {
-        config.enabled.filter { kind in
-            switch kind {
-            case .weather:
-                return config.weatherCity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            case .stock:
-                return config.stockSymbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            case .battery:
-                return hasBattery
-            default:
-                return true
-            }
+        config.enabled.filter { missingRequirement(for: $0) == nil }
+    }
+
+    func missingRequirement(for kind: WidgetKind) -> LocalizedStringResource? {
+        switch kind {
+        case .weather where config.weatherCity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            "Enter a city below to show the weather"
+        case .stock where config.stockSymbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            "Enter a ticker below to show a quote"
+        case .battery where !hasBattery:
+            "Hidden on Macs without a battery"
+        default:
+            nil
         }
     }
 
-    var isFull: Bool {
-        config.enabled.count >= WidgetBoardConfig.maxEnabled
+    func choices(replacing current: WidgetKind? = nil) -> [WidgetKind] {
+        var layout = config
+        if let current { layout.enabled.removeAll { $0 == current } }
+        return layout.available.filter { $0 != current && (hasBattery || $0 != .battery) }
+    }
+
+    func replace(_ current: WidgetKind, with replacement: WidgetKind) {
+        guard let index = config.enabled.firstIndex(of: current), choices(replacing: current).contains(replacement) else { return }
+        var next = config
+        next.enabled[index] = replacement
+        persist(next)
     }
 
     func start() {
+        guard !isRunning else { return }
+        isRunning = true
         updateMetricsTask()
         updateDownloadsTask()
         updateNetworkTask()
     }
 
     func stop() {
+        isRunning = false
+        isWeatherLoading = false
+        isStockLoading = false
         metricsTask?.cancel()
         metricsTask = nil
         networkTask?.cancel()
@@ -109,35 +127,27 @@ final class WidgetBoardState {
         guard normalized != config.enabled else { return }
         var next = config
         next.enabled = normalized
-        guard persist(next) else { return }
-        updateMetricsTask()
-        updateDownloadsTask()
-        updateNetworkTask()
-        if kind == .weather { fetchWeather() }
-        if kind == .stock { fetchStock() }
+        persist(next)
     }
 
     func remove(_ kind: WidgetKind) {
         var next = config
         next.enabled.removeAll { $0 == kind }
-        guard persist(next) else { return }
-        updateMetricsTask()
-        updateDownloadsTask()
-        updateNetworkTask()
+        persist(next)
     }
 
     func moveUp(_ kind: WidgetKind) {
         guard let index = config.enabled.firstIndex(of: kind), index > 0 else { return }
         var next = config
         next.enabled.swapAt(index, index - 1)
-        _ = persist(next)
+        persist(next)
     }
 
     func moveDown(_ kind: WidgetKind) {
         guard let index = config.enabled.firstIndex(of: kind), index < config.enabled.count - 1 else { return }
         var next = config
         next.enabled.swapAt(index, index + 1)
-        _ = persist(next)
+        persist(next)
     }
 
     func setWeatherCity(_ city: String) {
@@ -145,9 +155,7 @@ final class WidgetBoardState {
         guard trimmed.isEmpty == false, trimmed != config.weatherCity else { return }
         var next = config
         next.weatherCity = trimmed
-        guard persist(next) else { return }
-        weather = nil
-        fetchWeather()
+        persist(next)
     }
 
     func setStockSymbol(_ symbol: String) {
@@ -155,19 +163,33 @@ final class WidgetBoardState {
         guard trimmed.isEmpty == false, trimmed != config.stockSymbol else { return }
         var next = config
         next.stockSymbol = trimmed
-        guard persist(next) else { return }
-        stock = nil
-        fetchStock()
+        persist(next)
     }
 
-    private func persist(_ next: WidgetBoardConfig) -> Bool {
+    private func persist(_ next: WidgetBoardConfig) {
         do {
             try configService.updateWidgets(next, showAgentShelf: next.enabled.contains(.agents))
-            config = next
-            return true
+            apply(next)
         } catch {
             persistenceErrorHandler?(error)
-            return false
+        }
+    }
+
+    private func apply(_ next: WidgetBoardConfig) {
+        let previous = config
+        config = next
+        if previous.weatherCity != next.weatherCity {
+            weather = nil
+            isWeatherStale = false
+        }
+        if previous.stockSymbol != next.stockSymbol {
+            stock = nil
+            isStockStale = false
+        }
+        guard isRunning else { return }
+        if Set(previous.enabled) != Set(next.enabled) || previous.weatherCity != next.weatherCity || previous.stockSymbol != next.stockSymbol {
+            stop()
+            start()
         }
     }
 
@@ -195,12 +217,7 @@ final class WidgetBoardState {
     }
 
     private func updateMetricsTask() {
-        if metricNeeds.isEmpty {
-            metricsTask?.cancel()
-            metricsTask = nil
-            return
-        }
-        guard metricsTask == nil else { return }
+        guard !metricNeeds.isEmpty else { return }
         metricsTask = Task { [weak self] in
             while Task.isCancelled == false {
                 await self?.sampleMetrics()
@@ -214,12 +231,7 @@ final class WidgetBoardState {
     }
 
     private func updateDownloadsTask() {
-        guard homeWidgets.contains(.downloads) else {
-            downloadsTask?.cancel()
-            downloadsTask = nil
-            return
-        }
-        guard downloadsTask == nil else { return }
+        guard homeWidgets.contains(.downloads) else { return }
         downloadsTask = Task { [weak self] in
             while Task.isCancelled == false {
                 await self?.refreshDownloads()
@@ -260,20 +272,22 @@ final class WidgetBoardState {
     }
 
     private func updateNetworkTask() {
-        guard homeWidgets.contains(.weather) || homeWidgets.contains(.stock) else {
-            networkTask?.cancel()
-            networkTask = nil
-            return
+        let wantsWeather = homeWidgets.contains(.weather)
+        let wantsStock = homeWidgets.contains(.stock)
+        guard wantsWeather || wantsStock else { return }
+        if (wantsWeather && weather == nil) || (wantsStock && stock == nil) {
+            nextNetworkRefresh = nil
         }
-        guard networkTask == nil else { return }
         networkTask = Task { [weak self] in
             while Task.isCancelled == false {
-                await self?.refreshNetwork()
-                do {
-                    try await Task.sleep(for: FoundryPollingPolicy.current.networkInterval)
-                } catch {
-                    return
+                if let deadline = self?.nextNetworkRefresh {
+                    do { try await Task.sleep(until: deadline, clock: .continuous) }
+                    catch { return }
                 }
+                guard let self, !Task.isCancelled else { return }
+                if wantsWeather { fetchWeather() }
+                if wantsStock { fetchStock() }
+                nextNetworkRefresh = .now + FoundryPollingPolicy.current.networkInterval
             }
         }
     }
@@ -295,15 +309,12 @@ final class WidgetBoardState {
                 needs.insert(.network)
             case .loadAverage:
                 needs.insert(.loadAverage)
+            case .uptime, .thermal:
+                needs.insert(.status)
             default:
                 break
             }
         }
-    }
-
-    private func refreshNetwork() async {
-        if homeWidgets.contains(.weather) { fetchWeather() }
-        if homeWidgets.contains(.stock) { fetchStock() }
     }
 
     private func fetchWeather() {
@@ -386,7 +397,8 @@ extension SystemMetrics {
     }
 
     var diskDisplay: String {
-        ByteCountFormatter.string(fromByteCount: diskFreeBytes, countStyle: .decimal)
+        guard diskTotalBytes > 0 else { return "…" }
+        return ByteCountFormatter.string(fromByteCount: diskFreeBytes, countStyle: .decimal)
     }
 
     var diskUsedDisplay: String {

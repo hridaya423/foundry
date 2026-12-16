@@ -180,6 +180,7 @@ enum SettingsDeepLink: Hashable, Sendable {
     case ai
     case snippets
     case agents
+    case widgets
 
     init(result: CommandResult) {
         switch result.payload {

@@ -133,7 +133,7 @@ struct SettingsMenuPicker<Value: Hashable>: View {
                     .foregroundStyle(FoundryTheme.textTertiary)
             }
             .padding(.horizontal, FoundryTheme.Spacing.sm)
-            .frame(width: FoundryTheme.Control.settingsColumn, height: FoundryTheme.Control.compact)
+            .frame(minWidth: FoundryTheme.Control.settingsColumn, minHeight: FoundryTheme.Control.compact)
             .background(hovering ? FoundryTheme.fillEmphasis : FoundryTheme.fillTint,
                 in: RoundedRectangle(cornerRadius: FoundryTheme.Radius.control, style: .continuous))
             .contentShape(Rectangle())

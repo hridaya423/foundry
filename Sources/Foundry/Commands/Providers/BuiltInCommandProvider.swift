@@ -244,6 +244,15 @@ final class BuiltInCommandProvider: CommandProvider {
                 primaryAction: CommandAction(id: "foundry.confetti.perform", title: "Celebrate", behavior: CelebrateAction())
             ),
             BuiltInCommand(
+                id: "foundry.widgets",
+                title: "Edit Home Widgets",
+                subtitle: "Add, remove or rearrange widgets",
+                aliases: ["widgets", "manage widgets", "edit widgets", "customize home"],
+                systemIcon: "rectangle.3.group",
+                fallback: "W",
+                primaryAction: CommandAction(id: "foundry.widgets.open", title: "Edit", behavior: OpenCommandSettingsAction(.widgets))
+            ),
+            BuiltInCommand(
                 id: "foundry.settings",
                 title: "Foundry Settings",
                 subtitle: "Customize Home, commands, and Foundry preferences",

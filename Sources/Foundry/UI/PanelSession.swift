@@ -10,11 +10,21 @@ import FoundryServices
 @MainActor
 @Observable
 final class PanelSession {
+    var isBrowsingHome = false
     var query = "" {
-        didSet { refreshResults() }
+        didSet {
+            isBrowsingHome = false
+            if oldValue.allSatisfy(\.isWhitespace) && !query.allSatisfy(\.isWhitespace) {
+                results = []
+                selectedResultID = nil
+            }
+            refreshResults()
+        }
     }
+    @ObservationIgnored private(set) var resultsQuery = ""
     var results: [CommandResult] = [] {
         didSet {
+            resultsQuery = query
             // Warm the icon cache for the visible head of the list so rows
             // render the real icon on their first frame, not a placeholder.
             let head = results.prefix(12)
@@ -34,8 +44,10 @@ final class PanelSession {
     private(set) var selectionScrollToken = UUID()
     var isShowingActions = false {
         didSet {
-            if isShowingActions { prepareOpenWithActions() }
-            else { openWithTask?.cancel(); openWithActions = []; featureActions = nil; featureActionsTitle = nil }
+            if isShowingActions {
+                hasInteractedWithResults = true
+                prepareOpenWithActions()
+            } else { openWithTask?.cancel(); openWithActions = []; featureActions = nil; featureActionsTitle = nil }
         }
     }
     var featureActions: [CommandAction]?
@@ -52,7 +64,7 @@ final class PanelSession {
     /// them instead of reordering rows the user may already be reading.
     private var immediatePrefixIDs: [String] = []
     private var immediateAppliedAt: ContinuousClock.Instant?
-    private var selectionAfterImmediate: String?
+    private var hasInteractedWithResults = false
     var isHomeLoading = false
     var hoverHighlightsArmed = true
     var homeRefreshID = UUID()
@@ -261,6 +273,7 @@ final class PanelSession {
     }
 
     func select(resultID: String) {
+        hasInteractedWithResults = true
         selectedResultID = resultID
         if isShowingActions {
             selectedActionID = selectedActions.first?.id
@@ -272,7 +285,7 @@ final class PanelSession {
     }
 
     func toggleActions() {
-        guard selectedResult != nil else {
+        guard !searchCoordinator.isWaitingForFirstResults, selectedResult != nil else {
             diagnostics.log("No selected result for actions")
             return
         }
@@ -297,22 +310,37 @@ final class PanelSession {
         guard list.isEmpty == false else { return }
         let currentIndex = selectedResultID.flatMap { id in list.firstIndex { $0.id == id } } ?? 0
         let nextIndex = min(max(currentIndex + offset, 0), list.count - 1)
-        selectedResultID = list[nextIndex].id
+        select(resultID: list[nextIndex].id)
         selectionScrollToken = UUID()
         announce("\(list[nextIndex].title), \(nextIndex + 1) of \(list.count)")
     }
 
+    func resetHome() {
+        if query.isEmpty {
+            isBrowsingHome = false
+            refreshResults()
+        } else {
+            query = ""
+        }
+    }
+
     func refreshResults() {
         guard mode == .search else { return }
-        searchCoordinator.cancel()
+        panel?.updateHomePolling()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         isShowingActions = false
         selectedActionID = nil
         guard trimmed.isEmpty == false else {
+            searchCoordinator.cancel()
             isSearchLoading = false
             results = []
             selectedResultID = nil
-            refreshHomeResults()
+            if panel?.compactCollapsed == true {
+                isHomeLoading = false
+                refreshFavorites()
+            } else {
+                refreshHomeResults()
+            }
             return
         }
 
@@ -322,6 +350,7 @@ final class PanelSession {
         searchKeySpan = diagnostics.startSpan("search.keyToResults")
 
         if AIProvider.request(from: trimmed) != nil {
+            searchCoordinator.cancel()
             isSearchLoading = false
             results = []
             selectedResultID = nil
@@ -333,11 +362,10 @@ final class PanelSession {
             query: FileSearchProvider.fileQuery(leading) == nil ? trimmed : leading,
             onImmediate: { [weak self] immediateResults in
                 guard let self else { return }
-                self.selectedResultID = nil
-                self.applySearchResults(immediateResults, preserving: nil)
-                self.immediatePrefixIDs = Array(immediateResults.map(\.id).prefix(8))
+                self.hasInteractedWithResults = false
+                self.applySearchResults(immediateResults)
+                self.immediatePrefixIDs = immediateResults.prefix(8).map(\.id)
                 self.immediateAppliedAt = ContinuousClock.now
-                self.selectionAfterImmediate = self.selectedResultID
             },
             onComplete: { [weak self] completeResults in
                 guard let self else { return }
@@ -350,22 +378,20 @@ final class PanelSession {
                 let glanceWindowOpen = self.immediateAppliedAt.map {
                     ContinuousClock.now - $0 < .milliseconds(120)
                 } ?? true
-                let selectionUntouched = self.selectedResultID == self.selectionAfterImmediate
-                let stablePrefix = (glanceWindowOpen && selectionUntouched) ? [] : self.immediatePrefixIDs
-                self.applySearchResults(completeResults, preserving: self.selectedResultID, stablePrefixIDs: stablePrefix)
+                self.applySearchResults(completeResults, preserveSelection: !glanceWindowOpen || self.hasInteractedWithResults)
             }
         )
     }
 
-    private func applySearchResults(_ rankedResults: [CommandResult], preserving preferredID: String?, stablePrefixIDs: [String] = []) {
+    private func applySearchResults(_ rankedResults: [CommandResult], preserveSelection: Bool = false) {
         if let span = searchKeySpan {
             diagnostics.endSpan(span)
             searchKeySpan = nil
             diagnostics.mark("results.committed")
         }
         var nextResults = rankedResults
-        if stablePrefixIDs.isEmpty == false {
-            let head = stablePrefixIDs.compactMap { id in rankedResults.first { $0.id == id } }
+        if preserveSelection {
+            let head = immediatePrefixIDs.compactMap { id in rankedResults.first { $0.id == id } }
             let headIDs = Set(head.map(\.id))
             nextResults = head + rankedResults.filter { headIDs.contains($0.id) == false }
         }
@@ -373,9 +399,7 @@ final class PanelSession {
         if MediaDownloadProvider.mediaURLs(in: query).isEmpty == false,
            let mediaResult = nextResults.first(where: { $0.route == .mediaDownload }) {
             selectedResultID = mediaResult.id
-        } else if let preferredID, nextResults.contains(where: { $0.id == preferredID }) {
-            selectedResultID = preferredID
-        } else if selectedResultID == nil || nextResults.contains(where: { $0.id == selectedResultID }) == false {
+        } else if !preserveSelection || !nextResults.contains(where: { $0.id == selectedResultID }) {
             selectedResultID = nextResults.first?.id
         }
         selectionScrollToken = UUID()

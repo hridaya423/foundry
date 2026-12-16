@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -100,7 +101,7 @@ struct FileShelfView: View {
                         }
                     }
                     .scrollIndicators(.never)
-                    .onChange(of: state.selectedID) { _, id in
+                    .onChange(of: state.selectedID, initial: true) { _, id in
                         guard let id else { return }
                         proxy.scrollTo(id, anchor: .center)
                     }
@@ -197,17 +198,17 @@ struct FileShelfRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            FileIcon(path: file.url.path) { Color.clear }
-                .frame(width: 30, height: 30)
+            ShelfFileIcon(file: file)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(file.name)
+                    .truncationMode(.middle)
                     .font(FoundryTheme.body)
                     .foregroundStyle(FoundryTheme.textPrimary)
                     .lineLimit(1)
                 Text(file.location)
-                    .font(FoundryTheme.bodySecondary)
-                    .foregroundStyle(FoundryTheme.textTertiary)
+                    .font(FoundryTheme.rowDetail)
+                    .foregroundStyle(FoundryTheme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -258,25 +259,122 @@ struct FileShelfRow: View {
     }
 }
 
-struct ShelfIconStack: View {
-    let files: [ShelfFile]
-
-    private var stackWidth: CGFloat {
-        files.count <= 1 ? 40 : min(40 + CGFloat(files.count - 1) * 14, 70)
-    }
+struct HomeFileShelf: View {
+    let shelf: FileShelfState
+    let open: (ShelfFile?) -> Void
 
     var body: some View {
-        ZStack {
-            ForEach(Array(files.enumerated()), id: \.element.id) { index, file in
-                FileIcon(path: file.url.path) { Color.clear }
-                    .frame(width: 34, height: 34)
-                    .background(FoundryTheme.stroke)
-                    .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.control, style: .continuous))
-                    .rotationEffect(.degrees(Double(index - 1) * 5))
-                    .offset(x: CGFloat(index) * 13)
+        let files = shelf.homeFiles
+        HStack(spacing: FoundryTheme.Strip.gap) {
+            ForEach(files) { file in
+                Button {
+                    open(file)
+                } label: {
+                    HStack(spacing: FoundryTheme.Spacing.sm) {
+                        ShelfFileIcon(file: file)
+                            .frame(width: FoundryTheme.Strip.symbolSize)
+                        Text(file.name)
+                            .font(FoundryTheme.body)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.94)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.leading, FoundryTheme.Strip.inset)
+                    .padding(.trailing, 4)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .frame(height: FoundryTheme.Control.row)
+                    .contentShape(Rectangle())
+                }
+                .help(file.url.path)
+                .onDrag { NSItemProvider(object: file.url as NSURL) }
+                .contextMenu {
+                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file.url]) }
+                    Button("Remove from File Shelf") { shelf.remove(id: file.id) }
+                }
+                .overlay(alignment: .trailing) {
+                    Divider().frame(height: FoundryTheme.Control.line).offset(x: FoundryTheme.Strip.gap / 2)
+                }
+            }
+
+            if shelf.isRemovingBackground {
+                Text(shelf.compactSummary)
+                    .font(FoundryTheme.Strip.detail)
+                    .foregroundStyle(FoundryTheme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Button {
+                open(nil)
+            } label: {
+                HStack(spacing: FoundryTheme.Spacing.xs) {
+                    Image(systemName: "tray.full")
+                        .font(FoundryTheme.Glyph.sm)
+                    Text("File Shelf")
+                        .font(FoundryTheme.body)
+                        .lineLimit(1)
+                    if shelf.files.count > 1 {
+                        Text(shelf.files.count, format: .number)
+                            .font(FoundryTheme.micro.monospacedDigit())
+                            .padding(.horizontal, 6)
+                            .frame(height: FoundryTheme.Control.glyph)
+                            .background(FoundryTheme.fillSelected, in: Capsule())
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(FoundryTheme.glyph(10))
+                        .foregroundStyle(FoundryTheme.textSecondary)
+                }
+                .padding(.horizontal, FoundryTheme.Strip.inset)
+                .frame(maxWidth: files.count == 3 && !shelf.isRemovingBackground ? .infinity : nil)
+                .frame(height: FoundryTheme.Control.row)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("File Shelf")
+            .accessibilityValue(shelf.compactSummary)
+            .help("Open File Shelf")
+        }
+        .foregroundStyle(FoundryTheme.textPrimary)
+        .buttonStyle(FoundryQuietButtonStyle(highlightsOnHover: true))
+        .frame(height: FoundryTheme.Strip.shelfHeight)
+        .background(WidgetSurface())
+    }
+}
+
+private struct ShelfFileIcon: View {
+    let file: ShelfFile
+    @Environment(\.displayScale) private var scale
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        let side = FoundryTheme.Control.compact
+        Group {
+            if let thumbnail {
+                ShelfThumbnail(image: thumbnail)
+            } else {
+                FileIcon(path: file.url.path) { Image(systemName: "doc").font(FoundryTheme.Glyph.md) }
             }
         }
-        .frame(width: stackWidth, height: 42, alignment: .leading)
+        .frame(width: side, height: side)
         .accessibilityHidden(true)
+        .task(id: file.id) {
+            guard UTType(filenameExtension: file.url.pathExtension)?.conforms(to: .image) == true else { return }
+            let size = CGSize(width: side, height: side)
+            let request = QLThumbnailGenerator.Request(fileAt: file.url, size: size, scale: scale, representationTypes: .thumbnail)
+            let preview = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
+            guard !Task.isCancelled else { return }
+            thumbnail = preview?.nsImage
+        }
+    }
+}
+
+struct ShelfThumbnail: View {
+    let image: NSImage
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .scaledToFit()
+            .frame(width: FoundryTheme.Control.compact, height: FoundryTheme.Control.compact)
+            .background(FoundryTheme.fillTint)
+            .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.badge, style: .continuous))
     }
 }

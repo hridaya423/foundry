@@ -42,8 +42,8 @@ public enum SearchMatchField: String, CaseIterable, Equatable, Sendable {
 
 public enum SearchMatchTier: String, CaseIterable, Equatable, Sendable {
     case aliasExact
-    case aliasPrefix
     case titleExact
+    case aliasPrefix
     case titlePrefix
     case titleToken
     case titleAcronym
@@ -85,7 +85,9 @@ extension SearchMatch {
     /// (word-boundary bonuses) nudges within the band — always under the
     /// 0.15 minimum tier gap, so it can never cross a tier boundary.
     public var score: Double {
-        tier.score + Double(min(fuzzyScore ?? 0, 200)) / 200 * 0.10
+        let incidental = field == .subtitle && (kind == .fuzzy || kind == .contains)
+        let base = incidental ? SearchMatchTier.keyword.score : tier.score
+        return base + Double(min(fuzzyScore ?? 0, 200)) / 200 * 0.10
     }
 }
 
@@ -107,11 +109,11 @@ public enum SearchScoring {
     public struct PreparedQuery: Sendable {
         public let normalized: String
         let tokens: [String]
+        public var tokenCount: Int { tokens.count }
         let tokenCharacters: [[Character]]
-        /// Character multiset lower bound per token — lets the fuzzy matcher
-        /// and ``probableMatch`` skip provably-impossible candidates.
-        /// prove "impossible" pairs in one instruction instead of running the
-        /// alignment/edit-distance dynamic programs.
+        fileprivate let joined: String
+        private let allowsTwoEdits: Bool
+        /// A character mask for each token rules out impossible matches before alignment.
         public let tokenMasks: [UInt64]
 
         public init(query: String) {
@@ -122,7 +124,13 @@ public enum SearchScoring {
             self.normalized = normalized
             tokens = normalized.split(separator: " ").map(String.init)
             tokenCharacters = tokens.map(Array.init)
-            tokenMasks = tokenCharacters.map(SearchScoring.characterMask)
+            tokenMasks = tokens.map(SearchScoring.characterMask)
+            joined = tokens.count > 1 ? tokens.joined() : normalized
+            allowsTwoEdits = joined.count >= 6
+        }
+
+        fileprivate func editLimit(for sensitivity: SearchSensitivity) -> Int {
+            sensitivity == .low || allowsTwoEdits ? 2 : 1
         }
     }
 
@@ -195,11 +203,14 @@ public enum SearchScoring {
     }
 
     public static func normalize(_ value: String) -> String {
-        let folded = value.folding(
-            options: [.caseInsensitive, .diacriticInsensitive],
-            locale: searchLocale
-        )
-        let lowercased = folded.lowercased(with: searchLocale)
+        let lowercased: String
+        // Preserve Foundation's folding behavior for embedded NULs and non-ASCII text.
+        if value.utf8.allSatisfy({ (1...127).contains($0) }) {
+            lowercased = value.lowercased()
+        } else {
+            lowercased = value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: searchLocale)
+                .lowercased(with: searchLocale)
+        }
         var normalized = String()
         normalized.reserveCapacity(lowercased.utf8.count)
         var needsSeparator = false
@@ -252,20 +263,22 @@ public enum SearchScoring {
     ) -> SearchMatch? {
         let queryTokens = query.tokens
         guard queryTokens.isEmpty == false else { return nil }
-        let aliasMatches = aliases.compactMap { aliasMatch(query: query.normalized, queryTokenCount: queryTokens.count,
-            alias: valuesAreNormalized ? $0 : normalize($0)) }
-        let titleMatches = [textMatch(query: query, candidate: title, field: .title, sensitivity: sensitivity, allowFuzzy: allowFuzzy,
-            isNormalized: valuesAreNormalized)].compactMap { $0 }
-        let subtitleMatches = [subtitle].compactMap { value in
-            value.flatMap { textMatch(query: query, candidate: $0, field: .subtitle, sensitivity: sensitivity, allowFuzzy: allowFuzzy,
-                isNormalized: valuesAreNormalized) }
+        if let alias = aliases.lazy.compactMap({
+            aliasMatch(query: query.normalized, queryTokenCount: queryTokens.count, alias: valuesAreNormalized ? $0 : normalize($0))
+        }).max(by: { isBetter($1, than: $0) }) {
+            if alias.tier == .aliasExact { return alias }
+            let name = valuesAreNormalized ? title : normalize(title)
+            if !name.hasPrefix(query.normalized) { return alias }
+            let moreComplete = alias.matchedTokenCount < queryTokens.count
+                || (alias.exactTokenCount < queryTokens.count && name.hasPrefix(query.normalized + " "))
+            if name != query.normalized, !moreComplete { return alias }
         }
-        let keywordMatches = keywords.compactMap { keyword in
-            textMatch(query: query, candidate: keyword, field: .keyword, sensitivity: sensitivity, allowFuzzy: allowFuzzy, isNormalized: valuesAreNormalized)
+        func matchField(_ value: String, _ field: SearchMatchField) -> SearchMatch? {
+            textMatch(query: query, candidate: value, field: field, sensitivity: sensitivity, allowFuzzy: allowFuzzy, isNormalized: valuesAreNormalized)
         }
-
-        return (aliasMatches + titleMatches + subtitleMatches + keywordMatches)
-            .max { isBetter($1, than: $0) }
+        if let match = matchField(title, .title) { return match }
+        if let subtitle, let match = matchField(subtitle, .subtitle) { return match }
+        return keywords.lazy.compactMap { matchField($0, .keyword) }.max { isBetter($1, than: $0) }
     }
 
     private static func aliasMatch(query: String, queryTokenCount: Int, alias: String) -> SearchMatch? {
@@ -276,19 +289,24 @@ public enum SearchScoring {
                 field: .alias,
                 tier: .aliasExact,
                 matchedTokenCount: queryTokenCount,
-                exactTokenCount: queryTokenCount,                candidateLength: alias.count,
+                exactTokenCount: queryTokenCount,
+                candidateLength: alias.count,
                 editDistance: 0,
                 fuzzyScore: nil
             )
         }
 
-        guard query.count >= 3, alias.hasPrefix(query) || query.hasPrefix(alias + " ") else { return nil }
+        guard query.count >= 3 else { return nil }
+        let prefix = alias.hasPrefix(query)
+        guard prefix || query.hasPrefix(alias + " ") else { return nil }
+        let covered = prefix ? queryTokenCount : alias.split(separator: " ").count
         return SearchMatch(
             kind: .phrasePrefix,
             field: .alias,
             tier: .aliasPrefix,
-            matchedTokenCount: queryTokenCount,
-            exactTokenCount: queryTokenCount,            candidateLength: alias.count,
+            matchedTokenCount: covered,
+            exactTokenCount: covered - (prefix && !alias.hasPrefix(query + " ") ? 1 : 0),
+            candidateLength: alias.count,
             editDistance: nil,
             fuzzyScore: nil
         )
@@ -311,18 +329,19 @@ public enum SearchScoring {
         let details: MatchDetails
         if normalizedCandidate == queryString {
             details = MatchDetails(kind: .exact, matchedTokenCount: queryTokens.count, exactTokenCount: queryTokens.count, editDistance: 0, fuzzyScore: nil)
-        } else if normalizedCandidate.hasPrefix(queryString + " ") || normalizedCandidate.hasPrefix(queryString) {
-            details = MatchDetails(kind: .phrasePrefix, matchedTokenCount: queryTokens.count, exactTokenCount: queryTokens.count, editDistance: nil,
-                fuzzyScore: nil)
-        } else if let tokenDetails = tokenMatchDetails(queryTokens: queryTokens, candidateTokens: candidateTokens) {
+        } else if normalizedCandidate.hasPrefix(queryString) {
+            let complete = normalizedCandidate.hasPrefix(queryString + " ")
+            details = MatchDetails(kind: .phrasePrefix, matchedTokenCount: queryTokens.count,
+                exactTokenCount: queryTokens.count - (complete ? 0 : 1), editDistance: nil, fuzzyScore: nil)
+        } else if field == .title, queryTokens.count > 1, candidateTokens.count == 1, query.joined == normalizedCandidate {
+            details = MatchDetails(kind: .tokenMatch, matchedTokenCount: queryTokens.count, exactTokenCount: 0, editDistance: nil, fuzzyScore: nil)
+        } else if let tokenDetails = tokenMatchDetails(queryTokens: queryTokens, candidateTokens: candidateTokens, allowInitials: field == .title) {
             details = tokenDetails
-        } else if let compactTokenDetails = compactTokenMatchDetails(queryTokens: queryTokens, candidateTokens: candidateTokens) {
-            details = compactTokenDetails
         } else {
-            let acronym = String(candidateTokens.compactMap(\.first))
-            if queryTokens.count == 1, acronym.hasPrefix(queryString), queryString.count >= 2 {
+            guard queryString.count >= 2 else { return nil }
+            if queryTokens.count == 1, initialsMatch(queryString, candidateTokens, allowLastWord: field == .title) {
                 details = MatchDetails(kind: .acronym, matchedTokenCount: queryTokens.count, exactTokenCount: 0, editDistance: nil, fuzzyScore: nil)
-            } else if queryString.count >= 2, normalizedCandidate.contains(queryString) {
+            } else if normalizedCandidate.contains(queryString) {
                 details = MatchDetails(kind: .contains, matchedTokenCount: queryTokens.count, exactTokenCount: 0, editDistance: nil, fuzzyScore: nil)
             } else {
                 guard allowFuzzy,
@@ -339,7 +358,8 @@ public enum SearchScoring {
             field: field,
             tier: tier(for: field, kind: details.kind),
             matchedTokenCount: details.matchedTokenCount,
-            exactTokenCount: details.exactTokenCount,            candidateLength: normalizedCandidate.count,
+            exactTokenCount: details.exactTokenCount,
+            candidateLength: normalizedCandidate.count,
             editDistance: details.editDistance,
             fuzzyScore: details.fuzzyScore
         )
@@ -378,19 +398,21 @@ public enum SearchScoring {
             minimumQueryLength = 2
             densityThreshold = 0.15
         }
-        guard queryTokens.allSatisfy({ $0.count >= minimumQueryLength || queryTokens.count > 1 }) else { return nil }
-
         let queryCharacters = query.tokenCharacters
+        guard queryTokens.count > 1 || queryCharacters[0].count >= minimumQueryLength else { return nil }
+        let minimumEditLength = 5
+        guard allowsSubsequence || queryCharacters.allSatisfy({ $0.count >= minimumEditLength }) else { return nil }
         let candidateCharacters = candidateTokens.map(Array.init)
         let candidateMasks = candidateCharacters.map(characterMask)
         var score = 0
         var editDistance = 0
         var exactTokenCount = 0
         var candidateIndex = 0
-        let editLimit = fuzzyEditLimit(queryTokens: queryTokens, sensitivity: sensitivity)
+        let editLimit = query.editLimit(for: sensitivity)
         for (tokenIndex, token) in queryTokens.enumerated() {
             var bestMatch: (index: Int, alignment: FuzzyAlignment, distance: Int?)?
-            let tokenEditLimit = token.count < 5 ? 0 : sensitivity == .low || token.count >= 8 ? editLimit : 1
+            let length = queryCharacters[tokenIndex].count
+            let tokenEditLimit = length < minimumEditLength ? 0 : sensitivity == .low || length >= 8 ? editLimit : 1
             for index in candidateTokens.indices where index >= candidateIndex {
                 // A pair can only match within `editLimit` edits if at most
                 // `editLimit` query characters are absent from the candidate —
@@ -406,11 +428,8 @@ public enum SearchScoring {
                     distance = nil
                 } else {
                     guard tokenEditLimit > 0 else { continue }
-                    let editDistance = editDistanceWithin(
-                        queryCharacters[tokenIndex],
-                        candidateCharacters[index],
-                        limit: tokenEditLimit
-                    )
+                    let swapped = allowsSubsequence && candidateTokens.count == 1 && isAdjacentSwap(queryCharacters[tokenIndex], candidateCharacters[index])
+                    let editDistance = swapped ? 1 : editDistanceWithin(queryCharacters[tokenIndex], candidateCharacters[index], limit: tokenEditLimit)
                     alignment = editDistance <= tokenEditLimit
                         ? FuzzyAlignment(score: max(1, 64 - editDistance * 20 - abs(token.count - candidateTokens[index].count) * 2))
                         : nil
@@ -424,7 +443,7 @@ public enum SearchScoring {
             guard let bestMatch else { return nil }
             candidateIndex = bestMatch.index + 1
             let alignment = bestMatch.alignment
-            score += alignment.score
+            score += alignment.score + (bestMatch.index == 0 ? 1 : 0)
             let tokenDistance = bestMatch.distance ?? editDistanceBetween(queryCharacters[tokenIndex], candidateCharacters[bestMatch.index])
             editDistance += tokenDistance
             if candidateTokens[bestMatch.index].elementsEqual(token) { exactTokenCount += 1 }
@@ -510,7 +529,7 @@ public enum SearchScoring {
     }
 
     public static func probableMatch(query: PreparedQuery, searchableMask: UInt64, sensitivity: SearchSensitivity = .medium) -> Bool {
-        let limit = fuzzyEditLimit(queryTokens: query.tokens, sensitivity: sensitivity)
+        let limit = query.editLimit(for: sensitivity)
         return query.tokenMasks.allSatisfy { ($0 & ~searchableMask).nonzeroBitCount <= limit }
     }
 
@@ -533,10 +552,6 @@ public enum SearchScoring {
         characterMask(String(characters))
     }
 
-    private static func fuzzyEditLimit(queryTokens: [String], sensitivity: SearchSensitivity) -> Int {
-        sensitivity == .low || queryTokens.joined().count >= 6 ? 2 : 1
-    }
-
     private static func boundaryBonus(at index: Int, in candidate: [Character]) -> Int {
         guard index == 0 else {
             let previous = candidate[index - 1]
@@ -545,25 +560,26 @@ public enum SearchScoring {
         return 8
     }
 
-    private static func tokenMatchDetails(queryTokens: [String], candidateTokens: [Substring]) -> MatchDetails? {
+    private static func initialsMatch(_ query: String, _ words: [Substring], allowLastWord: Bool) -> Bool {
+        guard words.count > 1 else { return false }
+        let initials = words.compactMap(\.first)
+        if initials.starts(with: query) { return true }
+        guard allowLastWord, words.count >= 3, let last = words.last, query.hasSuffix(last) else { return false }
+        return query.dropLast(last.count).elementsEqual(initials.dropLast())
+    }
+
+    private static func isAdjacentSwap(_ lhs: [Character], _ rhs: [Character]) -> Bool {
+        guard lhs.count == rhs.count, let i = lhs.indices.first(where: { lhs[$0] != rhs[$0] }),
+              i + 1 < lhs.count, lhs[i] == rhs[i + 1], lhs[i + 1] == rhs[i] else { return false }
+        return lhs[(i + 2)...] == rhs[(i + 2)...]
+    }
+
+    private static func tokenMatchDetails(queryTokens: [String], candidateTokens: [Substring], allowInitials: Bool) -> MatchDetails? {
         guard queryTokens.count <= candidateTokens.count else { return nil }
 
         var candidateIndex = 0
         var matchedExact = 0
-        for queryToken in queryTokens {
-            guard let index = candidateTokens[candidateIndex...].firstIndex(where: { $0 == queryToken || $0.hasPrefix(queryToken) }) else {
-                return nil
-            }
-            if candidateTokens[index] == queryToken { matchedExact += 1 }
-            candidateIndex = index + 1
-        }
-
-        return MatchDetails(kind: .tokenMatch, matchedTokenCount: queryTokens.count, exactTokenCount: matchedExact, editDistance: nil, fuzzyScore: nil)
-    }
-
-    private static func compactTokenMatchDetails(queryTokens: [String], candidateTokens: [Substring]) -> MatchDetails? {
-        var candidateIndex = 0
-        var matchedExact = 0
+        var usedInitials = false
 
         for queryToken in queryTokens {
             if let index = candidateTokens[candidateIndex...].firstIndex(where: { $0 == queryToken || $0.hasPrefix(queryToken) }) {
@@ -572,9 +588,16 @@ public enum SearchScoring {
                 continue
             }
 
-            guard candidateIndex < candidateTokens.count else { return nil }
+            guard candidateIndex + 1 < candidateTokens.count else { return nil }
+            if allowInitials, queryTokens.count > 1, queryToken.count >= 2,
+               candidateTokens[candidateIndex...].lazy.compactMap(\.first).starts(with: queryToken) {
+                candidateIndex += queryToken.count
+                usedInitials = true
+                continue
+            }
             var compacted = ""
-            var endIndex = candidateIndex
+            guard let start = candidateTokens[candidateIndex...].firstIndex(where: { queryToken.hasPrefix($0) }) else { return nil }
+            var endIndex = start
             var matchEnd: Int?
             while endIndex < candidateTokens.count {
                 compacted += candidateTokens[endIndex]
@@ -589,7 +612,8 @@ public enum SearchScoring {
             candidateIndex = matchEnd + 1
         }
 
-        return MatchDetails(kind: .tokenMatch, matchedTokenCount: queryTokens.count, exactTokenCount: matchedExact, editDistance: nil, fuzzyScore: nil)
+        return MatchDetails(kind: usedInitials ? .acronym : .tokenMatch, matchedTokenCount: queryTokens.count,
+            exactTokenCount: matchedExact, editDistance: nil, fuzzyScore: nil)
     }
 
     public static func isBetter(_ lhs: SearchMatch, than rhs: SearchMatch) -> Bool {
@@ -605,8 +629,8 @@ public enum SearchScoring {
             default: break
             }
         }
-        if lhs.exactTokenCount != rhs.exactTokenCount { return lhs.exactTokenCount > rhs.exactTokenCount }
         if lhs.matchedTokenCount != rhs.matchedTokenCount { return lhs.matchedTokenCount > rhs.matchedTokenCount }
+        if lhs.exactTokenCount != rhs.exactTokenCount { return lhs.exactTokenCount > rhs.exactTokenCount }
         if let lhsDistance = lhs.editDistance, let rhsDistance = rhs.editDistance, lhsDistance != rhsDistance {
             return lhsDistance < rhsDistance
         }

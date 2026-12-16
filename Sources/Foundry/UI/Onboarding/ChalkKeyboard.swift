@@ -76,6 +76,7 @@ final class KeyboardMirror {
 
     @ObservationIgnored var onRecord: ((FoundryHotkey) -> Void)?
     @ObservationIgnored var onCommandSpace: (() -> Void)?
+    @ObservationIgnored var onType: ((String) -> Bool)?
     @ObservationIgnored private var monitor: Any?
     @ObservationIgnored private var flashTask: Task<Void, Never>?
 
@@ -107,6 +108,7 @@ final class KeyboardMirror {
         flashing = true
         flashTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
             self?.flashing = false
         }
     }
@@ -139,6 +141,11 @@ final class KeyboardMirror {
             }
             return true
         case .keyDown:
+            if event.modifierFlags.isDisjoint(with: [.control, .command, .option, .function]),
+               let text = event.characters, text.first?.isLetter == true || text.first?.isNumber == true,
+               onType?(text) == true {
+                return true
+            }
             keysDown.insert(event.keyCode)
             if event.keyCode == UInt16(kVK_Space), event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
                 onCommandSpace?()
@@ -189,6 +196,7 @@ struct ChalkKeyboard: View {
 }
 
 private struct BoardKeyView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let key: BoardKey
     let lit: Bool
     let pressed: Bool
@@ -206,7 +214,8 @@ private struct BoardKeyView: View {
                 .offset(y: travel)
                 .shadow(color: lit ? Brand.keyShadow : .clear, radius: pressed ? 3 : 12, y: pressed ? 2 : 9)
             face
-                .offset(y: pressed ? travel : 0)
+                .offset(y: pressed && !reduceMotion ? travel : 0)
+                .brightness(pressed && reduceMotion ? 0.12 : 0)
         }
         .animation(pressed ? Brand.Motion.press : Brand.Motion.release, value: pressed)
         .animation(Brand.Motion.state, value: lit)

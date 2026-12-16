@@ -45,7 +45,8 @@ struct SystemMetricNeeds: OptionSet, Sendable {
     static let disk = Self(rawValue: 1 << 3)
     static let network = Self(rawValue: 1 << 4)
     static let loadAverage = Self(rawValue: 1 << 5)
-    static let all: Self = [.cpu, .memory, .battery, .disk, .network, .loadAverage]
+    static let status = Self(rawValue: 1 << 6)
+    static let all: Self = [.cpu, .memory, .battery, .disk, .network, .loadAverage, .status]
 }
 
 final class SystemMetricsSampler: Sendable {
