@@ -20,7 +20,7 @@ struct FeatureHeader<Content: View, Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: showBack ? 10 : FoundryTheme.Spacing.xs) {
+        HStack(spacing: showBack ? 10 : FoundryTheme.Spacing.sm) {
             if showBack {
                 FoundryIconButton(
                     systemName: "chevron.left",
@@ -32,7 +32,7 @@ struct FeatureHeader<Content: View, Trailing: View>: View {
             trailing
         }
         .padding(.leading, showBack ? 16 : FoundryTheme.Panel.resultLeading)
-        .padding(.trailing, 10)
+        .padding(.trailing, FoundryTheme.Spacing.sm)
         .frame(height: FoundryTheme.Panel.headerHeight)
         .background(Color.clear)
         .overlay(alignment: .bottom) {
@@ -125,8 +125,8 @@ struct PanelFooter<Status: View>: View {
                             spec.perform?()
                         } label: {
                             FooterAction(spec: spec)
-                                .padding(.horizontal, 10)
-                                .frame(height: FoundryTheme.Control.compact)
+                                .padding(.horizontal, FoundryTheme.Spacing.sm)
+                                .frame(height: FoundryTheme.Panel.footerControl)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(FoundryQuietButtonStyle(highlightsOnHover: true))
@@ -143,8 +143,7 @@ struct PanelFooter<Status: View>: View {
                 }
             }
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 7)
+        .padding(.horizontal, FoundryTheme.Panel.resultInset)
         .frame(height: FoundryTheme.Panel.footerHeight)
     }
 }
@@ -176,7 +175,7 @@ struct FoundryMenuButton: View {
             Image(systemName: "line.3.horizontal")
                 .font(FoundryTheme.Glyph.sm)
                 .foregroundStyle(FoundryTheme.textSecondary)
-                .frame(width: 30, height: 30)
+                .frame(width: FoundryTheme.Panel.footerControl, height: FoundryTheme.Panel.footerControl)
                 .background(FoundryTheme.fillHover, in: Circle())
                 .overlay(Circle().strokeBorder(FoundryTheme.fillTint, lineWidth: FoundryTheme.hairline))
         }
@@ -212,7 +211,7 @@ struct FooterAction: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(spec.label)
-                .font(FoundryTheme.caption)
+                .font(FoundryTheme.bodySecondary)
                 .lineLimit(1)
                 .foregroundStyle(spec.emphasized ? FoundryTheme.textPrimary : FoundryTheme.textSecondary)
             KeycapHint(text: spec.keys)

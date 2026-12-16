@@ -86,7 +86,7 @@ enum FoundryTheme {
 
     enum Strip {
         static let gap: CGFloat = 6
-        static let inset: CGFloat = 11
+        static let inset: CGFloat = 14
         static let symbolSize: CGFloat = 28
         static let shelfHeight: CGFloat = 40
         static let calendarCapHeight: CGFloat = 7
@@ -96,7 +96,7 @@ enum FoundryTheme {
         static let face = LinearGradient(colors: [.white, Brand.chalkTop], startPoint: .top, endPoint: .bottom)
         static let cap = LinearGradient(colors: [calendarToday, brand], startPoint: .top, endPoint: .bottom)
         static let wash = Color.primary.opacity(0.055)
-        static let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        static let shape = RoundedRectangle(cornerRadius: Radius.panel - Panel.widgetInset, style: .continuous)
     }
 
     /// Computed glyph size (e.g. an initial scaled to its icon box) — the
@@ -176,7 +176,8 @@ enum FoundryTheme {
 
     /// The backdrop's washes, scaled by Panel contrast.
     enum Backdrop {
-        static let darkWash: Double = 0.72
+        static let darkWash: Double = 0.9
+        static let darkTint = Color(white: 0.24)
         static let lightWash: Double = 0.66
         static let rim = LinearGradient(
             stops: [
@@ -258,7 +259,7 @@ enum FoundryTheme {
         static let row: CGFloat = 10
         static let overlay: CGFloat = 14
         static let popover: CGFloat = 18
-        static let panel: CGFloat = 18
+        static let panel: CGFloat = 26
     }
 
     static let hairline: CGFloat = 1
@@ -280,19 +281,22 @@ enum FoundryTheme {
 
     enum Panel {
         static let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
-        static let width: CGFloat = 680
-        static let headerHeight: CGFloat = 50
+        static let width: CGFloat = 750
+        static let headerHeight: CGFloat = 64
         static let meterHeight: CGFloat = 3
-        static let widgetHeight: CGFloat = 50
-        static let widgetInset: CGFloat = 6
+        static let widgetHeight: CGFloat = 52
+        static let widgetInset: CGFloat = 8
         static let featureHeight: CGFloat = 495
-        static let resultHeight: CGFloat = 34
-        static let resultInset: CGFloat = 7
-        static let resultMargin: CGFloat = 3
+        static let resultHeight: CGFloat = 38
+        static let resultInset: CGFloat = 8
+        static let resultMargin: CGFloat = 8
         static let resultIcon: CGFloat = 22
         static let resultLeading = 2 * resultInset
-        static let expandedHeight = headerHeight + 10 * resultHeight + 2 * resultMargin + footerHeight
-        static let footerHeight: CGFloat = 44
+        static let expandedHeight = headerHeight + 9 * resultHeight + 2 * resultMargin + footerHeight
+        static let footerHeight: CGFloat = 52
+        static let footerControl: CGFloat = 36
+        /// 14/regular for a result's title, subtitle and kind, as Raycast sets them.
+        static let resultTitle = Font.system(size: 14, weight: .regular)
         static let dropSpacing: CGFloat = 2
         static let dropInset: CGFloat = 10
 

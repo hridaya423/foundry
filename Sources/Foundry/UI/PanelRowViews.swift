@@ -263,18 +263,18 @@ struct ResultRow: View {
     }
 
     private var row: some View {
-        HStack(spacing: FoundryTheme.Spacing.xs) {
+        HStack(spacing: FoundryTheme.Spacing.sm) {
             AppIcon(icon: result.icon, size: FoundryTheme.Panel.resultIcon, cornerRadius: FoundryTheme.Radius.badge)
 
             HStack(spacing: 8) {
                 Text(result.title)
-                    .font(FoundryTheme.bodySecondary)
+                    .font(FoundryTheme.Panel.resultTitle)
                     .foregroundStyle(FoundryTheme.textPrimary)
                     .lineLimit(1)
                     .layoutPriority(1)
                 if let subtitle = result.subtitle, ResultSection.of(result) != .commands || result.payload.isAnswer {
                     Text(subtitle)
-                        .font(FoundryTheme.rowDetail)
+                        .font(FoundryTheme.Panel.resultTitle)
                         .foregroundStyle(FoundryTheme.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -299,7 +299,7 @@ struct ResultRow: View {
                 }
                 if let kindLabel {
                     Text(kindLabel)
-                        .font(FoundryTheme.rowDetail)
+                        .font(FoundryTheme.Panel.resultTitle)
                         .foregroundStyle(FoundryTheme.textQuaternary)
                         .lineLimit(1)
                 }
@@ -309,7 +309,7 @@ struct ResultRow: View {
         .padding(.trailing, 10)
         .frame(height: FoundryTheme.Panel.resultHeight)
         .background(RowBackground(isSelected: isSelected, isHovering: isHovering,
-                                  cornerRadius: FoundryTheme.Radius.control, outlinesSelection: false))
+                                  cornerRadius: FoundryTheme.Radius.row, outlinesSelection: false))
         .onHover { isHovering = $0 }
     }
 

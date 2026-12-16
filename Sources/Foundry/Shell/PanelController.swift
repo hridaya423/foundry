@@ -283,20 +283,20 @@ final class PanelController: NSObject, NSWindowDelegate {
             ?? NSScreen.main
             ?? NSScreen.screens.first
 
-        guard let visibleFrame = screen?.visibleFrame else { return panel.frame }
-        return Self.frame(height: state.panelHeight, in: visibleFrame)
+        guard let screen else { return panel.frame }
+        return Self.frame(height: state.panelHeight, screen: screen.frame, visible: screen.visibleFrame)
     }
 
-    /// The top edge stays where the ten-row results list sits optically
-    /// centred: two fifths of the spare height above it, three below. Home,
-    /// results and features all grow down from that edge, so typing never
-    /// moves the search field.
-    static func frame(height: CGFloat, in visibleFrame: NSRect) -> NSRect {
-        let spare = max(0, visibleFrame.height - FoundryTheme.Panel.expandedHeight)
-        let top = visibleFrame.maxY - (spare * 2 / 5).rounded()
+    /// Raycast's placement, read from the window positions it caches per
+    /// display: centred on the screen, with its full results window's top
+    /// 27% of the way down the height that window leaves free. Every state
+    /// grows down from that edge, so typing never moves the search field.
+    static func frame(height: CGFloat, screen: NSRect, visible: NSRect) -> NSRect {
+        let spare = max(0, screen.height - FoundryTheme.Panel.expandedHeight)
+        let top = min(visible.maxY, screen.maxY - (spare * 0.27).rounded())
         let origin = CGPoint(
-            x: (visibleFrame.midX - rootSize.width / 2).rounded(),
-            y: max(visibleFrame.minY, top - height)
+            x: (screen.midX - rootSize.width / 2).rounded(),
+            y: max(visible.minY, top - height)
         )
         return NSRect(origin: origin, size: NSSize(width: rootSize.width, height: height))
     }

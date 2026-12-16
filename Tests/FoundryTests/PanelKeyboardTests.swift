@@ -149,7 +149,7 @@ final class PanelKeyboardTests: XCTestCase {
         XCTAssertEqual(state.panelHeight, FoundryTheme.Panel.expandedHeight)
     }
 
-    func testSearchShowsTenCompleteRowsAndFooterActionsFollowTheSelection() async throws {
+    func testSearchShowsNineCompleteRowsAndFooterActionsFollowTheSelection() async throws {
         let state = makeState()
         defer { state.shutdown() }
         state.session.query = "h"
@@ -161,9 +161,9 @@ final class PanelKeyboardTests: XCTestCase {
         for selected in [true, false] {
             let row = ResultRow(result: app, isSelected: selected, kindLabel: "Application")
             let measured = NSHostingView(rootView: row.frame(width: FoundryTheme.Panel.width)).fittingSize.height
-            XCTAssertEqual(height - 2 * FoundryTheme.Panel.resultMargin, 10 * measured)
+            XCTAssertEqual(height - 2 * FoundryTheme.Panel.resultMargin, 9 * measured)
         }
-        XCTAssertEqual(FoundryTheme.Panel.resultLeading + FoundryTheme.Panel.resultIcon + FoundryTheme.Spacing.xs, 44)
+        XCTAssertEqual(FoundryTheme.Panel.resultLeading + FoundryTheme.Panel.resultIcon + FoundryTheme.Spacing.sm, 50)
         var didRun = false
         let actions = state.searchFooterActions(isWindowLayoutQuery: false) { didRun = true }
         try XCTUnwrap(actions.first?.perform)()
@@ -172,19 +172,20 @@ final class PanelKeyboardTests: XCTestCase {
         XCTAssertTrue(state.session.isShowingActions)
     }
 
-    func testThreeMetricsKeepTheCompactFootprint() {
+    func testHomeMatchesRaycastsWidthAndKeepsItsHeightWithFourWidgets() {
         let state = makeState()
         defer { state.shutdown() }
         for widget in state.widgetBoard.config.enabled { state.widgetBoard.remove(widget) }
         for widget in [WidgetKind.disk, .system, .loadAverage] { state.widgetBoard.add(widget) }
         XCTAssertEqual(state.visibleWidgets, [.disk, .system, .loadAverage])
-        XCTAssertLessThanOrEqual(FoundryTheme.Panel.width, 680)
-        XCTAssertLessThanOrEqual(state.panelHeight, 106)
+        XCTAssertEqual(FoundryTheme.Panel.width, 750)
+        XCTAssertEqual(FoundryTheme.Panel.expandedHeight, 474)
+        XCTAssertEqual(state.panelHeight, 124)
         state.widgetBoard.add(.clock)
         XCTAssertEqual(state.visibleWidgets.count, 4)
-        XCTAssertLessThanOrEqual(state.panelHeight, 106)
+        XCTAssertEqual(state.panelHeight, 124)
         state.fileShelf.add(urls: [URL(fileURLWithPath: #filePath)])
-        XCTAssertLessThanOrEqual(state.panelHeight, 152)
+        XCTAssertEqual(state.panelHeight, 170)
     }
 
     func testShelfPreviewsShowTheNewestFilesAndOpenTheChosenOne() throws {

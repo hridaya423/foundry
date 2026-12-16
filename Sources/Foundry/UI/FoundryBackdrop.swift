@@ -39,9 +39,9 @@ struct FoundryBackdrop: View {
     @Environment(\.foundryIncreaseContrast) private var increaseContrast
 
     private var panelWash: Color {
-        let strength = increaseContrast ? 1 : pow(min(1, max(0, intensity)), 2)
+        let strength = increaseContrast ? 1 : min(1, max(0, intensity))
         return colorScheme == .dark
-            ? FoundryTheme.dark(FoundryTheme.Backdrop.darkWash * strength)
+            ? FoundryTheme.Backdrop.darkTint.opacity(FoundryTheme.Backdrop.darkWash * strength)
             : FoundryTheme.light(FoundryTheme.Backdrop.lightWash * strength)
     }
 
