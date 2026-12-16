@@ -304,6 +304,7 @@ struct ResultRow: View {
                         .lineLimit(1)
                 }
             }
+            .fixedSize()
         }
         .padding(.leading, FoundryTheme.Panel.resultInset)
         .padding(.trailing, 10)
