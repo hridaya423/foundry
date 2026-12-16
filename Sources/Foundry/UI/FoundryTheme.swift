@@ -86,7 +86,7 @@ enum FoundryTheme {
 
     enum Strip {
         static let gap: CGFloat = 6
-        static let inset: CGFloat = 14
+        static let inset: CGFloat = 12
         static let symbolSize: CGFloat = 28
         static let shelfHeight: CGFloat = 40
         static let calendarCapHeight: CGFloat = 7

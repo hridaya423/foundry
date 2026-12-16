@@ -218,7 +218,7 @@ private struct WidgetReadout<Icon: View>: View {
             .lineLimit(1)
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             icon
-                .frame(width: FoundryTheme.Strip.symbolSize, height: FoundryTheme.Strip.symbolSize)
+                .frame(width: FoundryTheme.Strip.symbolSize, height: FoundryTheme.Strip.symbolSize, alignment: .trailing)
                 .accessibilityHidden(true)
         }
         .frame(maxWidth: 280)

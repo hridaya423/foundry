@@ -32,7 +32,7 @@ struct FeatureHeader<Content: View, Trailing: View>: View {
             trailing
         }
         .padding(.leading, showBack ? 16 : FoundryTheme.Panel.resultLeading)
-        .padding(.trailing, FoundryTheme.Spacing.sm)
+        .padding(.trailing, 10)
         .frame(height: FoundryTheme.Panel.headerHeight)
         .background(Color.clear)
         .overlay(alignment: .bottom) {
