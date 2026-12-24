@@ -64,6 +64,7 @@ final class ClipboardHistoryState {
     var query = "" { didSet { keepSelectionValid() } }
     var kindFilter = KindFilter.all { didSet { invalidateVisibleItems(); keepSelectionValid() } }
     private(set) var items: [ClipboardHistoryItem] = []
+    private(set) var kindCounts: [KindFilter: Int] = [:]
     var selectedID: String?
     private(set) var isPaused = false
     private(set) var error: Error?
@@ -72,6 +73,12 @@ final class ClipboardHistoryState {
     private let pasteboard: PasteboardClient
     private let persistence: (any ClipboardHistoryPersisting)?
     private let persistenceWriter: ClipboardHistoryPersistenceWriter?
+    private let hydratedImageCache: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 8
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
     private var timer: Timer?
     private var lastChangeCount: Int
     private var persistenceTask: Task<Void, Never>?
@@ -87,18 +94,43 @@ final class ClipboardHistoryState {
         self.isPaused = configuration.isPaused
         self.excludedBundleIdentifiers = configuration.excludedBundleIdentifiers
         if let persistence { do { items = policy.bounded(try persistence.load()) } catch { self.error = error } }
+        recomputeKindCounts()
     }
     var visibleItems: [ClipboardHistoryItem] {
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalizedQuery == visibleItemsCacheQuery, let visibleItemsCache { return visibleItemsCache }
-        let matching = items.filter { item in
-            guard kindFilter.matches(item) else { return false }
-            guard normalizedQuery.isEmpty == false else { return true }
-            if case let .text(value) = item.payload, value.localizedCaseInsensitiveContains(normalizedQuery) { return true }
-            return item.title.lowercased().contains(normalizedQuery) || item.subtitle.lowercased().contains(normalizedQuery)
-                || item.sourceBundleIdentifier?.lowercased().contains(normalizedQuery) == true
+        let matcher = normalizedQuery.isEmpty ? nil : QueryMatcher(normalizedQuery: normalizedQuery)
+        var pinned: [ClipboardHistoryItem] = []
+        var unpinned: [ClipboardHistoryItem] = []
+        if matcher == nil, kindFilter == .all { unpinned.reserveCapacity(items.count) }
+        for item in items {
+            guard kindFilter.matches(item) else { continue }
+            if let matcher {
+                let matched: Bool
+                switch item.payload {
+                case let .text(value):
+                    matched = matcher.matches(value) || (item.sourceBundleIdentifier.map(matcher.matches) ?? false)
+                case .files, .image:
+                    matched = matcher.matches(item.title) || matcher.matches(item.subtitle)
+                        || (item.sourceBundleIdentifier.map(matcher.matches) ?? false)
+                }
+                guard matched else { continue }
+            }
+            if item.isPinned {
+                pinned.append(item)
+            } else {
+                unpinned.append(item)
+            }
         }
-        let visibleItems = matching.filter(\.isPinned) + matching.filter { $0.isPinned == false }
+        let visibleItems: [ClipboardHistoryItem]
+        if pinned.isEmpty {
+            visibleItems = unpinned
+        } else if unpinned.isEmpty {
+            visibleItems = pinned
+        } else {
+            pinned.append(contentsOf: unpinned)
+            visibleItems = pinned
+        }
         visibleItemsCacheQuery = normalizedQuery
         visibleItemsCache = visibleItems
         return visibleItems
@@ -109,24 +141,35 @@ final class ClipboardHistoryState {
             ? String(localized: "\(items.count) items")
             : String(localized: "\(shown) of \(items.count) items")
     }
+    private var selectedRawItem: ClipboardHistoryItem? {
+        visibleItems.first(where: { $0.id == selectedID }) ?? visibleItems.first
+    }
     var selectedItem: ClipboardHistoryItem? {
-        guard let item = visibleItems.first(where: { $0.id == selectedID }) ?? visibleItems.first else { return nil }
-        return hydrated(item)
+        selectedRawItem.map(hydrated)
     }
 
-    /// Loads image bytes for lazily-loaded rows on demand, writing them back
-    /// into `items` so later reads are free.
-    @discardableResult
+    /// Loads image bytes for lazily-loaded rows on demand into a bounded
+    /// cache instead of mutating `items` permanently.
     private func hydrated(_ item: ClipboardHistoryItem) -> ClipboardHistoryItem {
-        guard case let .image(data) = item.payload, data.isEmpty,
-              let loaded = BestEffort.attempt("hydrate clipboard image", {
-                  try persistence?.imageData(signature: item.signature) ?? nil
-              }) ?? nil, loaded.isEmpty == false else { return item }
-        if let index = items.firstIndex(where: { $0.id == item.id }) {
-            items[index].payload = .image(loaded)
-            return items[index]
+        guard case let .image(data) = item.payload, data.isEmpty else { return item }
+        let key = item.signature as NSString
+        if let cached = hydratedImageCache.object(forKey: key) {
+            var copy = item
+            copy.payload = .image(cached as Data)
+            return copy
         }
-        return item
+        guard let loaded = BestEffort.attempt("hydrate clipboard image", {
+            try persistence?.imageData(signature: item.signature) ?? nil
+        }) ?? nil, loaded.isEmpty == false else { return item }
+        hydratedImageCache.setObject(loaded as NSData, forKey: key, cost: loaded.count)
+        var copy = item
+        copy.payload = .image(loaded)
+        return copy
+    }
+
+    func releaseTransientCaches() {
+        hydratedImageCache.removeAllObjects()
+        ClipboardImagePreview.releaseCachedImages()
     }
 
     /// Item payload by id, hydrating lazily-loaded images. Action paths
@@ -151,7 +194,11 @@ final class ClipboardHistoryState {
         timer?.tolerance = 0.2
     }
     func stop() { timer?.invalidate(); timer = nil }
-    func reset() { query = ""; selectedID = visibleItems.first?.id }
+    func reset() {
+        query = ""
+        releaseTransientCaches()
+        selectedID = visibleItems.first?.id
+    }
     func select(id: String) { selectedID = id }
     func moveSelection(offset: Int) {
         guard !visibleItems.isEmpty else { return }
@@ -164,7 +211,7 @@ final class ClipboardHistoryState {
     var canMergeSelectedWithPrevious: Bool { mergedWithPrevious != nil }
 
     private var mergedWithPrevious: String? {
-        guard let id = selectedItem?.id,
+        guard let id = selectedRawItem?.id,
               let index = items.firstIndex(where: { $0.id == id }), index > 0,
               case let .text(current) = items[index].payload,
               case let .text(previous) = items[index - 1].payload else { return nil }
@@ -181,12 +228,25 @@ final class ClipboardHistoryState {
         return true
     }
     func togglePinSelected() {
-        guard let id = selectedItem?.id, let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let id = selectedRawItem?.id, let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isPinned.toggle()
         persist()
     }
-    func removeSelected() { guard let id = selectedItem?.id else { return }; items.removeAll { $0.id == id }; persist(); keepSelectionValid() }
-    func clear() { items.removeAll(); persist(); selectedID = nil }
+    func removeSelected() {
+        guard let item = selectedRawItem else { return }
+        items.removeAll { $0.id == item.id }
+        hydratedImageCache.removeObject(forKey: item.signature as NSString)
+        recomputeKindCounts()
+        persist()
+        keepSelectionValid()
+    }
+    func clear() {
+        items.removeAll()
+        hydratedImageCache.removeAllObjects()
+        recomputeKindCounts()
+        persist()
+        selectedID = nil
+    }
     func itemsRemoved(maxItems: Int, maxBytes: Int, maxAgeDays: Int) -> Int {
         var candidate = policy
         candidate.maxItems = maxItems
@@ -201,6 +261,7 @@ final class ClipboardHistoryState {
             maxAge: TimeInterval(maxAgeDays) * 86_400
         )
         items = policy.bounded(items)
+        recomputeKindCounts()
         persist()
         keepSelectionValid()
     }
@@ -249,6 +310,7 @@ final class ClipboardHistoryState {
             item = ClipboardHistoryItem(payload: snapshot.payload, sourceBundleIdentifier: snapshot.sourceBundleIdentifier)
         }
         items = policy.bounded([item] + items)
+        recomputeKindCounts()
         persist()
         keepSelectionValid()
     }
@@ -256,13 +318,120 @@ final class ClipboardHistoryState {
         invalidateVisibleItems()
         guard let persistenceWriter else { return }
         let snapshot = items
+        let offloadsImages = persistence is ClipboardHistoryStore
         persistenceTask = Task { [weak self, persistenceWriter] in
             await persistenceWriter.schedule(snapshot)
             let message = await persistenceWriter.flush()
-            guard let self, let message else { return }
-            self.error = NSError(domain: "ClipboardHistoryPersistence", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+            guard let self else { return }
+            if let message {
+                self.error = NSError(domain: "ClipboardHistoryPersistence", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+                return
+            }
+            if offloadsImages { self.unloadPersistedInlineImages() }
         }
+    }
+    private func unloadPersistedInlineImages() {
+        var changed = false
+        for index in items.indices {
+            if case let .image(data) = items[index].payload, !data.isEmpty {
+                let item = items[index]
+                hydratedImageCache.setObject(data as NSData, forKey: item.signature as NSString, cost: data.count)
+                items[index].storedByteCount = data.count
+                items[index].payload = .image(Data())
+                changed = true
+            }
+        }
+        if changed { invalidateVisibleItems() }
+    }
+    private func recomputeKindCounts() {
+        var text = 0, images = 0, files = 0, links = 0
+        for item in items {
+            switch item.payload {
+            case let .text(value):
+                if ClipboardHistoryItem.isLink(value) { links += 1 } else { text += 1 }
+            case .image:
+                images += 1
+            case .files:
+                files += 1
+            }
+        }
+        kindCounts = [.all: items.count, .text: text, .images: images, .files: files, .links: links]
     }
     private func keepSelectionValid() { if selectedID == nil || !visibleItems.contains(where: { $0.id == selectedID }) { selectedID = visibleItems.first?.id } }
     private func invalidateVisibleItems() { visibleItemsCache = nil }
+}
+
+private struct QueryMatcher {
+    let query: String
+    let asciiNeedle: [UInt8]?
+    let shiftTable: [Int]
+
+    init(normalizedQuery: String) {
+        self.query = normalizedQuery
+        if normalizedQuery.utf8.allSatisfy({ $0 < 0x80 }) {
+            let bytes = Array(normalizedQuery.utf8)
+            self.asciiNeedle = bytes
+            let m = bytes.count
+            if m >= 2 {
+                var table = [Int](repeating: m, count: 256)
+                for k in 0..<(m - 1) {
+                    let b = bytes[k]
+                    let step = m - 1 - k
+                    table[Int(b)] = step
+                    if b >= 0x61 && b <= 0x7A {
+                        table[Int(b - 0x20)] = step
+                    }
+                }
+                self.shiftTable = table
+            } else {
+                self.shiftTable = []
+            }
+        } else {
+            self.asciiNeedle = nil
+            self.shiftTable = []
+        }
+    }
+
+    func matches(_ haystack: String) -> Bool {
+        guard let needle = asciiNeedle else {
+            return haystack.localizedCaseInsensitiveContains(query)
+        }
+        let m = needle.count
+        guard m > 0 else { return true }
+        let matched: Bool? = haystack.utf8.withContiguousStorageIfAvailable { buf in
+            let n = buf.count
+            guard m <= n else { return false }
+            if m == 1 {
+                let target = needle[0]
+                let isLetter = target >= 0x61 && target <= 0x7A
+                let upper = isLetter ? target - 0x20 : target
+                for i in 0..<n {
+                    let b = buf[i]
+                    if b == target || b == upper { return true }
+                }
+                return false
+            }
+            let lastIdx = m - 1
+            let lastNeedle = needle[lastIdx]
+            let limit = n - m
+            var i = 0
+            while i <= limit {
+                let b = buf[i + lastIdx]
+                let folded = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                if folded == lastNeedle {
+                    var k = lastIdx - 1
+                    while k >= 0 {
+                        let c = buf[i + k]
+                        let cf = (c >= 0x41 && c <= 0x5A) ? (c | 0x20) : c
+                        if cf != needle[k] { break }
+                        k -= 1
+                    }
+                    if k < 0 { return true }
+                }
+                i += shiftTable[Int(b)]
+            }
+            return false
+        }
+        return matched ?? haystack.localizedCaseInsensitiveContains(query)
+    }
 }
