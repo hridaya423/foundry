@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 import XCTest
 @testable import Foundry
@@ -26,6 +27,49 @@ final class BackgroundRemovalTests: XCTestCase {
         let assessment = BEN2BackgroundRemovalService.assess(root: root)
         XCTAssertEqual(assessment.modelState, .missing)
         XCTAssertFalse(state.isSettingUpBEN2)
+    }
+
+    func testFileShelfDefersBEN2AssessmentUntilNeededAndRunsIdempotently() async throws {
+        let assessCalls = OSAllocatedUnfairLock(initialState: 0)
+        let ready = BEN2Assessment(modelState: .ready, runtimeState: .ready, setupPlan: nil)
+        let state = FileShelfState(assessBEN2: {
+            assessCalls.withLock { $0 += 1 }
+            return ready
+        })
+
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(assessCalls.withLock { $0 }, 0, "FileShelfState.init must not eagerly assess BEN2")
+
+        let task = state.refreshBackgroundRemovalStatus()
+        _ = await task?.value
+        XCTAssertEqual(assessCalls.withLock { $0 }, 1)
+        XCTAssertTrue(state.isDetailedModelReady)
+        XCTAssertTrue(state.hasDetailedModelData)
+
+        XCTAssertNil(state.refreshBackgroundRemovalStatus(), "idempotent once assessed")
+        XCTAssertEqual(assessCalls.withLock { $0 }, 1)
+
+        let forced = state.refreshBackgroundRemovalStatus(force: true)
+        _ = await forced?.value
+        XCTAssertEqual(assessCalls.withLock { $0 }, 2, "force refreshes assessment")
+    }
+
+    func testFileShelfTriggersLazyAssessmentOnOpenAndSettingsAccess() async throws {
+        let assessCalls = OSAllocatedUnfairLock(initialState: 0)
+        let ready = BEN2Assessment(modelState: .ready, runtimeState: .ready, setupPlan: nil)
+        let state = FileShelfState(assessBEN2: {
+            assessCalls.withLock { $0 += 1 }
+            return ready
+        })
+
+        XCTAssertFalse(state.hasDetailedModelData, "initial read returns placeholder while kicking off lazy assessment")
+        for _ in 0..<50 {
+            if state.hasDetailedModelData { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(state.hasDetailedModelData)
+        XCTAssertTrue(state.isDetailedModelReady)
+        XCTAssertEqual(assessCalls.withLock { $0 }, 1)
     }
 
     func testBEN2RejectsTamperedRuntimeManifest() throws {
