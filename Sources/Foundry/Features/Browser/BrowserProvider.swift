@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import FoundryDomain
 import FoundryServices
+import SQLite3
 import os
 
 final class BrowserProvider: CommandProvider, Sendable {
@@ -29,16 +30,42 @@ final class BrowserProvider: CommandProvider, Sendable {
         let browserRequest = BrowserSearchRequest(query: request.query)
         guard browserRequest.isBrowserIntent else { return [] }
 
-        let sources: [BrowserSource] = browserRequest.browser.map { [$0] } ?? BrowserSource.allCases.filter { $0.isInstalled }
-        var allRecords: [BrowserRecord] = []
-        for source in sources {
-            allRecords.append(contentsOf: records(for: source, kind: browserRequest.kind))
-        }
+        let sources: [BrowserSource] = browserRequest.browser.map { [$0] } ?? BrowserSource.allCases.filter(\.isInstalled)
+        guard sources.isEmpty == false else { return [] }
 
         let prepared = SearchScoring.PreparedQuery(query: browserRequest.search)
-        return allRecords
-            .filter { browserRequest.search.isEmpty || $0.matches(prepared, sensitivity: request.sensitivity) }
-            .map(makeResult)
+        let includeAll = browserRequest.search.isEmpty
+        let sensitivity = request.sensitivity
+
+        if sources.count == 1, let source = sources.first {
+            let loaded = await fetchRecords(for: source, kind: browserRequest.kind)
+            guard Task.isCancelled == false else { return [] }
+            return loaded
+                .filter { includeAll || $0.matches(prepared, sensitivity: sensitivity) }
+                .map(makeResult)
+        }
+
+        let matchedBuckets = await withTaskGroup(of: (Int, [BrowserRecord]).self, returning: [[BrowserRecord]].self) { group in
+            for (index, source) in sources.enumerated() {
+                group.addTask { [self] in
+                    guard Task.isCancelled == false else { return (index, []) }
+                    let loaded = await self.fetchRecords(for: source, kind: browserRequest.kind)
+                    guard Task.isCancelled == false else { return (index, []) }
+                    let filtered = includeAll
+                        ? loaded
+                        : loaded.filter { $0.matches(prepared, sensitivity: sensitivity) }
+                    return (index, filtered)
+                }
+            }
+            var buckets = Array(repeating: [BrowserRecord](), count: sources.count)
+            for await (index, matched) in group {
+                buckets[index] = matched
+            }
+            return buckets
+        }
+
+        guard Task.isCancelled == false else { return [] }
+        return matchedBuckets.flatMap { $0 }.map(makeResult)
     }
 
     func defaultResults() async -> [CommandResult] {
@@ -48,7 +75,8 @@ final class BrowserProvider: CommandProvider, Sendable {
     func cachedResults(matching query: String, sensitivity: SearchSensitivity = .medium) -> [CommandResult] {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard search.count >= 2, let tabs = liveTabsCache.value(for: selectedMainBrowser) else { return [] }
-        return tabs.filter { $0.matches(SearchScoring.PreparedQuery(query: search), sensitivity: sensitivity) }.prefix(50).map(makeResult)
+        let prepared = SearchScoring.PreparedQuery(query: search)
+        return tabs.filter { $0.matches(prepared, sensitivity: sensitivity) }.prefix(50).map(makeResult)
     }
 
     func supplementalResults(matching query: String, sensitivity: SearchSensitivity) -> [CommandResult] {
@@ -60,15 +88,54 @@ final class BrowserProvider: CommandProvider, Sendable {
         guard request.isBrowserIntent, request.search.count >= 2 else { return [] }
         let source = selectedMainBrowser
         let prepared = SearchScoring.PreparedQuery(query: request.search)
-        return records(for: source, kind: nil)
+        let loaded = await fetchRecords(for: source, kind: nil)
+        guard Task.isCancelled == false else { return [] }
+        return loaded
             .filter { $0.matches(prepared, sensitivity: sensitivity) }
             .prefix(50)
             .map(makeResult)
     }
 
+    private func fetchRecords(for source: BrowserSource, kind: BrowserRecordKind?) async -> [BrowserRecord] {
+        guard Task.isCancelled == false else { return [] }
+        if kind == .tab { return liveTabs(for: source) }
+        if let kind { return records(for: source, kind: kind) }
+
+        if source == .firefox {
+            async let tabs = liveTabsAsync(for: source)
+            async let durable = firefoxHistoryAndBookmarksAsync()
+            let (tabRecords, durableRecords) = await (tabs, durable)
+            return tabRecords + durableRecords
+        }
+
+        async let tabs = liveTabsAsync(for: source)
+        async let historyRecords = cachedRecordsAsync(for: source, kind: .history)
+        async let bookmarkRecords = cachedRecordsAsync(for: source, kind: .bookmark)
+        let (tabRecords, historyLoaded, bookmarkLoaded) = await (tabs, historyRecords, bookmarkRecords)
+        return tabRecords + historyLoaded + bookmarkLoaded
+    }
+
+    private func liveTabsAsync(for source: BrowserSource) async -> [BrowserRecord] {
+        guard Task.isCancelled == false else { return [] }
+        return liveTabs(for: source)
+    }
+
+    private func cachedRecordsAsync(for source: BrowserSource, kind: BrowserRecordKind) async -> [BrowserRecord] {
+        guard Task.isCancelled == false else { return [] }
+        return records(for: source, kind: kind)
+    }
+
+    private func firefoxHistoryAndBookmarksAsync() async -> [BrowserRecord] {
+        guard Task.isCancelled == false else { return [] }
+        return firefoxHistoryAndBookmarks()
+    }
+
     private func records(for source: BrowserSource, kind: BrowserRecordKind?) -> [BrowserRecord] {
         if kind == .tab { return liveTabs(for: source) }
         if kind == nil {
+            if source == .firefox {
+                return liveTabs(for: source) + firefoxHistoryAndBookmarks()
+            }
             return liveTabs(for: source)
                 + records(for: source, kind: .history)
                 + records(for: source, kind: .bookmark)
@@ -82,6 +149,70 @@ final class BrowserProvider: CommandProvider, Sendable {
                 return cached
             }
             return loadRecords(for: source, kind: kind)
+        }
+    }
+
+    private func firefoxHistoryAndBookmarks() -> [BrowserRecord] {
+        let historyKey = BrowserRecordsCache.Key(source: .firefox, kind: .history)
+        let bookmarkKey = BrowserRecordsCache.Key(source: .firefox, kind: .bookmark)
+        let cachedHistory = recordsCache.value(for: historyKey)
+        let cachedBookmarks = recordsCache.value(for: bookmarkKey)
+        if let cachedHistory, let cachedBookmarks {
+            return cachedHistory + cachedBookmarks
+        }
+        if let cachedHistory {
+            return cachedHistory + records(for: .firefox, kind: .bookmark)
+        }
+        if let cachedBookmarks {
+            return records(for: .firefox, kind: .history) + cachedBookmarks
+        }
+
+        return recordsLoadGate.withLock(for: historyKey) {
+            recordsLoadGate.withLock(for: bookmarkKey) {
+                let lockedHistory = recordsCache.value(for: historyKey)
+                let lockedBookmarks = recordsCache.value(for: bookmarkKey)
+                if let lockedHistory, let lockedBookmarks {
+                    return lockedHistory + lockedBookmarks
+                }
+                var allHistory: [BrowserRecord] = []
+                var allBookmarks: [BrowserRecord] = []
+                for database in BrowserSource.firefox.historyDatabases(in: homeDirectory) {
+                    let databaseName = database.lastPathComponent
+                    let loaded = LocalSQLite.withDatabase(at: database) { db -> LocalSQLite.StepOutcome<([BrowserRecord], [BrowserRecord])> in
+                        let historyRows: [BrowserRecord]
+                        if lockedHistory != nil {
+                            historyRows = []
+                        } else {
+                            switch Self.readFirefoxHistory(db: db, databaseName: databaseName) {
+                            case .success(let rows): historyRows = rows
+                            case .busyOrLocked: return .busyOrLocked
+                            case .failed: historyRows = []
+                            }
+                        }
+
+                        let bookmarkRows: [BrowserRecord]
+                        if lockedBookmarks != nil {
+                            bookmarkRows = []
+                        } else {
+                            switch Self.readFirefoxBookmarks(db: db) {
+                            case .success(let rows): bookmarkRows = rows
+                            case .busyOrLocked: return .busyOrLocked
+                            case .failed: bookmarkRows = []
+                            }
+                        }
+                        return .success((historyRows, bookmarkRows))
+                    }
+                    if let (historyRows, bookmarkRows) = loaded {
+                        allHistory.append(contentsOf: historyRows)
+                        allBookmarks.append(contentsOf: bookmarkRows)
+                    }
+                }
+                let finalHistory = lockedHistory ?? allHistory
+                let finalBookmarks = lockedBookmarks ?? allBookmarks
+                if lockedHistory == nil { recordsCache.store(finalHistory, for: historyKey) }
+                if lockedBookmarks == nil { recordsCache.store(finalBookmarks, for: bookmarkKey) }
+                return finalHistory + finalBookmarks
+            }
         }
     }
 
@@ -99,42 +230,146 @@ final class BrowserProvider: CommandProvider, Sendable {
     }
 
     private func history(for source: BrowserSource) -> [BrowserRecord] {
-        let query: String
-        switch source {
-        case .firefox:
-            query = """
-                SELECT moz_places.id, moz_places.title, moz_places.url, MAX(moz_historyvisits.visit_date) AS last_visit \
-                FROM moz_historyvisits JOIN moz_places ON moz_places.id = moz_historyvisits.place_id \
-                GROUP BY moz_places.id ORDER BY last_visit DESC LIMIT 2000;
-                """
-        case .safari:
-            query = """
-                SELECT history_items.id, history_visits.title, history_items.url, MAX(history_visits.visit_time) AS last_visit \
-                FROM history_visits JOIN history_items ON history_items.id = history_visits.history_item \
-                GROUP BY history_items.id ORDER BY last_visit DESC LIMIT 2000;
-                """
-        default:
-            query = """
-                SELECT urls.id, urls.title, urls.url, MAX(visits.visit_time) AS last_visit \
-                FROM visits JOIN urls ON urls.id = visits.url \
-                GROUP BY urls.id ORDER BY last_visit DESC LIMIT 2000;
-                """
+        source.historyDatabases(in: homeDirectory).flatMap { database -> [BrowserRecord] in
+            let databaseName = database.lastPathComponent
+            return LocalSQLite.withDatabase(at: database) { db -> LocalSQLite.StepOutcome<[BrowserRecord]> in
+                switch source {
+                case .firefox:
+                    return Self.readFirefoxHistory(db: db, databaseName: databaseName)
+                case .safari:
+                    let sql = """
+                        SELECT hi.id, hv.title, hi.url \
+                        FROM history_visits hv JOIN history_items hi ON hi.id = hv.history_item \
+                        ORDER BY hv.visit_time DESC
+                        """
+                    return Self.readHistoryRecords(
+                        db: db,
+                        sql: sql,
+                        source: .safari,
+                        databaseName: databaseName,
+                        deduplicate: true
+                    )
+                default:
+                    let sql = """
+                        SELECT u.id, u.title, u.url \
+                        FROM visits v JOIN urls u ON u.id = v.url \
+                        ORDER BY v.visit_time DESC
+                        """
+                    return Self.readHistoryRecords(
+                        db: db,
+                        sql: sql,
+                        source: source,
+                        databaseName: databaseName,
+                        deduplicate: true
+                    )
+                }
+            } ?? []
         }
+    }
 
-        return source.historyDatabases(in: homeDirectory).flatMap { database in
-            LocalSQLite.rows(database: database, query: query).compactMap { row in
-                guard let url = row["url"], let parsedURL = URL(string: url), parsedURL.scheme != nil else { return nil }
-                let title = row["title"]?.isEmpty == false ? row["title"]! : url
-                return BrowserRecord(
-                    id: "history-\(source.rawValue)-\(database.lastPathComponent)-\(row["id"] ?? url)",
-                    kind: .history,
-                    browser: source,
-                    title: title,
-                    subtitle: "History - \(url)",
-                    url: parsedURL,
-                    icon: "clock.arrow.circlepath"
-                )
+    private static func readFirefoxHistory(
+        db: OpaquePointer,
+        databaseName: String,
+        limit: Int = 2000
+    ) -> LocalSQLite.StepOutcome<[BrowserRecord]> {
+        let indexedSQL = """
+            SELECT p.id, p.title, p.url \
+            FROM moz_places p \
+            WHERE p.last_visit_date IS NOT NULL \
+            ORDER BY p.last_visit_date DESC \
+            LIMIT \(limit)
+            """
+        let primary = readHistoryRecords(
+            db: db,
+            sql: indexedSQL,
+            source: .firefox,
+            databaseName: databaseName,
+            limit: limit,
+            deduplicate: false
+        )
+        switch primary {
+        case .success(let records) where records.isEmpty == false:
+            return .success(records)
+        case .busyOrLocked:
+            return .busyOrLocked
+        case .success, .failed:
+            let fallbackSQL = """
+                SELECT p.id, p.title, p.url \
+                FROM moz_historyvisits v JOIN moz_places p ON p.id = v.place_id \
+                ORDER BY v.visit_date DESC
+                """
+            return readHistoryRecords(
+                db: db,
+                sql: fallbackSQL,
+                source: .firefox,
+                databaseName: databaseName,
+                limit: limit,
+                deduplicate: true
+            )
+        }
+    }
+
+    private static func readHistoryRecords(
+        db: OpaquePointer,
+        sql: String,
+        source: BrowserSource,
+        databaseName: String,
+        limit: Int = 2000,
+        deduplicate: Bool
+    ) -> LocalSQLite.StepOutcome<[BrowserRecord]> {
+        var seenIDs = Set<Int64>()
+        if deduplicate { seenIDs.reserveCapacity(limit) }
+        var seenFallbackIDs = Set<String>()
+        var uniqueCount = 0
+        return LocalSQLite.queryRows(db: db, sql: sql, limit: limit) { statement, stop in
+            let idString: String
+            if sqlite3_column_type(statement, 0) == SQLITE_INTEGER {
+                let rowID = sqlite3_column_int64(statement, 0)
+                if deduplicate {
+                    guard seenIDs.insert(rowID).inserted else { return nil }
+                }
+                uniqueCount += 1
+                if uniqueCount >= limit { stop = true }
+                idString = String(rowID)
+            } else {
+                let rawID = LocalSQLite.columnText(statement, index: 0)
+                let fallbackKey = rawID.isEmpty ? LocalSQLite.columnText(statement, index: 2) : rawID
+                if deduplicate {
+                    guard seenFallbackIDs.insert(fallbackKey).inserted else { return nil }
+                }
+                uniqueCount += 1
+                if uniqueCount >= limit { stop = true }
+                idString = fallbackKey
             }
+
+            let urlString = LocalSQLite.columnText(statement, index: 2)
+            guard urlString.isEmpty == false,
+                  let parsedURL = URL(string: urlString),
+                  parsedURL.scheme != nil else { return nil }
+            let rawTitle = LocalSQLite.columnText(statement, index: 1)
+            let title = rawTitle.isEmpty ? urlString : rawTitle
+            return BrowserRecord(
+                id: "history-\(source.rawValue)-\(databaseName)-\(idString)",
+                kind: .history,
+                browser: source,
+                title: title,
+                url: parsedURL
+            )
+        }
+    }
+
+    private static func readFirefoxBookmarks(db: OpaquePointer) -> LocalSQLite.StepOutcome<[BrowserRecord]> {
+        let sql = """
+            SELECT b.title, p.url \
+            FROM moz_bookmarks b JOIN moz_places p ON p.id = b.fk \
+            WHERE b.type = 1 AND p.url IS NOT NULL \
+            LIMIT 500
+            """
+        return LocalSQLite.queryRows(db: db, sql: sql, limit: 500) { statement, _ in
+            let urlString = LocalSQLite.columnText(statement, index: 1)
+            guard urlString.isEmpty == false else { return nil }
+            let title = LocalSQLite.columnText(statement, index: 0)
+            return makeBookmark(ParsedBookmark(title: title, url: urlString), source: .firefox)
         }
     }
 
@@ -143,16 +378,13 @@ final class BrowserProvider: CommandProvider, Sendable {
         case .safari:
             return source.bookmarkFiles(in: homeDirectory).flatMap { file in
                 guard let object = NSDictionary(contentsOf: file) else { return [BrowserRecord]() }
-                return SafariBookmarkParser.parse(object).compactMap { makeBookmark($0, source: source) }
+                return SafariBookmarkParser.parse(object).compactMap { Self.makeBookmark($0, source: source) }
             }
         case .firefox:
-            let query = "SELECT moz_bookmarks.id, moz_bookmarks.title, moz_places.url FROM moz_bookmarks JOIN moz_places ON moz_places.id = " +
-                "moz_bookmarks.fk WHERE moz_bookmarks.type = 1 AND moz_places.url IS NOT NULL LIMIT 500;"
             return source.bookmarkFiles(in: homeDirectory).flatMap { file in
-                LocalSQLite.rows(database: file, query: query).compactMap { row in
-                    guard let url = row["url"] else { return nil }
-                    return makeBookmark(ParsedBookmark(title: row["title"] ?? "", url: url), source: source)
-                }
+                LocalSQLite.withDatabase(at: file) { db in
+                    Self.readFirefoxBookmarks(db: db)
+                } ?? []
             }
         default:
             return source.bookmarkFiles(in: homeDirectory).flatMap { file in
@@ -160,21 +392,19 @@ final class BrowserProvider: CommandProvider, Sendable {
                     try JSONSerialization.jsonObject(with: Data(contentsOf: file))
                 })
                 guard let object else { return [BrowserRecord]() }
-                return ChromeBookmarkParser.parse(object).compactMap { makeBookmark($0, source: source) }
+                return ChromeBookmarkParser.parse(object).compactMap { Self.makeBookmark($0, source: source) }
             }
         }
     }
 
-    private func makeBookmark(_ bookmark: ParsedBookmark, source: BrowserSource) -> BrowserRecord? {
+    private static func makeBookmark(_ bookmark: ParsedBookmark, source: BrowserSource) -> BrowserRecord? {
         guard let url = URL(string: bookmark.url), url.scheme != nil else { return nil }
         return BrowserRecord(
             id: "bookmark-\(source.rawValue)-\(bookmark.url)",
             kind: .bookmark,
             browser: source,
             title: bookmark.title.isEmpty ? bookmark.url : bookmark.title,
-            subtitle: "Bookmark - \(source.displayName)",
-            url: url,
-            icon: "bookmark"
+            url: url
         )
     }
 
@@ -205,8 +435,13 @@ final class BrowserProvider: CommandProvider, Sendable {
         guard let tabs else { return [] }
         let records: [BrowserRecord] = tabs.compactMap { tab in
             guard let url = URL(string: tab.url), url.scheme != nil else { return nil }
-            return BrowserRecord(id: "tab-\(source.rawValue)-\(tab.url)", kind: .tab, browser: source,
-                title: tab.title.isEmpty ? tab.url : tab.title, subtitle: "Open tab - \(source.displayName)", url: url, icon: "rectangle.on.rectangle")
+            return BrowserRecord(
+                id: "tab-\(source.rawValue)-\(tab.url)",
+                kind: .tab,
+                browser: source,
+                title: tab.title.isEmpty ? tab.url : tab.title,
+                url: url
+            )
         }
         liveTabsCache.store(records, for: source)
         return records
@@ -229,9 +464,7 @@ final class BrowserProvider: CommandProvider, Sendable {
                     kind: .tab,
                     browser: .firefox,
                     title: tab.title.isEmpty ? tab.url : tab.title,
-                    subtitle: "Open tab - Firefox",
-                    url: url,
-                    icon: "rectangle.on.rectangle"
+                    url: url
                 )
             }
         }
@@ -248,8 +481,13 @@ final class BrowserProvider: CommandProvider, Sendable {
         guard let payload else { return nil }
         return payload.tabs.enumerated().compactMap { index, tab in
             guard let url = URL(string: tab.url), url.scheme != nil else { return nil }
-            return BrowserRecord(id: "tab-firefox-live-\(index)-\(tab.url)", kind: .tab, browser: .firefox,
-                title: tab.title.isEmpty ? tab.url : tab.title, subtitle: "Open tab - Firefox", url: url, icon: "rectangle.on.rectangle")
+            return BrowserRecord(
+                id: "tab-firefox-live-\(index)-\(tab.url)",
+                kind: .tab,
+                browser: .firefox,
+                title: tab.title.isEmpty ? tab.url : tab.title,
+                url: url
+            )
         }
     }
 
@@ -341,6 +579,8 @@ enum BrowserSource: String, CaseIterable, Sendable, Hashable {
     case safari, chrome, firefox, arc, dia, helium, brave, edge, vivaldi, opera, operaGX, chromium, duckduckgo, orion, mullvad, tor, yandex, zen
 
     var displayName: String { rawValue.capitalized }
+    var normalizedDisplayName: String { rawValue.lowercased() }
+    var displayNameMask: UInt64 { SearchScoring.characterMask(normalizedDisplayName) }
     var abbreviation: String {
         switch self {
         case .safari: "SF"
@@ -411,14 +651,16 @@ enum BrowserSource: String, CaseIterable, Sendable, Hashable {
     }
 
     var isInstalled: Bool {
-        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: applicationBundleIdentifier) != nil { return true }
-        let roots = [
-            URL(fileURLWithPath: "/Applications"),
-            URL(fileURLWithPath: "/System/Applications"),
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
-        ]
-        return roots.contains { root in
-            FileManager.default.fileExists(atPath: root.appendingPathComponent("\(applicationName).app").path)
+        BrowserInstallCache.isInstalled(self) {
+            if NSWorkspace.shared.urlForApplication(withBundleIdentifier: applicationBundleIdentifier) != nil { return true }
+            let roots = [
+                URL(fileURLWithPath: "/Applications"),
+                URL(fileURLWithPath: "/System/Applications"),
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+            ]
+            return roots.contains { root in
+                FileManager.default.fileExists(atPath: root.appendingPathComponent("\(applicationName).app").path)
+            }
         }
     }
 
@@ -514,31 +756,79 @@ enum BrowserSource: String, CaseIterable, Sendable, Hashable {
 
 enum BrowserRecordKind: Sendable, Equatable, Hashable { case tab, history, bookmark }
 
+private enum BrowserInstallCache {
+    private struct Entry {
+        let checkedAt: Date
+        let installed: Bool
+    }
+
+    private static let lifetime: TimeInterval = 30
+    private static let entries = OSAllocatedUnfairLock<[BrowserSource: Entry]>(initialState: [:])
+
+    static func isInstalled(_ source: BrowserSource, probe: () -> Bool) -> Bool {
+        let now = Date()
+        if let cached = entries.withLock({ entries -> Bool? in
+            guard let entry = entries[source], now.timeIntervalSince(entry.checkedAt) < lifetime else {
+                return nil
+            }
+            return entry.installed
+        }) {
+            return cached
+        }
+        let installed = probe()
+        entries.withLock { $0[source] = Entry(checkedAt: now, installed: installed) }
+        return installed
+    }
+}
+
 private final class BrowserLiveTabsCache: Sendable {
     private struct Entry {
         let createdAt: Date
+        var accessOrder: UInt64
         let records: [BrowserRecord]
     }
 
-    private let entries = OSAllocatedUnfairLock<[BrowserSource: Entry]>(initialState: [:])
-    private let lifetime: TimeInterval
+    private struct State {
+        var entries: [BrowserSource: Entry] = [:]
+        var nextOrder: UInt64 = 0
+    }
 
-    init(lifetime: TimeInterval) {
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+    private let lifetime: TimeInterval
+    private let maxEntries: Int
+
+    init(lifetime: TimeInterval, maxEntries: Int = 8) {
         self.lifetime = lifetime
+        self.maxEntries = max(1, maxEntries)
     }
 
     func value(for source: BrowserSource) -> [BrowserRecord]? {
-        entries.withLock { entries in
-            guard let entry = entries[source], Date().timeIntervalSince(entry.createdAt) < lifetime else {
-                entries[source] = nil
+        let now = Date()
+        return state.withLock { state in
+            guard var entry = state.entries[source], now.timeIntervalSince(entry.createdAt) < lifetime else {
+                state.entries[source] = nil
                 return nil
             }
+            state.nextOrder &+= 1
+            entry.accessOrder = state.nextOrder
+            state.entries[source] = entry
             return entry.records
         }
     }
 
     func store(_ records: [BrowserRecord], for source: BrowserSource) {
-        entries.withLock { $0[source] = Entry(createdAt: Date(), records: records) }
+        let now = Date()
+        state.withLock { state in
+            state.entries = state.entries.filter { now.timeIntervalSince($0.value.createdAt) < lifetime }
+            state.nextOrder &+= 1
+            state.entries[source] = Entry(createdAt: now, accessOrder: state.nextOrder, records: records)
+            while state.entries.count > maxEntries {
+                guard let victim = state.entries
+                    .filter({ $0.key != source })
+                    .min(by: { $0.value.accessOrder < $1.value.accessOrder })?.key else { break }
+                state.entries.removeValue(forKey: victim)
+            }
+        }
     }
 }
 
@@ -566,45 +856,238 @@ final class BrowserRecordsCache: Sendable {
 
     private struct Entry {
         let createdAt: Date
+        var accessOrder: UInt64
         let records: [BrowserRecord]
     }
 
-    private let entries = OSAllocatedUnfairLock<[Key: Entry]>(initialState: [:])
-    private let lifetime: TimeInterval = 60
+    private struct State {
+        var entries: [Key: Entry] = [:]
+        var nextOrder: UInt64 = 0
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+    private let lifetime: TimeInterval
+    private let maxEntries: Int
+
+    init(lifetime: TimeInterval = 60, maxEntries: Int = 8) {
+        self.lifetime = lifetime
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    var count: Int {
+        state.withLock { $0.entries.count }
+    }
 
     func value(for key: Key) -> [BrowserRecord]? {
-        entries.withLock { entries in
-            guard let entry = entries[key], Date().timeIntervalSince(entry.createdAt) < lifetime else {
-                entries[key] = nil
+        let now = Date()
+        return state.withLock { state in
+            guard var entry = state.entries[key], now.timeIntervalSince(entry.createdAt) < lifetime else {
+                state.entries[key] = nil
                 return nil
             }
+            state.nextOrder &+= 1
+            entry.accessOrder = state.nextOrder
+            state.entries[key] = entry
             return entry.records
         }
     }
 
     func store(_ records: [BrowserRecord], for key: Key) {
-        entries.withLock { $0[key] = Entry(createdAt: Date(), records: records) }
+        let now = Date()
+        state.withLock { state in
+            state.entries = state.entries.filter { now.timeIntervalSince($0.value.createdAt) < lifetime }
+            state.nextOrder &+= 1
+            state.entries[key] = Entry(createdAt: now, accessOrder: state.nextOrder, records: records)
+            while state.entries.count > maxEntries {
+                guard let victim = state.entries
+                    .filter({ $0.key != key })
+                    .min(by: { $0.value.accessOrder < $1.value.accessOrder })?.key else { break }
+                state.entries.removeValue(forKey: victim)
+            }
+        }
     }
 }
 
 struct BrowserRecord: Sendable {
+    private static let historyMask = SearchScoring.characterMask("history")
+    private static let bookmarkMask = SearchScoring.characterMask("bookmark")
+    private static let openTabMask = SearchScoring.characterMask("open tab")
+
     let id: String
     let kind: BrowserRecordKind
     let browser: BrowserSource
     let title: String
-    let subtitle: String
     let url: URL
-    let icon: String
+    let normalizedTitle: String
+    let normalizedURL: String
+    let titleMask: UInt64
+    let urlMask: UInt64
+
+    var searchableMask: UInt64 {
+        let subtitleMask: UInt64
+        switch kind {
+        case .history: subtitleMask = Self.historyMask
+        case .bookmark: subtitleMask = Self.bookmarkMask | browser.displayNameMask
+        case .tab: subtitleMask = Self.openTabMask | browser.displayNameMask
+        }
+        return titleMask | urlMask | subtitleMask
+    }
+
+    var subtitle: String {
+        switch kind {
+        case .history: "History - \(url.absoluteString)"
+        case .bookmark: "Bookmark - \(browser.displayName)"
+        case .tab: "Open tab - \(browser.displayName)"
+        }
+    }
+
+    var icon: String {
+        switch kind {
+        case .history: "clock.arrow.circlepath"
+        case .bookmark: "bookmark"
+        case .tab: "rectangle.on.rectangle"
+        }
+    }
+
+    init(id: String, kind: BrowserRecordKind, browser: BrowserSource, title: String, url: URL) {
+        self.id = id
+        self.kind = kind
+        self.browser = browser
+        self.title = title
+        self.url = url
+
+        let urlString = url.absoluteString
+        let (normalizedURL, urlMask) = Self.normalizeAndMask(urlString)
+        let (normalizedTitle, titleMask) = title == urlString
+            ? (normalizedURL, urlMask)
+            : Self.normalizeAndMask(title)
+
+        self.normalizedTitle = normalizedTitle
+        self.normalizedURL = normalizedURL
+        self.titleMask = titleMask
+        self.urlMask = urlMask
+    }
+
+    init(
+        id: String,
+        kind: BrowserRecordKind,
+        browser: BrowserSource,
+        title: String,
+        subtitle: String,
+        url: URL,
+        icon: String
+    ) {
+        self.init(id: id, kind: kind, browser: browser, title: title, url: url)
+    }
 
     func matches(_ query: SearchScoring.PreparedQuery, sensitivity: SearchSensitivity = .medium) -> Bool {
-        SearchScoring.match(
-            query: query,
-            title: title,
-            subtitle: subtitle,
-            keywords: [url.absoluteString],
-            aliases: [],
-            sensitivity: sensitivity
-        ) != nil
+        guard query.normalized.isEmpty == false else { return false }
+        if SearchScoring.probableMatch(query: query, searchableMask: titleMask, sensitivity: sensitivity),
+           SearchScoring.matchPrepared(
+               query: query,
+               normalizedTitle: normalizedTitle,
+               normalizedSubtitle: nil,
+               normalizedKeywords: [],
+               normalizedAliases: [],
+               sensitivity: sensitivity
+           ) != nil {
+            return true
+        }
+        if SearchScoring.probableMatch(query: query, searchableMask: urlMask, sensitivity: sensitivity),
+           SearchScoring.matchPrepared(
+               query: query,
+               normalizedTitle: "",
+               normalizedSubtitle: normalizedURL,
+               normalizedKeywords: [],
+               normalizedAliases: [],
+               sensitivity: sensitivity
+           ) != nil {
+            return true
+        }
+        switch kind {
+        case .history:
+            let mask = urlMask | Self.historyMask
+            guard SearchScoring.probableMatch(query: query, searchableMask: mask, sensitivity: sensitivity),
+                  Self.mayMatchHistoryPrefix(query) else { return false }
+            return SearchScoring.matchPrepared(
+                query: query,
+                normalizedTitle: "",
+                normalizedSubtitle: "history \(normalizedURL)",
+                normalizedKeywords: [],
+                normalizedAliases: [],
+                sensitivity: sensitivity
+            ) != nil
+        case .bookmark:
+            let mask = Self.bookmarkMask | browser.displayNameMask
+            guard SearchScoring.probableMatch(query: query, searchableMask: mask, sensitivity: sensitivity) else {
+                return false
+            }
+            return SearchScoring.matchPrepared(
+                query: query,
+                normalizedTitle: "",
+                normalizedSubtitle: "bookmark \(browser.normalizedDisplayName)",
+                normalizedKeywords: [],
+                normalizedAliases: [],
+                sensitivity: sensitivity
+            ) != nil
+        case .tab:
+            let mask = Self.openTabMask | browser.displayNameMask
+            guard SearchScoring.probableMatch(query: query, searchableMask: mask, sensitivity: sensitivity) else {
+                return false
+            }
+            return SearchScoring.matchPrepared(
+                query: query,
+                normalizedTitle: "",
+                normalizedSubtitle: "open tab \(browser.normalizedDisplayName)",
+                normalizedKeywords: [],
+                normalizedAliases: [],
+                sensitivity: sensitivity
+            ) != nil
+        }
+    }
+
+    private static func normalizeAndMask(_ value: String) -> (String, UInt64) {
+        let utf8 = value.utf8
+        for byte in utf8 where byte == 0 || byte >= 128 {
+            let normalized = SearchScoring.normalize(value)
+            return (normalized, SearchScoring.characterMask(normalized))
+        }
+        var output: [UInt8] = []
+        output.reserveCapacity(utf8.count)
+        var mask: UInt64 = 0
+        var needsSeparator = false
+        for byte in utf8 {
+            let lowered: UInt8
+            if byte >= 65 && byte <= 90 {
+                lowered = byte | 0x20
+                mask |= 1 &<< UInt64(lowered - 97)
+            } else if byte >= 97 && byte <= 122 {
+                lowered = byte
+                mask |= 1 &<< UInt64(lowered - 97)
+            } else if byte >= 48 && byte <= 57 {
+                lowered = byte
+                mask |= 1 &<< UInt64(lowered - 48 + 26)
+            } else {
+                if output.isEmpty == false { needsSeparator = true }
+                continue
+            }
+            if needsSeparator {
+                output.append(32)
+                mask |= 1 &<< 63
+                needsSeparator = false
+            }
+            output.append(lowered)
+        }
+        return (String(decoding: output, as: UTF8.self), mask)
+    }
+
+    private static func mayMatchHistoryPrefix(_ query: SearchScoring.PreparedQuery) -> Bool {
+        if query.tokenCount > 1 {
+            return query.tokenMasks.contains { ($0 & ~historyMask).nonzeroBitCount <= 2 }
+        }
+        let normalized = query.normalized
+        if normalized.hasPrefix("h") || "history".contains(normalized) { return true }
+        return normalized.count >= 5 && (query.tokenMasks[0] & ~historyMask).nonzeroBitCount <= 2
     }
 }
 
@@ -733,14 +1216,32 @@ enum FirefoxSessionParser {
 enum ChromeBookmarkParser {
     static func parse(_ object: Any) -> [ParsedBookmark] {
         guard let root = object as? [String: Any] else { return [] }
-        return root.values.flatMap(parseNode)
+        if let roots = root["roots"] as? [String: Any] {
+            return parseRoots(roots)
+        }
+        let direct = parseNode(root)
+        if direct.isEmpty == false { return direct }
+        return parseRoots(root)
+    }
+
+    private static func parseRoots(_ roots: [String: Any]) -> [ParsedBookmark] {
+        let preferred = ["bookmark_bar", "other", "synced"]
+        let orderedKeys = preferred.filter { roots[$0] != nil }
+            + roots.keys.filter { preferred.contains($0) == false }.sorted()
+        return orderedKeys.flatMap { key in
+            roots[key].map(parseNode) ?? []
+        }
     }
 
     private static func parseNode(_ object: Any) -> [ParsedBookmark] {
         guard let node = object as? [String: Any] else { return [] }
         var results: [ParsedBookmark] = []
-        if node["type"] as? String == "url", let url = node["url"] as? String { results.append(ParsedBookmark(title: node["name"] as? String ?? "", url: url)) }
-        if let children = node["children"] as? [Any] { results += children.flatMap(parseNode) }
+        if node["type"] as? String == "url", let url = node["url"] as? String {
+            results.append(ParsedBookmark(title: node["name"] as? String ?? "", url: url))
+        }
+        if let children = node["children"] as? [Any] {
+            results += children.flatMap(parseNode)
+        }
         return results
     }
 }
@@ -763,36 +1264,167 @@ enum SafariBookmarkParser {
 }
 
 private enum LocalSQLite {
-    static func rows(database: URL, query: String) -> [[String: String]] {
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-browser-\(UUID().uuidString).db")
-        let sidecars = ["-wal", "-shm"].map { suffix in
-            (source: URL(fileURLWithPath: database.path + suffix), destination: URL(fileURLWithPath: temporary.path + suffix))
+    enum StepOutcome<Value> {
+        case success(Value)
+        case busyOrLocked
+        case failed
+    }
+
+    private static let busyTimeoutMilliseconds: Int32 = 100
+    private static let sidecarSuffixes = ["-wal", "-shm", "-journal"]
+    private static let retryableCodes: Set<Int32> = [
+        SQLITE_BUSY,
+        SQLITE_LOCKED,
+        SQLITE_CANTOPEN,
+        SQLITE_READONLY,
+        SQLITE_IOERR,
+        SQLITE_PROTOCOL,
+        SQLITE_PERM
+    ]
+
+    static func isRetryable(_ code: Int32) -> Bool {
+        retryableCodes.contains(code & 0xFF)
+    }
+
+    static func readOnlyURI(for database: URL) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(database.path.utf8.count + 16)
+        for scalar in database.path.unicodeScalars {
+            switch scalar {
+            case "%": escaped.append("%25")
+            case "?": escaped.append("%3F")
+            case "#": escaped.append("%23")
+            default: escaped.unicodeScalars.append(scalar)
+            }
         }
+        return "file:\(escaped)?mode=ro"
+    }
+
+    static func withDatabase<Value>(
+        at database: URL,
+        _ body: (OpaquePointer) -> StepOutcome<Value>
+    ) -> Value? {
+        guard FileManager.default.fileExists(atPath: database.path) else { return nil }
+
+        let directResult = openAndRun(
+            path: readOnlyURI(for: database),
+            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            body: body
+        )
+        switch directResult {
+        case .success(let value):
+            return value
+        case .failed:
+            return nil
+        case .busyOrLocked:
+            return withTemporaryCopy(of: database, body: body)
+        }
+    }
+
+    static func queryRows<Row>(
+        db: OpaquePointer,
+        sql: String,
+        limit: Int? = nil,
+        readRow: (OpaquePointer, inout Bool) -> Row?
+    ) -> StepOutcome<[Row]> {
+        var statement: OpaquePointer?
+        let prepareRC = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepareRC == SQLITE_OK, let statement else {
+            return isRetryable(prepareRC) ? .busyOrLocked : .failed
+        }
+        defer { sqlite3_finalize(statement) }
+
+        var rows: [Row] = []
+        if let limit { rows.reserveCapacity(min(limit, 2000)) }
+        while true {
+            let stepRC = sqlite3_step(statement)
+            if stepRC == SQLITE_ROW {
+                var stop = false
+                if let row = readRow(statement, &stop) {
+                    rows.append(row)
+                }
+                if stop { return .success(rows) }
+                if let limit, rows.count >= limit { return .success(rows) }
+            } else if stepRC == SQLITE_DONE {
+                return .success(rows)
+            } else {
+                return isRetryable(stepRC) ? .busyOrLocked : .failed
+            }
+        }
+    }
+
+    static func columnText(_ statement: OpaquePointer?, index: Int32) -> String {
+        guard let pointer = sqlite3_column_text(statement, index) else { return "" }
+        let length = Int(sqlite3_column_bytes(statement, index))
+        guard length > 0 else { return "" }
+        return String(
+            decoding: UnsafeBufferPointer(start: pointer, count: length),
+            as: UTF8.self
+        )
+    }
+
+    private static func openAndRun<Value>(
+        path: String,
+        flags: Int32,
+        body: (OpaquePointer) -> StepOutcome<Value>
+    ) -> StepOutcome<Value> {
+        var handle: OpaquePointer?
+        let openRC = sqlite3_open_v2(path, &handle, flags, nil)
         defer {
-            try? FileManager.default.removeItem(at: temporary)
-            sidecars.forEach { try? FileManager.default.removeItem(at: $0.destination) }
+            if let handle { sqlite3_close(handle) }
         }
+        guard openRC == SQLITE_OK, let db = handle else {
+            return isRetryable(openRC) ? .busyOrLocked : .failed
+        }
+        sqlite3_busy_timeout(db, busyTimeoutMilliseconds)
+        return body(db)
+    }
+
+    private static func withTemporaryCopy<Value>(
+        of database: URL,
+        body: (OpaquePointer) -> StepOutcome<Value>
+    ) -> Value? {
+        let fileManager = FileManager.default
+        let tempDir = fileManager.temporaryDirectory
+            .appendingPathComponent("foundry-browser-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: tempDir) }
+
+        guard (BestEffort.attempt("create sqlite snapshot dir") {
+            try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        }) != nil else { return nil }
+
+        let tempDB = tempDir.appendingPathComponent(database.lastPathComponent)
         guard (BestEffort.attempt("snapshot \(database.lastPathComponent)") {
-            try FileManager.default.copyItem(at: database, to: temporary)
-        }) != nil else { return [] }
-        for sidecar in sidecars where FileManager.default.fileExists(atPath: sidecar.source.path) {
-            BestEffort.attempt("copy sqlite sidecar \(sidecar.source.lastPathComponent)") {
-                try FileManager.default.copyItem(at: sidecar.source, to: sidecar.destination)
+            try fileManager.copyItem(at: database, to: tempDB)
+        }) != nil else { return nil }
+        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempDB.path)
+
+        for suffix in sidecarSuffixes {
+            let source = URL(fileURLWithPath: database.path + suffix)
+            guard fileManager.fileExists(atPath: source.path) else { continue }
+            let destination = URL(fileURLWithPath: tempDB.path + suffix)
+            BestEffort.attempt("copy sqlite sidecar \(source.lastPathComponent)") {
+                try fileManager.copyItem(at: source, to: destination)
             }
+            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
         }
-        guard let result = ProcessRunner.runSynchronously(
-            path: "/usr/bin/sqlite3",
-            arguments: ["-readonly", "-json", temporary.path, query],
-            timeout: 3,
-            outputLimit: 8 * 1024 * 1024
-        ), result.succeeded,
-        let data = result.stdout.data(using: .utf8),
-        let raw = BestEffort.attempt("parse sqlite output", { try JSONSerialization.jsonObject(with: data) }),
-        let objects = raw as? [[String: Any]] else { return [] }
-        return objects.map { row in
-            row.reduce(into: [String: String]()) { result, item in
-                if item.value is NSNull == false { result[item.key] = String(describing: item.value) }
-            }
+
+        let writableOutcome = openAndRun(
+            path: tempDB.path,
+            flags: SQLITE_OPEN_READWRITE,
+            body: body
+        )
+        if case .success(let value) = writableOutcome {
+            return value
         }
+        let readOnlyOutcome = openAndRun(
+            path: readOnlyURI(for: tempDB),
+            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            body: body
+        )
+        if case .success(let value) = readOnlyOutcome {
+            return value
+        }
+        return nil
     }
 }
