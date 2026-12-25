@@ -87,7 +87,8 @@ final class FileSearchProvider: CommandProvider, Sendable {
         let parsed = Self.parse(query)
         guard parsed.term.isEmpty || parsed.term.count >= 2 || parsed.kinds.isEmpty == false else { return [] }
         let config = settings()
-        let scopes = config.scopes
+        var seenScopes = Set<String>()
+        let scopes = config.scopes.filter { seenScopes.insert($0.path).inserted }
         let excluded = Set(config.excludedFolders)
         let predicate = Self.predicate(for: parsed)
         var usable: [String] = []

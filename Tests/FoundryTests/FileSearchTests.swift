@@ -7,6 +7,18 @@ import FoundryServices
 final class FileSearchTests: XCTestCase {
     private let home = URL(fileURLWithPath: "/Users/test")
 
+    func testRepeatedScopesOnlyStartOneSearch() async {
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let config = FileSearchConfig(folders: ["~", NSHomeDirectory(), NSHomeDirectory() + "/"])
+        let provider = FileSearchProvider(settings: { config }) { _, _ in
+            calls.withLock { $0 += 1 }
+            return [NSHomeDirectory() + "/report.txt"]
+        }
+        let results = await provider.results(matching: "f report")
+        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+    }
+
     func testFilterEnforcesScopeAndIgnoreRules() {
         let paths = [
             "/Users/test/Documents/Report.pdf",
