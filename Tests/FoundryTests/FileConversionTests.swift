@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 import SwiftUI
 import XCTest
 @testable import Foundry
-import FoundryServices
+@testable import FoundryServices
 
 @MainActor
 final class FileConversionTests: XCTestCase {
@@ -776,6 +776,54 @@ final class ConversionExecutorTests: XCTestCase {
     func testUnknownInputHasOnlyArchiveTargets() {
         let targets = FileConversionService.availableTargets(for: URL(fileURLWithPath: "/tmp/mystery.xyzzy"))
         XCTAssertEqual(Set(targets.map(\.outputExtension)), ["zip", "tar.gz"])
+    }
+
+    func testAdjacencyTableMatchesReferenceLinearEdgeScan() {
+        let sources = Set(ConversionGraph.edges.map(\.input).filter { $0 != "*" }).union(["xyzzy", "png", "mp4", "md", "epub", "zip"])
+        let mediaOrigins = Set(ConversionGraph.audioExts).union(ConversionGraph.videoExts).union(ConversionGraph.subtitleExts)
+
+        func edgeAllowed(origin: String, edge: ConversionEdge) -> Bool {
+            if ConversionGraph.audioExts.contains(edge.output) || ConversionGraph.subtitleExts.contains(edge.output) {
+                return mediaOrigins.contains(origin)
+            }
+            return true
+        }
+        func routePreference(_ lhs: ConversionRoute, _ rhs: ConversionRoute) -> Bool {
+            if lhs.hopCount != rhs.hopCount { return lhs.hopCount < rhs.hopCount }
+            if lhs.externalEngineCount != rhs.externalEngineCount {
+                return lhs.externalEngineCount < rhs.externalEngineCount
+            }
+            return lhs.engineSummary < rhs.engineSummary
+        }
+        func referenceRoutes(from input: String) -> [String: ConversionRoute] {
+            var best: [String: ConversionRoute] = [:]
+            var visited: Set<String> = [input]
+            var frontier: [(String, ConversionRoute)] = [(input, ConversionRoute(edges: []))]
+            for _ in 0..<3 where !frontier.isEmpty {
+                var next: [(String, ConversionRoute)] = []
+                for (ext, route) in frontier {
+                    for edge in ConversionGraph.edges where (edge.input == ext || edge.input == "*") && edge.output != ext && edge.output != input {
+                        guard edgeAllowed(origin: input, edge: edge) else { continue }
+                        let newRoute = ConversionRoute(edges: route.edges + [edge])
+                        if let existing = best[edge.output] {
+                            if routePreference(newRoute, existing) { best[edge.output] = newRoute }
+                        } else {
+                            best[edge.output] = newRoute
+                        }
+                        if visited.insert(edge.output).inserted { next.append((edge.output, newRoute)) }
+                    }
+                }
+                frontier = next
+            }
+            return best
+        }
+
+        for source in sources.sorted() {
+            XCTAssertEqual(ConversionGraph.routes(from: source), referenceRoutes(from: source), "routes(from: \(source)) diverged")
+        }
+        XCTAssertNil(ConversionGraph.route(from: "png", to: "nonexistent_target"))
+        XCTAssertNil(ConversionGraph.route(from: "png", to: "png"))
+        XCTAssertEqual(ConversionGraph.route(from: "xyzzy", to: "zip")?.producingEngine, .archive)
     }
 }
 

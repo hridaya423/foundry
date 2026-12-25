@@ -202,4 +202,112 @@ final class FileSearchTests: XCTestCase {
         XCTAssertEqual(results.map(\.title).first, "Display Settings.pdf")
     }
 
+    func testRecentHandlesMissingFilesBrokenSymlinksTiesAndLimit() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("foundry-recent-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let now = Date()
+        var paths: [String] = []
+        for index in 0..<20 {
+            let file = dir.appendingPathComponent("file-\(index).txt")
+            XCTAssertTrue(fm.createFile(atPath: file.path, contents: Data()))
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(Double(index * 10 - 1000))], ofItemAtPath: file.path)
+            paths.append(file.path)
+        }
+        // Broken symlink: lstat succeeds on the symlink entry itself, matching FileManager.attributesOfItem.
+        let brokenLink = dir.appendingPathComponent("broken-link.txt")
+        try fm.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: dir.appendingPathComponent("does-not-exist").path)
+        let missing = dir.appendingPathComponent("missing.txt").path
+
+        let recent = FileSearchProvider.recent([missing] + paths + [brokenLink.path])
+        XCTAssertEqual(recent.count, FileSearchProvider.resultLimit)
+        XCTAssertEqual(recent.first, brokenLink.path)
+        XCTAssertEqual(recent.dropFirst().first, paths.last)
+        XCTAssertFalse(recent.contains(missing))
+
+        // Identical mtimes preserve input order deterministically.
+        let tieA = dir.appendingPathComponent("tie-a.txt")
+        let tieB = dir.appendingPathComponent("tie-b.txt")
+        XCTAssertTrue(fm.createFile(atPath: tieA.path, contents: Data()))
+        XCTAssertTrue(fm.createFile(atPath: tieB.path, contents: Data()))
+        let sharedDate = now.addingTimeInterval(100)
+        try fm.setAttributes([.modificationDate: sharedDate], ofItemAtPath: tieA.path)
+        try fm.setAttributes([.modificationDate: sharedDate], ofItemAtPath: tieB.path)
+        XCTAssertEqual(FileSearchProvider.recent([tieA.path, tieB.path, missing]), [tieA.path, tieB.path, missing])
+    }
+
+    func testRankMatchesBasenameEdgeCasesAndZeroScoreFallback() {
+        XCTAssertEqual(FileSearchProvider.basename(of: "/Users/test/Documents/Report.pdf"), "Report.pdf")
+        XCTAssertEqual(FileSearchProvider.basename(of: "/Users/test/Documents/Folder///"), "Folder")
+        XCTAssertEqual(FileSearchProvider.basename(of: "/"), "/")
+        XCTAssertEqual(FileSearchProvider.basename(of: "///"), "/")
+        XCTAssertEqual(FileSearchProvider.basename(of: "plain.txt"), "plain.txt")
+        XCTAssertEqual(FileSearchProvider.basename(of: "/Users/test/caf\u{00E9}-menu.pdf"), "caf\u{00E9}-menu.pdf")
+
+        // Non-ASCII diacritic folding still matches ASCII query.
+        let accented = [
+            "/Users/test/zzz.txt",
+            "/Users/test/caf\u{00E9}-menu.pdf",
+            "/Users/test/aaa.txt",
+        ]
+        XCTAssertEqual(FileSearchProvider.rank(accented, term: "cafe"), [
+            "/Users/test/caf\u{00E9}-menu.pdf",
+            "/Users/test/aaa.txt",
+            "/Users/test/zzz.txt",
+        ])
+
+        // When >= resultLimit positive matches exist, zero-score paths never appear.
+        var mixed = (0..<40).map { "/Users/test/aaa-unrelated-\($0).txt" }
+        mixed += (0..<20).map { String(format: "/Users/test/docs/report-%02d.pdf", $0) }
+        mixed.append("/Users/test/folders/report/")
+        let ranked = FileSearchProvider.rank(mixed, term: "report")
+        XCTAssertEqual(ranked.count, FileSearchProvider.resultLimit)
+        XCTAssertEqual(ranked.first, "/Users/test/folders/report/")
+        XCTAssertTrue(ranked.allSatisfy { $0.contains("report") })
+
+        // Verify ASCII fast path produces identical scores/ordering to SearchScoring.normalize for punctuation & mixed case.
+        let punctuationPaths = [
+            "/Users/test/---Report___2026!!!.PDF",
+            "/Users/test/report 2026 pdf",
+            "/Users/test/___",
+            "/Users/test/other-file.txt",
+        ]
+        XCTAssertEqual(FileSearchProvider.rank(punctuationPaths, term: "report 2026"), [
+            "/Users/test/---Report___2026!!!.PDF",
+            "/Users/test/report 2026 pdf",
+            "/Users/test/___",
+            "/Users/test/other-file.txt",
+        ])
+    }
+
+    func testStreamCollectorDoesNotLetExcludedFoldersCrowdOutValidHits() {
+        let excluded = Set(FileSearchConfig.defaultExcluded)
+        var collector = FileSearchProvider.StreamCollector(scope: home, excluded: excluded, limit: 12, rawLimit: 2_000)
+        for index in 0..<500 {
+            collector.ingest("/Users/test/Library/Caches/item-\(index).txt")
+            collector.ingest("/Users/test/code/node_modules/pkg-\(index)/index.js")
+        }
+        XCTAssertTrue(collector.paths.isEmpty)
+        XCTAssertFalse(collector.isFull)
+
+        for index in 0..<20 {
+            if collector.ingest("/Users/test/Documents/valid-\(index).txt") { break }
+        }
+        XCTAssertEqual(collector.paths.count, 12)
+        XCTAssertEqual(collector.paths.first, "/Users/test/Documents/valid-0.txt")
+        XCTAssertTrue(collector.isFull)
+
+        // Raw cap bounds work even when every path is excluded.
+        var capped = FileSearchProvider.StreamCollector(scope: home, excluded: excluded, limit: 12, rawLimit: 50)
+        var inspected = 0
+        for index in 0..<200 {
+            inspected += 1
+            if capped.ingest("/Users/test/.git/objects/\(index)") { break }
+        }
+        XCTAssertEqual(inspected, 50)
+        XCTAssertTrue(capped.paths.isEmpty)
+    }
+
 }
