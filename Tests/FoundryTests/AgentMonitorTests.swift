@@ -1,3 +1,4 @@
+import Observation
 import SQLite3
 import XCTest
 @testable import Foundry
@@ -136,6 +137,19 @@ final class AgentMonitorTests: XCTestCase {
     private struct FixedCollector: AgentMonitorCollecting {
         let cards: [AgentSessionCard]
         func collect() -> [AgentSessionCard] { cards }
+    }
+
+    @MainActor
+    func testEmptyRefreshDoesNotRepublishEmptySessions() async throws {
+        let agents = AgentMonitorState.isolated(collector: FixedCollector(cards: []))
+        withObservationTracking {
+            _ = agents.sessions
+        } onChange: {
+            XCTFail("Unchanged sessions were republished")
+        }
+        agents.refresh()
+        for _ in 0..<100 where !agents.hasLoaded { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(agents.hasLoaded)
     }
 
     @MainActor

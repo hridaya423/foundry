@@ -21,8 +21,8 @@ final class WidgetBoardState {
     var persistenceErrorHandler: ((Error) -> Void)?
     private let sampler = SystemMetricsSampler()
     private let hasBattery: Bool
-    private let weatherService = WeatherService()
-    private let stockService = StockService()
+    private let weatherService: @MainActor (String) async -> WeatherSnapshot?
+    private let stockService: @MainActor (String) async -> StockSnapshot?
 
     private(set) var isRunning = false
     private var metricsTask: Task<Void, Never>?
@@ -35,7 +35,11 @@ final class WidgetBoardState {
     private var stockRequestID: UUID?
 
     init(configService: ConfigService, diagnostics: DiagnosticsService = DiagnosticsService(),
-         hasBattery: Bool = SystemMetricsSampler.machineHasBattery) {
+         hasBattery: Bool = SystemMetricsSampler.machineHasBattery,
+         weatherService: @escaping @MainActor (String) async -> WeatherSnapshot? = WeatherService().fetch,
+         stockService: @escaping @MainActor (String) async -> StockSnapshot? = StockService().fetch) {
+        self.weatherService = weatherService
+        self.stockService = stockService
         self.configService = configService
         self.hasBattery = hasBattery
         self.diagnostics = diagnostics
@@ -275,8 +279,9 @@ final class WidgetBoardState {
         let wantsWeather = homeWidgets.contains(.weather)
         let wantsStock = homeWidgets.contains(.stock)
         guard wantsWeather || wantsStock else { return }
-        if (wantsWeather && weather == nil) || (wantsStock && stock == nil) {
-            nextNetworkRefresh = nil
+        if let deadline = nextNetworkRefresh, deadline > .now {
+            if wantsWeather && weather == nil { fetchWeather() }
+            if wantsStock && stock == nil { fetchStock() }
         }
         networkTask = Task { [weak self] in
             while Task.isCancelled == false {
@@ -325,7 +330,7 @@ final class WidgetBoardState {
         let requestID = UUID()
         weatherRequestID = requestID
         weatherTask = Task { [weak self] in
-            let snapshot = await service.fetch(city: city)
+            let snapshot = await service(city)
             guard let self else { return }
             guard self.weatherRequestID == requestID, self.config.weatherCity == city else { return }
             if let snapshot { self.weather = snapshot }
@@ -342,7 +347,7 @@ final class WidgetBoardState {
         let requestID = UUID()
         stockRequestID = requestID
         stockTask = Task { [weak self] in
-            let snapshot = await service.fetch(symbol: symbol)
+            let snapshot = await service(symbol)
             guard let self else { return }
             guard self.stockRequestID == requestID, self.config.stockSymbol == symbol else { return }
             if let snapshot { self.stock = snapshot }
