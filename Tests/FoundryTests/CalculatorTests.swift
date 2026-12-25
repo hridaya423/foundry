@@ -211,4 +211,34 @@ final class CalculatorTests: XCTestCase {
         XCTAssertEqual(alone, ["0.5"])
         XCTAssertEqual(modulo, ["1"])
     }
+
+    func testUnitConversionHandlesPathologicalAndUnicodeQueries() {
+        let pathological = "10 km " + String(repeating: "to ", count: 200)
+        XCTAssertTrue(CalculatorProvider.convert(pathological).isEmpty)
+        XCTAssertTrue(CalculatorProvider.convert("safari").isEmpty)
+        XCTAssertEqual(CalculatorProvider.convert("5′10″ to cm").first?.result, "177.8 cm")
+        XCTAssertEqual(CalculatorProvider.convert("1000 µm to mm").first?.result, "1 mm")
+        XCTAssertEqual(CalculatorProvider.convert("10 m² to ft²").first?.result, "107.64 ft²")
+        XCTAssertEqual(CalculatorProvider.convert("1000 Ω to kΩ").first?.result, "1 kΩ")
+    }
+
+    func testCalculatorParserHandlesTenThousandTermsAndGuardsRecursionDepth() throws {
+        let terms = (1...10_000).map(String.init).joined(separator: ",")
+        var sumParser = CalculatorParser(expression: "sum(\(terms))")
+        XCTAssertEqual(try sumParser.parse(), 50_005_000, accuracy: 0.0001)
+
+        var implicitE = CalculatorParser(expression: "2e")
+        XCTAssertEqual(try implicitE.parse(), 2 * M_E, accuracy: 1e-12)
+
+        var radical = CalculatorParser(expression: "2√9 + 1_000.25")
+        XCTAssertEqual(try radical.parse(), 1006.25, accuracy: 1e-12)
+
+        let deepParens = String(repeating: "(", count: 500) + "1" + String(repeating: ")", count: 500)
+        var deepParser = CalculatorParser(expression: deepParens)
+        XCTAssertThrowsError(try deepParser.parse())
+
+        let deepUnary = String(repeating: "-", count: 500) + "1"
+        var unaryParser = CalculatorParser(expression: deepUnary)
+        XCTAssertThrowsError(try unaryParser.parse())
+    }
 }

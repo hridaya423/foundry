@@ -666,4 +666,53 @@ final class MediaDownloadSelectionTests: XCTestCase {
         XCTAssertEqual(manager.composerText, "https://example.com/a.mp4\nhttps://example.com/b.mp4")
         XCTAssertNil(manager.composerMessage)
     }
+
+    func testStart500ItemsPreservesNewestFirstOrderingAndCompletionTracking() {
+        let manager = MediaDownloadManager()
+        var ids: [UUID] = []
+        ids.reserveCapacity(500)
+        for i in 0..<500 {
+            let id = UUID()
+            ids.append(id)
+            manager.start(id: id, sourceURL: "https://www.example.com/video-\(i).mp4")
+        }
+        XCTAssertEqual(manager.activeCount, 500)
+        XCTAssertEqual(manager.items.count, 500)
+        XCTAssertEqual(manager.items.first?.id, ids.last)
+        XCTAssertEqual(manager.items.last?.id, ids.first)
+        XCTAssertEqual(manager.items.first?.sourceHost, "example.com")
+
+        // Complete an older item after a newer item — newest-started order must be preserved in recentIDs
+        manager.complete(id: ids[400], message: "done 400")
+        XCTAssertEqual(manager.lastCompletedID, ids[400])
+        XCTAssertEqual(manager.completionSequence, 1)
+        manager.complete(id: ids[100], message: "done 100")
+        XCTAssertEqual(manager.lastCompletedID, ids[100])
+        XCTAssertEqual(manager.completionSequence, 2)
+        XCTAssertEqual(manager.activeCount, 498)
+        XCTAssertEqual(manager.listedItems.suffix(2).map(\.id), [ids[400], ids[100]])
+
+        manager.clearFinished()
+        XCTAssertEqual(manager.items.count, 498)
+    }
+
+    func testMediaURLPreFilterRejectsLargePlainTextAndPreservesBareMediaLinks() {
+        let plainText = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 500)
+        let (none, dupes) = MediaDownloadProvider.mediaURLsWithStats(in: plainText)
+        XCTAssertTrue(none.isEmpty)
+        XCTAssertEqual(dupes, 0)
+
+        let bare = MediaDownloadProvider.mediaURLs(in: "youtube.com/watch?v=abc123")
+        XCTAssertEqual(bare.count, 1)
+        let shortYT = MediaDownloadProvider.mediaURLs(in: "https://youtu.be/abc123")
+        XCTAssertEqual(shortYT.count, 1)
+    }
+
+    func testYTDLPParserHandlesStressAndNonMatchingLines() {
+        let parser = YTDLPProgressParser()
+        XCTAssertNil(parser.parse("[youtube] abc123: Downloading webpage"))
+        let stress = "[download] 10% " + String(repeating: "x", count: 2_000)
+        let parsed = parser.parse(stress)
+        XCTAssertEqual(parsed?.fractionCompleted ?? -1, 0.10, accuracy: 0.0001)
+    }
 }

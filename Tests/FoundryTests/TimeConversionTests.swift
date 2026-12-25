@@ -234,4 +234,13 @@ final class TimeConversionTests: XCTestCase {
         XCTAssertFalse(withSuffix.isEmpty)
         XCTAssertEqual(withSuffix, convert("9am pacific").map(\.title))
     }
+
+    func testTimeZoneResolverNormalizationHandlesASCIIAndUnicode() {
+        XCTAssertEqual(TimeZoneResolver.resolve("tokyo")?.zone.identifier, "Asia/Tokyo")
+        XCTAssertEqual(TimeZoneResolver.resolve("  New_York.  ")?.zone.identifier, "America/New_York")
+        XCTAssertEqual(TimeZoneResolver.resolve("U.S. Eastern")?.zone.identifier, nil)
+        XCTAssertEqual(TimeZoneResolver.resolve("  E.S.T.  ")?.zone.identifier, "America/New_York")
+        XCTAssertEqual(TimeZoneResolver.resolve("Sao_Paulo")?.zone.identifier, "America/Sao_Paulo")
+        XCTAssertNil(TimeZoneResolver.resolve("São Paulo"))
+    }
 }
