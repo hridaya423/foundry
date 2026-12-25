@@ -408,6 +408,66 @@ final class FileConversionTests: XCTestCase {
         XCTAssertEqual(state.phase, .completed)
     }
 
+    func testFiveHundredSourcesDeduplicateAndCompleteOutcomes() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Foundry-Conv500-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let sources = (0..<500).map { folder.appendingPathComponent("img-\($0).png") }
+        let state = FileConversionState(
+            assess: { _, exts in
+                XCTAssertEqual(exts, ["png"])
+                return .ready
+            },
+            convert: { source, _, outFolder, _ in
+                .success(outFolder.appendingPathComponent(source.deletingPathExtension().lastPathComponent + ".jpg"))
+            }
+        )
+        state.setSources(urls: sources)
+        XCTAssertEqual(state.sourceURLs.count, 500)
+        await state.refreshCapabilities()
+        state.selectedTargetID = "jpg"
+        state.convert()
+        try await waitForConversionToFinish(state)
+
+        XCTAssertEqual(state.phase, .completed)
+        XCTAssertEqual(state.itemOutcomes.count, 500)
+        XCTAssertEqual(state.outputURLs.count, 500)
+        XCTAssertEqual(state.outputURLs.first?.lastPathComponent, "img-0.jpg")
+        XCTAssertEqual(state.outputURLs.last?.lastPathComponent, "img-499.jpg")
+    }
+
+    func testRapidSetSourcesCancelsPriorCapabilityRefresh() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Foundry-ConvRace-\(UUID().uuidString)")
+        let state = FileConversionState(
+            assess: { _, exts in
+                if exts == ["mov"] {
+                    try? await Task.sleep(for: .milliseconds(80))
+                    return .unavailable("stale mov")
+                }
+                return .ready
+            }
+        )
+        state.setSource(url: folder.appendingPathComponent("a.mov"))
+        state.setSource(url: folder.appendingPathComponent("b.png"))
+        try await Task.sleep(for: .milliseconds(120))
+
+        let jpg = try XCTUnwrap(state.availableTargets.first { $0.id == "jpg" })
+        XCTAssertEqual(state.capability(for: jpg)?.state, .ready)
+    }
+
+    func testQRDirectPNGEncodeAndCGImageDecodeParity() throws {
+        let image = try XCTUnwrap(qrImage(for: "https://foundry.app/10wh"))
+        let pngData = try XCTUnwrap(GenerateQRCodeAction.encodePNGData(from: image))
+        let magic = Array(pngData.prefix(4))
+        XCTAssertEqual(magic, [0x89, 0x50, 0x4E, 0x47])
+        let decoded = try XCTUnwrap(cgImage(from: pngData))
+        XCTAssertEqual(decoded.width, Int(image.size.width))
+        XCTAssertEqual(decoded.height, Int(image.size.height))
+    }
+
     private func waitForConversionToFinish(_ state: FileConversionState) async throws {
         for _ in 0..<100 where state.isConverting {
             try await Task.sleep(for: .milliseconds(10))
@@ -824,6 +884,122 @@ final class ConversionExecutorTests: XCTestCase {
         XCTAssertNil(ConversionGraph.route(from: "png", to: "nonexistent_target"))
         XCTAssertNil(ConversionGraph.route(from: "png", to: "png"))
         XCTAssertEqual(ConversionGraph.route(from: "xyzzy", to: "zip")?.producingEngine, .archive)
+    }
+
+    func testFiftyPagePDFToPNGParity() async throws {
+        let source = try makePDF("fifty.pdf", pages: 50)
+        let target = try XCTUnwrap(FileConversionService.availableTargets(for: source).first { $0.outputExtension == "png" })
+        guard case let .success(out) = await FileConversionService.convert(
+            sourceURL: source, target: target, outputFolderURL: folder, options: ConversionOptions(dpi: 72)
+        ) else {
+            return XCTFail("50-page pdf to png failed")
+        }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: out.path)
+        XCTAssertEqual(entries.count, 50)
+        XCTAssertTrue(entries.contains("page-1.png"))
+        XCTAssertTrue(entries.contains("page-50.png"))
+    }
+
+    func testOrientedImageStripMetadataAndMaxPixelSizeParity() async throws {
+        let source = folder.appendingPathComponent("oriented-4k.jpg")
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 2048, height: 1024, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.setFillColor(CGColor(srgbRed: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 2048, height: 1024))
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(source as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        let meta: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: "SECRET-EXIF-COMMENT"]
+        ]
+        CGImageDestinationAddImage(writer, try XCTUnwrap(context.makeImage()), meta as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+
+        let jpgTarget = FileConversionTarget(id: "jpg", title: "JPEG", outputExtension: "jpg", category: .photo, engine: .imageIO)
+        guard case let .success(out) = await FileConversionService.convert(
+            sourceURL: source, target: jpgTarget, outputFolderURL: folder,
+            options: ConversionOptions(quality: 0.85, maxPixelSize: 512, stripMetadata: true)
+        ) else {
+            return XCTFail("oriented image conversion failed")
+        }
+        let props = try XCTUnwrap(CGImageSourceCreateWithURL(out as CFURL, nil)
+            .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] })
+        XCTAssertEqual(props[kCGImagePropertyPixelWidth] as? Int, 256)
+        XCTAssertEqual(props[kCGImagePropertyPixelHeight] as? Int, 512)
+        let outOrientation = props[kCGImagePropertyOrientation] as? Int ?? 1
+        XCTAssertEqual(outOrientation, 1)
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        XCTAssertNil(exif?[kCGImagePropertyExifUserComment])
+
+        let pngTarget = try XCTUnwrap(FileConversionService.availableTargets(for: source).first { $0.outputExtension == "png" })
+        guard case let .success(pngOut) = await FileConversionService.convert(
+            sourceURL: source, target: pngTarget, outputFolderURL: folder,
+            options: ConversionOptions(maxPixelSize: 512, stripMetadata: true)
+        ) else {
+            return XCTFail("oriented jpg->png conversion failed")
+        }
+        let pngProps = try XCTUnwrap(CGImageSourceCreateWithURL(pngOut as CFURL, nil)
+            .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] })
+        XCTAssertEqual(pngProps[kCGImagePropertyPixelWidth] as? Int, 256)
+        XCTAssertEqual(pngProps[kCGImagePropertyPixelHeight] as? Int, 512)
+        XCTAssertNil(pngProps[kCGImagePropertyOrientation])
+    }
+
+    func testMergeTenImagesToPDFParity() async throws {
+        var sources: [URL] = []
+        for index in 0..<10 {
+            sources.append(try makePNG("tile-\(index).png"))
+        }
+        let out = folder.appendingPathComponent("merged-images.pdf")
+        try await FileConversionService.mergeToPDF(sources: sources, into: out, options: .standard)
+        XCTAssertEqual(PDFDocument(url: out)?.pageCount, 10)
+    }
+
+    func testStructuredDataCSVJSONEdgeCases() async throws {
+        let csv = folder.appendingPathComponent("edges.csv")
+        let raw = "\u{FEFF}id,note,emoji\r\n1,\"say \"\"hi\"\", friend\",\"caf\u{00E9} \u{1F680}\"\r\n2,\"line1\nline2\",\r\n3,\"\",ok\n"
+        try raw.write(to: csv, atomically: true, encoding: .utf8)
+
+        let jsonTarget = try XCTUnwrap(FileConversionService.availableTargets(for: csv).first { $0.outputExtension == "json" })
+        guard case let .success(jsonURL) = await FileConversionService.convert(sourceURL: csv, target: jsonTarget, outputFolderURL: folder) else {
+            return XCTFail("csv->json edge cases failed")
+        }
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: jsonURL)) as? [[String: String]])
+        XCTAssertEqual(decoded.count, 3)
+        XCTAssertEqual(decoded[0], ["id": "1", "note": "say \"hi\", friend", "emoji": "caf\u{00E9} \u{1F680}"])
+        XCTAssertEqual(decoded[1], ["id": "2", "note": "line1\nline2", "emoji": ""])
+        XCTAssertEqual(decoded[2], ["id": "3", "note": "", "emoji": "ok"])
+
+        let csvTarget = try XCTUnwrap(FileConversionService.availableTargets(for: jsonURL).first { $0.outputExtension == "csv" })
+        guard case let .success(roundTripCSV) = await FileConversionService.convert(sourceURL: jsonURL, target: csvTarget, outputFolderURL: folder) else {
+            return XCTFail("json->csv edge cases failed")
+        }
+        guard case let .success(roundTripJSON) = await FileConversionService.convert(
+            sourceURL: roundTripCSV, target: jsonTarget, outputFolderURL: folder
+        ) else {
+            return XCTFail("csv->json roundtrip failed")
+        }
+        let redecoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: roundTripJSON)) as? [[String: String]])
+        XCTAssertEqual(redecoded, decoded)
+    }
+
+    func testBatchUniqueDestinationAndArchiveDestinationCollisions() throws {
+        let source = folder.appendingPathComponent("shot.png")
+        try Data("x".utf8).write(to: source)
+        try Data().write(to: folder.appendingPathComponent("shot.jpg"))
+        try Data().write(to: folder.appendingPathComponent("shot.png.zip"))
+        for i in 2...100 {
+            try Data().write(to: folder.appendingPathComponent("shot \(i).jpg"))
+            try Data().write(to: folder.appendingPathComponent("shot.png \(i).zip"))
+        }
+
+        let nextImage = FileConversionService.destination(for: source, ext: "jpg", in: folder)
+        XCTAssertEqual(nextImage.lastPathComponent, "shot 101.jpg")
+
+        let nextArchive = CompressFileAction.uniqueArchiveDestination(for: source)
+        XCTAssertEqual(nextArchive.lastPathComponent, "shot.png 101.zip")
     }
 }
 

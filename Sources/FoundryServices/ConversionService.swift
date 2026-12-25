@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Foundation
 import ImageIO
+import os
 import PDFKit
 import UniformTypeIdentifiers
 import Vision
@@ -92,17 +93,32 @@ extension FileConversionTarget {
 
 public enum FileConversionService {
 
-    // MARK: - Target discovery
+    // MARK: - Route & Target caches
 
-    public static func availableTargets(for url: URL) -> [FileConversionTarget] {
-        let ext = ConversionGraph.normalizedExtension(of: url)
-        var routes = ConversionGraph.routes(from: ext)
+    private static let routeCache = OSAllocatedUnfairLock(initialState: [String: [String: ConversionRoute]]())
+    private static let baseTargetsCache = OSAllocatedUnfairLock(initialState: [String: [FileConversionTarget]]())
+
+    private static func cachedRoutes(from ext: String) -> [String: ConversionRoute] {
+        if let cached = routeCache.withLock({ $0[ext] }) {
+            return cached
+        }
+        let computed = ConversionGraph.routes(from: ext)
+        routeCache.withLock { $0[ext] = computed }
+        return computed
+    }
+
+    /// Targets for a normalized extension prior to per-file icon filtering.
+    public static func baseTargets(forExtension ext: String) -> [FileConversionTarget] {
+        if let cached = baseTargetsCache.withLock({ $0[ext] }) {
+            return cached
+        }
+        var routes = cachedRoutes(from: ext)
         // "Extract" is only meaningful when the input itself is an archive —
         // the multi-hop chain file→zip→extract is legal but useless.
         if ConversionGraph.archiveExtractExts.contains(ext) == false {
             routes.removeValue(forKey: ConversionGraph.extractExt)
         }
-        var targets = routes.map { outExt, route in
+        let targets = sortTargets(routes.map { outExt, route in
             FileConversionTarget(
                 id: outExt,
                 title: title(for: outExt),
@@ -110,12 +126,27 @@ public enum FileConversionService {
                 category: category(for: outExt),
                 route: route
             )
-        }
+        })
+        baseTargetsCache.withLock { $0[ext] = targets }
+        return targets
+    }
+
+    public static func isIconCandidate(for url: URL) -> Bool {
+        guard let meta = imageMetadata(for: url) else { return true }
+        return meta.isIconCandidate
+    }
+
+    // MARK: - Target discovery
+
+    public static func availableTargets(for url: URL) -> [FileConversionTarget] {
+        let ext = ConversionGraph.normalizedExtension(of: url)
+        var targets = baseTargets(forExtension: ext)
         // Icon outputs only make sense for roughly-square, reasonably-sized art.
-        if let meta = imageMetadata(for: url), meta.isIconCandidate == false {
+        if targets.contains(where: { $0.category == .icon }),
+           isIconCandidate(for: url) == false {
             targets.removeAll { $0.category == .icon }
         }
-        return sortTargets(targets)
+        return targets
     }
 
     public static func defaultTargetID(for url: URL, in targets: [FileConversionTarget]) -> String? {
@@ -158,32 +189,108 @@ public enum FileConversionService {
     /// output target is shared by differently-routed sources.
     public static func assess(target outputExt: String, forInputExts inputExts: [String], locator: ExecutableLocator = ExecutableLocator(),
         environment: [String: String] = ProcessInfo.processInfo.environment) async -> CapabilityState {
+        var seenExts = Set<String>()
         var engines: [ConversionEngine] = []
-        for ext in inputExts {
-            guard let route = ConversionGraph.route(from: ext, to: outputExt) else { continue }
-            for engine in route.engines where !engines.contains(engine) { engines.append(engine) }
+        var seenEngines = Set<ConversionEngine>()
+        for ext in inputExts where seenExts.insert(ext).inserted {
+            guard let route = cachedRoutes(from: ext)[outputExt] else { continue }
+            for engine in route.engines where seenEngines.insert(engine).inserted { engines.append(engine) }
         }
         return await assess(engines: engines, locator: locator, environment: environment)
+    }
+
+    /// Batch assessment across all targets for a source set: probes each
+    /// distinct external engine and Homebrew at most once per call.
+    public static func assess(targets: [FileConversionTarget], forInputExts inputExts: [String], locator: ExecutableLocator = ExecutableLocator(),
+        environment: [String: String] = ProcessInfo.processInfo.environment) async -> [String: CapabilityState] {
+        var seenExts = Set<String>()
+        var uniqueExts: [String] = []
+        for ext in inputExts where seenExts.insert(ext).inserted { uniqueExts.append(ext) }
+
+        var targetEngines: [(String, [ConversionEngine])] = []
+        targetEngines.reserveCapacity(targets.count)
+        var uniqueExternals: [ConversionEngine] = []
+        var seenExternals = Set<ConversionEngine>()
+
+        for target in targets {
+            var engines: [ConversionEngine] = []
+            var seenForTarget = Set<ConversionEngine>()
+            for ext in uniqueExts {
+                guard let route = cachedRoutes(from: ext)[target.outputExtension] else { continue }
+                for engine in route.engines where engine.isNative == false && seenForTarget.insert(engine).inserted {
+                    engines.append(engine)
+                    if seenExternals.insert(engine).inserted { uniqueExternals.append(engine) }
+                }
+            }
+            targetEngines.append((target.id, engines))
+        }
+
+        let assessor = CapabilityAssessor(locator: locator, versionProbe: VersionProbe(), environment: environment)
+        var engineStates: [ConversionEngine: CapabilityState] = [:]
+        engineStates.reserveCapacity(uniqueExternals.count)
+        for engine in uniqueExternals {
+            engineStates[engine] = await assessExternalEngine(engine, assessor: assessor)
+        }
+
+        var brewPathResolved = false
+        var cachedBrewPath: String?
+        var results: [String: CapabilityState] = [:]
+        results.reserveCapacity(targets.count)
+
+        for (targetID, engines) in targetEngines {
+            var missing: [ConversionEngine] = []
+            var unavailableReason: String?
+            for engine in engines {
+                switch engineStates[engine] ?? .unavailable("Capability assessment failed") {
+                case .ready: break
+                case .setupRequired: missing.append(engine)
+                case .unavailable(let reason), .degraded(let reason): unavailableReason = "\(engine.displayName): \(reason)"
+                }
+            }
+            if let unavailableReason {
+                results[targetID] = .unavailable(unavailableReason)
+            } else if missing.isEmpty {
+                results[targetID] = .ready
+            } else {
+                if !brewPathResolved {
+                    brewPathResolved = true
+                    cachedBrewPath = (BestEffort.attempt("locate homebrew", {
+                        try locator.locate(name: "brew", candidates: ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"], environment: environment)
+                    }) ?? nil)?.path
+                }
+                if let brewPath = cachedBrewPath {
+                    results[targetID] = .setupRequired(setupPlan(for: missing, homebrewPath: brewPath))
+                } else {
+                    let names = missing.map(\.displayName).joined(separator: ", ")
+                    results[targetID] = .unavailable("Homebrew is required to install \(names)")
+                }
+            }
+        }
+        return results
+    }
+
+    private static func assessExternalEngine(_ engine: ConversionEngine, assessor: CapabilityAssessor) async -> CapabilityState {
+        guard let exec = engine.executableName else { return .ready }
+        let requirement = BestEffort.attempt("build capability requirement \(exec)") {
+            try CapabilityRequirement(executableName: exec, explicitPaths: engine.candidatePaths)
+        }
+        guard let requirement else { return .unavailable("Missing dependency: \(engine.displayName)") }
+        return await BestEffort.attempt("assess \(exec)") {
+            try await assessor.assess(requirement)
+        } ?? .unavailable("Capability assessment failed")
     }
 
     private static func assess(engines: [ConversionEngine], locator: ExecutableLocator, environment: [String: String]) async -> CapabilityState {
         var missing: [ConversionEngine] = []
         var unavailableReason: String?
+        var seenEngines = Set<ConversionEngine>()
         let assessor = CapabilityAssessor(locator: locator, versionProbe: VersionProbe(), environment: environment)
-        for engine in engines where engine.isNative == false {
-            guard let exec = engine.executableName else { continue }
-            let requirement = BestEffort.attempt("build capability requirement \(exec)") {
-                try CapabilityRequirement(executableName: exec, explicitPaths: engine.candidatePaths)
-            }
-            guard let requirement else { return .unavailable("Missing dependency: \(engine.displayName)") }
-            let state = await BestEffort.attempt("assess \(exec)") {
-                try await assessor.assess(requirement)
-            } ?? .unavailable("Capability assessment failed")
+        for engine in engines where engine.isNative == false && seenEngines.insert(engine).inserted {
+            let state = await assessExternalEngine(engine, assessor: assessor)
             switch state {
             case .ready: break
             case .setupRequired: missing.append(engine)
-            case .unavailable(let reason): unavailableReason = "\(engine.displayName): \(reason)"
-            case .degraded(let reason): unavailableReason = "\(engine.displayName): \(reason)"
+            case .unavailable(let reason), .degraded(let reason): unavailableReason = "\(engine.displayName): \(reason)"
             }
         }
         if let unavailableReason { return .unavailable(unavailableReason) }
@@ -234,7 +341,7 @@ public enum FileConversionService {
                (first.input == inputExt || first.input == "*"),
                target.route.edges.last?.output == target.outputExtension {
                 route = target.route
-            } else if let resolved = ConversionGraph.route(from: inputExt, to: target.outputExtension) {
+            } else if let resolved = cachedRoutes(from: inputExt)[target.outputExtension] ?? ConversionGraph.route(from: inputExt, to: target.outputExtension) {
                 route = resolved
             } else {
                 throw FileConversionError.unavailable("No route from \(inputExt) to \(target.outputExtension)")
@@ -339,14 +446,19 @@ public enum FileConversionService {
             let sourceProperties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
             let orientation = sourceProperties?[kCGImagePropertyOrientation] as? Int ?? 1
             let longestEdge = max(sourceProperties?[kCGImagePropertyPixelWidth] as? Int ?? 0, sourceProperties?[kCGImagePropertyPixelHeight] as? Int ?? 0)
-            let upright = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: longestEdge
-            ] as CFDictionary
-            guard let image = orientation > 1 && longestEdge > 0
-                ? CGImageSourceCreateThumbnailAtIndex(source, 0, upright)
-                : CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            let image: CGImage?
+            if orientation > 1 && longestEdge > 0 {
+                let targetMax = options.maxPixelSize.map { $0 > 0 ? min($0, longestEdge) : longestEdge } ?? longestEdge
+                let upright = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: targetMax
+                ] as CFDictionary
+                image = CGImageSourceCreateThumbnailAtIndex(source, 0, upright)
+            } else {
+                image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            }
+            guard let image else {
                 throw FileConversionError.unavailable("Could not read image")
             }
             CGImageDestinationAddImage(destination, image, props as CFDictionary)
@@ -433,32 +545,41 @@ public enum FileConversionService {
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         }
 
-        for pageIndex in indexes {
-            try Task.checkCancellation()
-            guard let page = document.page(at: pageIndex) else { continue }
-            let bounds = page.bounds(for: .mediaBox)
-            let width = Int(bounds.width * scale), height = Int(bounds.height * scale)
-            guard width > 0, height > 0,
-                  let context = CGContext(
-                      data: nil, width: width, height: height,
-                      bitsPerComponent: 8, bytesPerRow: 0,
-                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                      bitmapInfo: isJPEG ? CGImageAlphaInfo.noneSkipLast.rawValue : CGImageAlphaInfo.premultipliedLast.rawValue
-                  ) else { throw FileConversionError.unavailable("Could not render page \(pageIndex + 1)") }
-            context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            context.translateBy(x: -bounds.minX * scale, y: -bounds.minY * scale)
-            context.scaleBy(x: scale, y: scale)
-            page.draw(with: .mediaBox, to: context)
-            guard let image = context.makeImage() else { throw FileConversionError.unavailable("Could not render page \(pageIndex + 1)") }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let whiteColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        let bitmapInfo = isJPEG ? CGImageAlphaInfo.noneSkipLast.rawValue : CGImageAlphaInfo.premultipliedLast.rawValue
+        let uti = (isJPEG ? UTType.jpeg : UTType.png).identifier as CFString
+        let props: CFDictionary? = (isJPEG && options.quality != nil)
+            ? ([kCGImageDestinationLossyCompressionQuality: options.quality!] as CFDictionary)
+            : nil
 
-            let pageOutput = multiplePages ? output.appendingPathComponent("page-\(pageIndex + 1).\(ext)") : output
-            guard let destination = CGImageDestinationCreateWithURL(pageOutput as CFURL, (isJPEG ? UTType.jpeg : UTType.png).identifier as CFString,
-                1, nil) else { throw FileConversionError.unavailable("Could not write page \(pageIndex + 1)") }
-            var props: [CFString: Any] = [:]
-            if let quality = options.quality, isJPEG { props[kCGImageDestinationLossyCompressionQuality] = quality }
-            CGImageDestinationAddImage(destination, image, props as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { throw FileConversionError.unavailable("Could not write page \(pageIndex + 1)") }
+        for pageIndex in indexes {
+            try autoreleasepool {
+                try Task.checkCancellation()
+                guard let page = document.page(at: pageIndex) else { return }
+                let bounds = page.bounds(for: .mediaBox)
+                let width = Int(bounds.width * scale), height = Int(bounds.height * scale)
+                guard width > 0, height > 0,
+                      let context = CGContext(
+                          data: nil, width: width, height: height,
+                          bitsPerComponent: 8, bytesPerRow: 0,
+                          space: colorSpace,
+                          bitmapInfo: bitmapInfo
+                      ) else { throw FileConversionError.unavailable("Could not render page \(pageIndex + 1)") }
+                context.setFillColor(whiteColor)
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                context.translateBy(x: -bounds.minX * scale, y: -bounds.minY * scale)
+                context.scaleBy(x: scale, y: scale)
+                page.draw(with: .mediaBox, to: context)
+                guard let image = context.makeImage() else { throw FileConversionError.unavailable("Could not render page \(pageIndex + 1)") }
+
+                let pageOutput = multiplePages ? output.appendingPathComponent("page-\(pageIndex + 1).\(ext)") : output
+                guard let destination = CGImageDestinationCreateWithURL(pageOutput as CFURL, uti, 1, nil) else {
+                    throw FileConversionError.unavailable("Could not write page \(pageIndex + 1)")
+                }
+                CGImageDestinationAddImage(destination, image, props)
+                guard CGImageDestinationFinalize(destination) else { throw FileConversionError.unavailable("Could not write page \(pageIndex + 1)") }
+            }
         }
     }
 
@@ -525,25 +646,27 @@ public enum FileConversionService {
         let merged = PDFDocument()
         var position = 0
         for source in sources {
-            try Task.checkCancellation()
-            let ext = ConversionGraph.normalizedExtension(of: source)
-            if ext == "pdf" {
-                guard let document = PDFDocument(url: source) else {
-                    throw FileConversionError.unavailable("Could not open \(source.lastPathComponent)")
-                }
-                for pageIndex in parsePageSelection(options.pages, pageCount: document.pageCount) {
-                    guard let page = document.page(at: pageIndex) else { continue }
+            try autoreleasepool {
+                try Task.checkCancellation()
+                let ext = ConversionGraph.normalizedExtension(of: source)
+                if ext == "pdf" {
+                    guard let document = PDFDocument(url: source) else {
+                        throw FileConversionError.unavailable("Could not open \(source.lastPathComponent)")
+                    }
+                    for pageIndex in parsePageSelection(options.pages, pageCount: document.pageCount) {
+                        guard let page = document.page(at: pageIndex) else { continue }
+                        merged.insert(page, at: position)
+                        position += 1
+                    }
+                } else {
+                    guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
+                          let image = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
+                        throw FileConversionError.unavailable("Could not read \(source.lastPathComponent)")
+                    }
+                    guard let page = PDFPage(image: NSImage(cgImage: image, size: .zero)) else { return }
                     merged.insert(page, at: position)
                     position += 1
                 }
-            } else {
-                guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
-                      let image = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-                    throw FileConversionError.unavailable("Could not read \(source.lastPathComponent)")
-                }
-                guard let page = PDFPage(image: NSImage(cgImage: image, size: .zero)) else { continue }
-                merged.insert(page, at: position)
-                position += 1
             }
         }
         guard merged.pageCount > 0 else {
@@ -568,34 +691,43 @@ public enum FileConversionService {
     /// CSV/TSV ↔ JSON, implemented in Foundation (no dependency).
     private static func convertStructured(input: URL, output: URL, from: String, to: String) throws {
         if to == "json" {
-            var text = try String(contentsOf: input, encoding: .utf8)
-            if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
-            let delimiter: Character = from == "tsv" ? "\t" : ","
+            let text = try String(contentsOf: input, encoding: .utf8)
+            let delimiter: UInt8 = from == "tsv" ? 0x09 : 0x2C
             let rows = parseDelimited(text, delimiter: delimiter)
             guard let header = rows.first, rows.count > 1 else {
                 // Header-only or empty file → empty array.
                 try "[]\n".write(to: output, atomically: true, encoding: .utf8)
                 return
             }
-            let objects = rows.dropFirst().map { row -> [String: String] in
-                var obj: [String: String] = [:]
-                for (i, key) in header.enumerated() where i < row.count {
-                    obj[key] = row[i]
+            let columnCount = header.count
+            var objects: [[String: String]] = []
+            objects.reserveCapacity(rows.count - 1)
+            for rowIndex in 1..<rows.count {
+                let row = rows[rowIndex]
+                let limit = min(columnCount, row.count)
+                var obj = Dictionary<String, String>(minimumCapacity: limit)
+                for i in 0..<limit {
+                    obj[header[i]] = row[i]
                 }
-                return obj
+                objects.append(obj)
             }
             let data = try JSONSerialization.data(withJSONObject: objects, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: output)
         } else {
             // json → csv/tsv
-            let delimiter: Character = to == "tsv" ? "\t" : ","
+            let delimiter: UInt8 = to == "tsv" ? 0x09 : 0x2C
             let data = try Data(contentsOf: input)
             let json = try JSONSerialization.jsonObject(with: data)
             var columns: [String] = []
             var rows: [[String: Any]] = []
             if let array = json as? [[String: Any]] {
                 rows = array
-                columns = Set(array.flatMap(\.keys)).sorted()
+                var keySet = Set<String>()
+                if let first = array.first { keySet.reserveCapacity(first.count) }
+                for row in array {
+                    for key in row.keys { keySet.insert(key) }
+                }
+                columns = keySet.sorted()
             } else if let dict = json as? [String: Any] {
                 columns = ["key", "value"]
                 rows = dict.sorted { $0.key < $1.key }.map { ["key": $0.key, "value": $0.value] }
@@ -605,67 +737,146 @@ public enum FileConversionService {
             } else {
                 throw FileConversionError.unavailable("JSON must be an array or object")
             }
-            var lines = [columns.map { escapeDelimited($0, delimiter: delimiter) }.joined(separator: String(delimiter))]
-            for row in rows {
-                lines.append(columns.map { col in
-                    let value = row[col]
-                    if let nested = value as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: nested) {
-                        return escapeDelimited(String(decoding: d, as: UTF8.self), delimiter: delimiter)
-                    }
-                    if let arr = value as? [Any], let d = try? JSONSerialization.data(withJSONObject: arr) {
-                        return escapeDelimited(String(decoding: d, as: UTF8.self), delimiter: delimiter)
-                    }
-                    return escapeDelimited(scalarText(value), delimiter: delimiter)
-                }.joined(separator: String(delimiter)))
+            var out = Data()
+            out.reserveCapacity(max(data.count, 1024))
+            for (index, col) in columns.enumerated() {
+                if index > 0 { out.append(delimiter) }
+                appendEscapedDelimited(col, delimiter: delimiter, to: &out)
             }
-            try lines.joined(separator: "\n").write(to: output, atomically: true, encoding: .utf8)
+            for row in rows {
+                out.append(0x0A)
+                for (index, col) in columns.enumerated() {
+                    if index > 0 { out.append(delimiter) }
+                    guard let value = row[col], !(value is NSNull) else { continue }
+                    if let string = value as? String {
+                        appendEscapedDelimited(string, delimiter: delimiter, to: &out)
+                    } else if let number = value as? NSNumber {
+                        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                            out.append(contentsOf: number.boolValue ? Self.trueBytes : Self.falseBytes)
+                        } else {
+                            appendEscapedDelimited(number.stringValue, delimiter: delimiter, to: &out)
+                        }
+                    } else if let nested = value as? [String: Any], let d = try? JSONSerialization.data(withJSONObject: nested) {
+                        appendEscapedDelimited(d, delimiter: delimiter, to: &out)
+                    } else if let arr = value as? [Any], let d = try? JSONSerialization.data(withJSONObject: arr) {
+                        appendEscapedDelimited(d, delimiter: delimiter, to: &out)
+                    } else {
+                        appendEscapedDelimited(scalarText(value), delimiter: delimiter, to: &out)
+                    }
+                }
+            }
+            try out.write(to: output, options: .atomic)
         }
     }
 
+    private static let trueBytes: [UInt8] = [0x74, 0x72, 0x75, 0x65]
+    private static let falseBytes: [UInt8] = [0x66, 0x61, 0x6C, 0x73, 0x65]
+
     /// Minimal correct RFC-4180-style parser: quoted fields, "" escapes,
-    /// embedded newlines, \r\n endings.
-    private static func parseDelimited(_ text: String, delimiter: Character) -> [[String]] {
-        var rows: [[String]] = []
-        var field = ""
-        var row: [String] = []
-        var inQuotes = false
-        var i = text.startIndex
-        while i < text.endIndex {
-            let c = text[i]
-            if inQuotes {
-                if c == "\"" {
-                    let next = text.index(after: i)
-                    if next < text.endIndex && text[next] == "\"" {
-                        field.append("\"")
-                        i = next
-                    } else {
-                        inQuotes = false
-                    }
-                } else {
-                    field.append(c)
-                }
-            } else if c == "\"" && field.isEmpty {
-                inQuotes = true
-            } else if c == delimiter {
-                row.append(field); field = ""
-            } else if c == "\n" || c == "\r" || c == "\r\n" {
-                if c == "\r" {
-                    let next = text.index(after: i)
-                    if next < text.endIndex && text[next] == "\n" { i = next }
-                }
-                row.append(field); field = ""
-                if row.count > 1 || row.first?.isEmpty == false { rows.append(row) }
-                row = []
-            } else {
-                field.append(c)
+    /// embedded newlines, \r\n endings, operating directly on UTF-8 bytes.
+    private static func parseDelimited(_ text: String, delimiter: UInt8) -> [[String]] {
+        var copy = text
+        return copy.withUTF8 { bytes in
+            var rows: [[String]] = []
+            var row: [String] = []
+            var scratch: [UInt8] = []
+            var expectedColumns = 0
+            let count = bytes.count
+            var i = 0
+            if count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+                i = 3
             }
-            i = text.index(after: i)
+
+            var inQuotes = false
+            var sliceStart = i
+            var sliceEnd = i
+            var hasSlice = false
+            var usingScratch = false
+            var fieldHasBytes = false
+
+            @inline(__always)
+            func emitField() -> String {
+                defer {
+                    scratch.removeAll(keepingCapacity: true)
+                    usingScratch = false
+                    hasSlice = false
+                    fieldHasBytes = false
+                    sliceStart = i + 1
+                    sliceEnd = i + 1
+                }
+                if usingScratch {
+                    return String(decoding: scratch, as: UTF8.self)
+                }
+                if hasSlice && sliceEnd > sliceStart {
+                    return String(decoding: bytes[sliceStart..<sliceEnd], as: UTF8.self)
+                }
+                return ""
+            }
+
+            @inline(__always)
+            func flushRow() {
+                row.append(emitField())
+                if row.count > 1 || row.first?.isEmpty == false {
+                    if expectedColumns == 0 { expectedColumns = row.count }
+                    rows.append(row)
+                }
+                row = []
+                if expectedColumns > 0 { row.reserveCapacity(expectedColumns) }
+            }
+
+            @inline(__always)
+            func appendByte(_ byte: UInt8) {
+                if usingScratch {
+                    scratch.append(byte)
+                } else if !hasSlice {
+                    sliceStart = i
+                    sliceEnd = i + 1
+                    hasSlice = true
+                } else if sliceEnd == i {
+                    sliceEnd = i + 1
+                } else {
+                    scratch.append(contentsOf: bytes[sliceStart..<sliceEnd])
+                    scratch.append(byte)
+                    usingScratch = true
+                }
+                fieldHasBytes = true
+            }
+
+            while i < count {
+                let c = bytes[i]
+                if inQuotes {
+                    if c == 0x22 {
+                        let next = i + 1
+                        if next < count && bytes[next] == 0x22 {
+                            appendByte(0x22)
+                            i = next
+                        } else {
+                            inQuotes = false
+                        }
+                    } else {
+                        appendByte(c)
+                    }
+                } else if c == 0x22 && !fieldHasBytes {
+                    inQuotes = true
+                } else if c == delimiter {
+                    row.append(emitField())
+                } else if c == 0x0A || c == 0x0D {
+                    if c == 0x0D {
+                        let next = i + 1
+                        if next < count && bytes[next] == 0x0A { i = next }
+                    }
+                    flushRow()
+                } else {
+                    appendByte(c)
+                }
+                i += 1
+            }
+
+            if fieldHasBytes || row.isEmpty == false {
+                flushRow()
+            }
+            return rows
         }
-        if field.isEmpty == false || row.isEmpty == false {
-            row.append(field)
-            if row.count > 1 || row.first?.isEmpty == false { rows.append(row) }
-        }
-        return rows
     }
 
     private static func scalarText(_ value: Any?) -> String {
@@ -674,11 +885,47 @@ public enum FileConversionService {
         return "\(value)"
     }
 
-    private static func escapeDelimited(_ value: String, delimiter: Character) -> String {
-        if value.contains(delimiter) || value.contains("\"") || value.contains("\n") || value.contains("\r") {
-            return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    private static func appendEscapedDelimited(_ value: String, delimiter: UInt8, to out: inout Data) {
+        let handled = value.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            appendEscapedDelimited(buffer, delimiter: delimiter, to: &out)
+            return true
         }
-        return value
+        if handled != true {
+            var copy = value
+            copy.withUTF8 { appendEscapedDelimited($0, delimiter: delimiter, to: &out) }
+        }
+    }
+
+    private static func appendEscapedDelimited(_ data: Data, delimiter: UInt8, to out: inout Data) {
+        data.withUnsafeBytes { raw in
+            appendEscapedDelimited(raw.bindMemory(to: UInt8.self), delimiter: delimiter, to: &out)
+        }
+    }
+
+    private static func appendEscapedDelimited(_ bytes: UnsafeBufferPointer<UInt8>, delimiter: UInt8, to out: inout Data) {
+        guard let base = bytes.baseAddress, bytes.count > 0 else { return }
+        var needsQuotes = false
+        for byte in bytes {
+            if byte == delimiter || byte == 0x22 || byte == 0x0A || byte == 0x0D {
+                needsQuotes = true
+                break
+            }
+        }
+        if !needsQuotes {
+            out.append(base, count: bytes.count)
+            return
+        }
+        out.append(0x22)
+        var chunkStart = 0
+        for i in 0..<bytes.count where bytes[i] == 0x22 {
+            out.append(base + chunkStart, count: i - chunkStart + 1)
+            out.append(0x22)
+            chunkStart = i + 1
+        }
+        if chunkStart < bytes.count {
+            out.append(base + chunkStart, count: bytes.count - chunkStart)
+        }
+        out.append(0x22)
     }
 
     /// Archive edges: `* → zip/tar.gz` handled here; extraction routes through
@@ -838,11 +1085,19 @@ public enum FileConversionService {
 
     private static func uniqueDestination(for sourceURL: URL, ext: String, in folder: URL, options: ConversionOptions) -> URL {
         let stem = renderNameTemplate(options.nameTemplate, source: sourceURL, ext: ext)
-        var index = 1
+        let firstName = ext.isEmpty ? stem : "\(stem).\(ext)"
+        let firstCandidate = folder.appendingPathComponent(firstName)
+        if FileManager.default.fileExists(atPath: firstCandidate.path) == false {
+            return firstCandidate
+        }
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)).map(Set.init)
+        var index = 2
         while true {
-            let suffix = index == 1 ? "" : " \(index)"
-            let candidate = folder.appendingPathComponent(ext.isEmpty ? "\(stem)\(suffix)" : "\(stem)\(suffix).\(ext)")
-            if FileManager.default.fileExists(atPath: candidate.path) == false { return candidate }
+            let name = ext.isEmpty ? "\(stem) \(index)" : "\(stem) \(index).\(ext)"
+            if existing?.contains(name) != true {
+                let candidate = folder.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: candidate.path) == false { return candidate }
+            }
             index += 1
         }
     }
@@ -854,18 +1109,26 @@ public enum FileConversionService {
         return formatter
     }()
 
+    private static let invalidFilenameBytes: Set<UInt8> = [
+        0x5C, 0x2F, 0x3A, 0x2A, 0x3F, 0x22, 0x3C, 0x3E, 0x7C,
+    ]
+
     /// Renders `options.nameTemplate` — tokens `{name}`, `{date}`, `{ext}`.
     /// An empty or nameless template falls back to the source basename.
     public static func renderNameTemplate(_ template: String?, source: URL, ext: String, now: Date = Date()) -> String {
         let original = source.deletingPathExtensionIfCompound().lastPathComponent
         guard let template, template.contains("{name}") else { return original }
-        let stamp = nameStampFormatter.string(from: now)
-        var rendered = template
-            .replacingOccurrences(of: "{name}", with: original)
-            .replacingOccurrences(of: "{date}", with: stamp)
-            .replacingOccurrences(of: "{ext}", with: ext)
-        rendered = rendered.replacingOccurrences(of: #"[\\/:*?"<>|]"#, with: "-", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var rendered = template.replacingOccurrences(of: "{name}", with: original)
+        if rendered.contains("{date}") {
+            rendered = rendered.replacingOccurrences(of: "{date}", with: nameStampFormatter.string(from: now))
+        }
+        if rendered.contains("{ext}") {
+            rendered = rendered.replacingOccurrences(of: "{ext}", with: ext)
+        }
+        if rendered.utf8.contains(where: { invalidFilenameBytes.contains($0) }) {
+            rendered = String(decoding: rendered.utf8.map { invalidFilenameBytes.contains($0) ? 0x2D : $0 }, as: UTF8.self)
+        }
+        rendered = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
         return rendered.isEmpty ? original : rendered
     }
 

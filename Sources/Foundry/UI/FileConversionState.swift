@@ -24,6 +24,12 @@ final class FileConversionState {
     private(set) var capabilities: [String: FileConversionCapability] = [:]
 
     private var conversionTask: Task<Void, Never>?
+    private var capabilityTask: Task<Void, Never>?
+    private var fileSizeTask: Task<Void, Never>?
+    private var sourcesGeneration = 0
+    private var outcomeIndexByURL: [URL: Int] = [:]
+    private(set) var cachedByteCounts: [URL: Int64] = [:]
+    private(set) var cachedFormattedSizes: [URL: String] = [:]
 
     /// Fired once ever when the first batch completes cleanly — lets the
     /// panel celebrate without FileConversionState owning motion.
@@ -34,7 +40,7 @@ final class FileConversionState {
     /// Result-row affordances — wired by the owning panel state.
     var onQuickLookOutput: ((URL) -> Void)?
     var onShareOutput: ((URL) -> Void)?
-    private let assess: @Sendable (FileConversionTarget, [String]) async -> CapabilityState
+    private let customAssess: (@Sendable (FileConversionTarget, [String]) async -> CapabilityState)?
     private let provision: @Sendable (SetupPlan, String) async throws -> Void
     private let convertOperation: @Sendable (URL, FileConversionTarget, URL, ConversionOptions) async -> Result<URL, Error>
     private let operations: OperationCoordinator
@@ -49,9 +55,7 @@ final class FileConversionState {
     }
 
     init(
-        assess: @escaping @Sendable (FileConversionTarget, [String]) async -> CapabilityState = { target, inputExts in
-            await FileConversionService.assess(target: target.outputExtension, forInputExts: inputExts)
-        },
+        assess: (@Sendable (FileConversionTarget, [String]) async -> CapabilityState)? = nil,
         provision: @escaping @Sendable (SetupPlan, String) async throws -> Void = { plan, fingerprint in
             let executor = ClosureProvisioningExecutor { command in
                 _ = try await ProcessRunner.run(path: command.executable, arguments: command.arguments)
@@ -64,8 +68,49 @@ final class FileConversionState {
         operations: OperationCoordinator = OperationCoordinator(),
         localState: LocalStateStore = .shared
     ) {
-        self.assess = assess; self.provision = provision; self.convertOperation = convert; self.operations = operations
+        self.customAssess = assess; self.provision = provision; self.convertOperation = convert; self.operations = operations
         self.localState = localState
+    }
+
+    func byteCount(for url: URL) -> Int64? {
+        cachedByteCounts[url]
+    }
+
+    func formattedFileSize(for url: URL) -> String? {
+        cachedFormattedSizes[url]
+    }
+
+    nonisolated static func readByteCount(of url: URL) -> Int64? {
+        url.fileResourceValues([.fileSizeKey])?.fileSize.map { Int64($0) }
+    }
+
+    nonisolated static func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func assessTarget(_ target: FileConversionTarget, inputExts: [String]) async -> CapabilityState {
+        let uniqueExts = Self.uniqueNormalizedExtensions(of: inputExts)
+        if let customAssess {
+            return await customAssess(target, uniqueExts)
+        }
+        return await FileConversionService.assess(target: target.outputExtension, forInputExts: uniqueExts)
+    }
+
+    private static func uniqueNormalizedExtensions(of urls: [URL]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for url in urls {
+            let ext = ConversionGraph.normalizedExtension(of: url)
+            if seen.insert(ext).inserted { result.append(ext) }
+        }
+        return result
+    }
+
+    private static func uniqueNormalizedExtensions(of exts: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for ext in exts where seen.insert(ext).inserted { result.append(ext) }
+        return result
     }
 
     var selectedTarget: FileConversionTarget? {
@@ -80,7 +125,12 @@ final class FileConversionState {
         if let operationID {
             _ = operations.update(id: operationID, phase: .cancelled, progress: progress, failure: OperationFailure(message: "Conversion cancelled"))
         }
+        sourcesGeneration += 1
         conversionGeneration = UUID()
+        capabilityTask?.cancel()
+        capabilityTask = nil
+        fileSizeTask?.cancel()
+        fileSizeTask = nil
         sourceURLs = []
         outputFolderURL = nil
         availableTargets = []
@@ -91,6 +141,9 @@ final class FileConversionState {
         outputURL = nil
         dependencySetup = nil
         capabilities = [:]
+        cachedByteCounts = [:]
+        cachedFormattedSizes = [:]
+        outcomeIndexByURL = [:]
         phase = .assessing; progress = nil; failure = nil; itemOutcomes = []; operationID = nil; lastRequest = nil
         conversionTask?.cancel()
         conversionTask = nil
@@ -139,7 +192,12 @@ final class FileConversionState {
 
     /// Clear the batch and results while keeping the pane open.
     func startOver() {
+        sourcesGeneration += 1
         conversionGeneration = UUID()
+        capabilityTask?.cancel()
+        capabilityTask = nil
+        fileSizeTask?.cancel()
+        fileSizeTask = nil
         conversionTask?.cancel()
         conversionTask = nil
         if let operationID {
@@ -156,6 +214,9 @@ final class FileConversionState {
         outputURL = nil
         dependencySetup = nil
         capabilities = [:]
+        cachedByteCounts = [:]
+        cachedFormattedSizes = [:]
+        outcomeIndexByURL = [:]
         phase = .assessing; progress = nil; failure = nil; itemOutcomes = []; operationID = nil; lastRequest = nil
     }
 
@@ -171,19 +232,37 @@ final class FileConversionState {
                 _ = operations.update(id: operationID, phase: .cancelled, progress: progress, failure: OperationFailure(message: "Conversion cancelled"))
             }
         }
+        sourcesGeneration += 1
+        let generation = sourcesGeneration
+        capabilityTask?.cancel()
+        capabilityTask = nil
+        fileSizeTask?.cancel()
+        fileSizeTask = nil
+
         var seen = Set<URL>()
+        seen.reserveCapacity(urls.count)
         sourceURLs = urls.filter { $0.isFileURL && seen.insert($0).inserted }
         if outputFolderURL == nil {
             outputFolderURL = sourceURLs.first.map { $0.deletingLastPathComponent() }
         }
-        availableTargets = commonTargets(for: sourceURLs)
+        let (targets, pendingIconURLs) = commonTargetsAndPendingIcons(for: sourceURLs)
+        availableTargets = targets
         selectedTargetID = sourceURLs.first
             .flatMap { FileConversionService.defaultTargetID(for: $0, in: availableTargets) }
         outputURLs = []
         outputURL = nil
         capabilities = [:]
+
+        // Prune cached sizes for removed URLs while keeping entries for retained URLs.
+        if cachedByteCounts.isEmpty == false {
+            let active = Set(sourceURLs)
+            cachedByteCounts = cachedByteCounts.filter { active.contains($0.key) }
+            cachedFormattedSizes = cachedFormattedSizes.filter { active.contains($0.key) }
+        }
+
         if sourceURLs.isEmpty {
             status = String(localized: "")
+            return
         } else if availableTargets.isEmpty {
             status = sourceURLs.count == 1
                 ? "No local converter available for this file yet"
@@ -191,7 +270,53 @@ final class FileConversionState {
         } else {
             status = String(localized: "")
         }
-        Task { await refreshCapabilities() }
+
+        capabilityTask = Task { [weak self] in
+            guard let self else { return }
+            if pendingIconURLs.isEmpty == false {
+                let allIconCandidates = await Task.detached(priority: .utility) {
+                    for url in pendingIconURLs {
+                        if Task.isCancelled { return true }
+                        if FileConversionService.isIconCandidate(for: url) == false {
+                            return false
+                        }
+                    }
+                    return true
+                }.value
+                guard Task.isCancelled == false, self.sourcesGeneration == generation else { return }
+                if allIconCandidates == false {
+                    self.availableTargets.removeAll { $0.category == .icon }
+                    if let selected = self.selectedTargetID,
+                       self.availableTargets.contains(where: { $0.id == selected }) == false {
+                        self.selectedTargetID = self.sourceURLs.first
+                            .flatMap { FileConversionService.defaultTargetID(for: $0, in: self.availableTargets) }
+                    }
+                }
+            }
+            await self.refreshCapabilities(generation: generation)
+        }
+
+        let missingSizeURLs = sourceURLs.filter { cachedByteCounts[$0] == nil }
+        if missingSizeURLs.isEmpty == false {
+            fileSizeTask = Task { [weak self] in
+                let loaded = await Task.detached(priority: .utility) { () -> [(URL, Int64, String)] in
+                    var items: [(URL, Int64, String)] = []
+                    items.reserveCapacity(missingSizeURLs.count)
+                    for url in missingSizeURLs {
+                        if Task.isCancelled { return items }
+                        if let bytes = FileConversionState.readByteCount(of: url) {
+                            items.append((url, bytes, FileConversionState.formatBytes(bytes)))
+                        }
+                    }
+                    return items
+                }.value
+                guard let self, Task.isCancelled == false, self.sourcesGeneration == generation else { return }
+                for (url, bytes, formatted) in loaded {
+                    self.cachedByteCounts[url] = bytes
+                    self.cachedFormattedSizes[url] = formatted
+                }
+            }
+        }
     }
 
     var statusLevel: InlineNotice.Level {
@@ -229,8 +354,8 @@ final class FileConversionState {
                   conversionGeneration == generation,
                   sourceURLs == sources,
                   sources.isEmpty == false else { return }
-            guard case .ready = await assess(setup.target,
-                sourceURLs.map { ConversionGraph.normalizedExtension(of: $0) }) else { throw FileConversionError.unavailable(
+            guard case .ready = await assessTarget(setup.target,
+                inputExts: sourceURLs.map { ConversionGraph.normalizedExtension(of: $0) }) else { throw FileConversionError.unavailable(
                     "The installed converter is not ready yet") }
             guard Task.isCancelled == false,
                   conversionGeneration == generation,
@@ -268,9 +393,31 @@ final class FileConversionState {
     }
 
     func refreshCapabilities() async {
-        let inputExts = sourceURLs.map { ConversionGraph.normalizedExtension(of: $0) }
+        capabilityTask?.cancel()
+        capabilityTask = nil
+        await refreshCapabilities(generation: sourcesGeneration)
+    }
+
+    private func refreshCapabilities(generation: Int) async {
+        let targets = availableTargets
+        let inputExts = Self.uniqueNormalizedExtensions(of: sourceURLs)
         var refreshed: [String: FileConversionCapability] = [:]
-        for target in availableTargets { refreshed[target.id] = FileConversionCapability(state: await assess(target, inputExts)) }
+        refreshed.reserveCapacity(targets.count)
+        if let customAssess {
+            for target in targets {
+                if Task.isCancelled || sourcesGeneration != generation { return }
+                refreshed[target.id] = FileConversionCapability(state: await customAssess(target, inputExts))
+            }
+        } else {
+            let states = await FileConversionService.assess(targets: targets, forInputExts: inputExts)
+            if Task.isCancelled || sourcesGeneration != generation { return }
+            for target in targets {
+                if let state = states[target.id] {
+                    refreshed[target.id] = FileConversionCapability(state: state)
+                }
+            }
+        }
+        guard Task.isCancelled == false, sourcesGeneration == generation else { return }
         capabilities = refreshed
     }
 
@@ -294,6 +441,11 @@ final class FileConversionState {
         lastRequest = (sourceURLs, target, outputFolderURL)
         let preserved = Dictionary(uniqueKeysWithValues: preservingCompleted.map { ($0.sourceURL, $0) })
         itemOutcomes = sourceURLs.map { preserved[$0] ?? FileConversionItemOutcome(sourceURL: $0, state: .pending, outputURL: nil, failure: nil) }
+        rebuildOutcomeIndex()
+        let workSources = sourceURLs.filter { url in
+            guard let index = outcomeIndexByURL[url], itemOutcomes.indices.contains(index) else { return true }
+            return itemOutcomes[index].state != .completed
+        }
         failure = nil
         let operationID = existingID ?? operations.start(retryDescriptor: RetryDescriptor(maxAttempts: 3))
         self.operationID = operationID
@@ -312,10 +464,6 @@ final class FileConversionState {
             : "Preparing \(total) files…"
 
         conversionTask = Task { [weak self] in
-            let workSources = sourceURLs.filter { url in
-                self?.itemOutcomes.first(where: { $0.sourceURL == url })?.state != .completed
-            }
-
             // Merge path: several pdfs/images sharing the pdf target produce
             // one combined document instead of per-file outputs.
             if FileConversionService.shouldMergeForPDFTarget(sources: workSources, target: target) {
@@ -327,8 +475,14 @@ final class FileConversionState {
                     for: workSources[0], ext: "pdf", in: outputFolderURL, options: snapshot)
                 do {
                     try await FileConversionService.mergeToPDF(sources: workSources, into: destination, options: snapshot)
+                    let outputBytes = FileConversionState.readByteCount(of: destination)
+                    let outputFormatted = outputBytes.map(FileConversionState.formatBytes)
                     await MainActor.run { [weak self] in
                         guard let self else { return }
+                        if let outputBytes {
+                            self.cachedByteCounts[destination] = outputBytes
+                            self.cachedFormattedSizes[destination] = outputFormatted
+                        }
                         for sourceURL in workSources {
                             self.setOutcome(sourceURL, state: .completed, outputURL: destination, failure: nil)
                         }
@@ -406,7 +560,15 @@ final class FileConversionState {
         operationID: UUID) async -> Bool {
         switch result {
         case let .success(outputURL):
-            await MainActor.run { self.setOutcome(sourceURL, state: .completed, outputURL: outputURL, failure: nil) }
+            let outputBytes = FileConversionState.readByteCount(of: outputURL)
+            let outputFormatted = outputBytes.map(FileConversionState.formatBytes)
+            await MainActor.run {
+                if let outputBytes {
+                    self.cachedByteCounts[outputURL] = outputBytes
+                    self.cachedFormattedSizes[outputURL] = outputFormatted
+                }
+                self.setOutcome(sourceURL, state: .completed, outputURL: outputURL, failure: nil)
+            }
             return true
         case let .failure(error):
             if error is CancellationError || isCancellation(error) {
@@ -480,7 +642,15 @@ final class FileConversionState {
     /// item outcomes into phase/status/operation updates.
     private func finishConversion(generation: UUID, operationID: UUID, total: Int) {
         guard self.conversionGeneration == generation, self.operationID == operationID, self.isConverting else { return }
-        let outputs = Array(NSOrderedSet(array: self.itemOutcomes.compactMap(\.outputURL))) as? [URL] ?? self.itemOutcomes.compactMap(\.outputURL)
+        var seenOutputs = Set<URL>()
+        seenOutputs.reserveCapacity(self.itemOutcomes.count)
+        var outputs: [URL] = []
+        outputs.reserveCapacity(self.itemOutcomes.count)
+        for outcome in self.itemOutcomes {
+            if let url = outcome.outputURL, seenOutputs.insert(url).inserted {
+                outputs.append(url)
+            }
+        }
         let failures = self.itemOutcomes.compactMap { outcome -> String? in
             guard outcome.state == .failed else { return nil }
             return total == 1 ? outcome.failure?.message : "\(outcome.sourceURL.lastPathComponent): \(outcome.failure?.message ?? "Conversion failed")"
@@ -515,7 +685,7 @@ final class FileConversionState {
         guard failed.isEmpty == false else { return }
         Task { [weak self] in
             guard let self else { return }
-            switch await self.assess(request.target, request.sources.map { ConversionGraph.normalizedExtension(of: $0) }) {
+            switch await self.assessTarget(request.target, inputExts: request.sources.map { ConversionGraph.normalizedExtension(of: $0) }) {
             case .ready:
                 break
             case let .setupRequired(plan):
@@ -531,8 +701,15 @@ final class FileConversionState {
         }
     }
 
+    private func rebuildOutcomeIndex() {
+        outcomeIndexByURL = Dictionary(minimumCapacity: itemOutcomes.count)
+        for (index, outcome) in itemOutcomes.enumerated() {
+            outcomeIndexByURL[outcome.sourceURL] = index
+        }
+    }
+
     private func setOutcome(_ sourceURL: URL, state: FileConversionItemState, outputURL: URL?, failure: OperationFailure?) {
-        guard let index = itemOutcomes.firstIndex(where: { $0.sourceURL == sourceURL }) else { return }
+        guard let index = outcomeIndexByURL[sourceURL], itemOutcomes.indices.contains(index) else { return }
         itemOutcomes[index] = FileConversionItemOutcome(sourceURL: sourceURL, state: state, outputURL: outputURL, failure: failure)
     }
 
@@ -545,8 +722,10 @@ final class FileConversionState {
     private func cancelRemaining(_ urls: [URL], generation: UUID? = nil, operationID: UUID? = nil) {
         if let generation, self.conversionGeneration != generation { return }
         if let operationID, self.operationID != operationID { return }
-        for url in urls where itemOutcomes.first(where: { $0.sourceURL == url })?.state != .completed {
-            setOutcome(url, state: .cancelled, outputURL: nil, failure: OperationFailure(message: "Cancelled"))
+        for url in urls {
+            guard let index = outcomeIndexByURL[url], itemOutcomes.indices.contains(index),
+                  itemOutcomes[index].state != .completed else { continue }
+            itemOutcomes[index] = FileConversionItemOutcome(sourceURL: url, state: .cancelled, outputURL: nil, failure: OperationFailure(message: "Cancelled"))
         }
         let completed = itemOutcomes.filter { $0.state == .completed }.count
         outputURLs = itemOutcomes.compactMap(\.outputURL)
@@ -585,17 +764,32 @@ final class FileConversionState {
     /// Shared output formats across all sources. Compared by output extension
     /// only — each file re-resolves its own route at convert time, so a mixed
     /// batch (jpg + docx → PDF) shares one target with different routes.
-    private func commonTargets(for urls: [URL]) -> [FileConversionTarget] {
-        guard let firstURL = urls.first else { return [] }
-        let firstTargets = FileConversionService.availableTargets(for: firstURL)
-        guard urls.count > 1 else { return firstTargets }
-
-        let remainingExts = urls.dropFirst().map {
-            Set(FileConversionService.availableTargets(for: $0).map(\.outputExtension))
+    private func commonTargetsAndPendingIcons(for urls: [URL]) -> ([FileConversionTarget], [URL]) {
+        guard urls.isEmpty == false else { return ([], []) }
+        let uniqueExts = Self.uniqueNormalizedExtensions(of: urls)
+        var targets = FileConversionService.baseTargets(forExtension: uniqueExts[0])
+        if uniqueExts.count > 1 {
+            for ext in uniqueExts.dropFirst() {
+                let allowed = Set(FileConversionService.baseTargets(forExtension: ext).map(\.outputExtension))
+                targets.removeAll { allowed.contains($0.outputExtension) == false }
+                if targets.isEmpty { return ([], []) }
+            }
         }
-        return firstTargets.filter { target in
-            remainingExts.allSatisfy { $0.contains(target.outputExtension) }
+        guard targets.contains(where: { $0.category == .icon }) else {
+            return (targets, [])
         }
+        if urls.count <= 8 {
+            for url in urls where FileConversionService.isIconCandidate(for: url) == false {
+                targets.removeAll { $0.category == .icon }
+                break
+            }
+            return (targets, [])
+        }
+        if FileConversionService.isIconCandidate(for: urls[0]) == false {
+            targets.removeAll { $0.category == .icon }
+            return (targets, [])
+        }
+        return (targets, Array(urls.dropFirst()))
     }
 }
 

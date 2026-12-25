@@ -125,6 +125,27 @@ final class ArtifactStoreTests: XCTestCase {
         XCTAssertNoThrow(try store.stage(for: directory.appendingPathComponent("scan.png")))
     }
 
+    func testConcurrentStageAndCommitAcrossDistinctDestinations() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await withThrowingTaskGroup(of: URL.self) { group in
+            for i in 0..<20 {
+                let destination = directory.appendingPathComponent("item-\(i).txt")
+                group.addTask {
+                    let store = ArtifactStore()
+                    let staged = try store.stage(for: destination)
+                    try Data("payload-\(i)".utf8).write(to: staged.url)
+                    return try store.commit(staged)
+                }
+            }
+            var committed: [URL] = []
+            for try await url in group { committed.append(url) }
+            XCTAssertEqual(committed.count, 20)
+        }
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertEqual(files.count, 20)
+    }
+
     private func temporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-artifact-").appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
