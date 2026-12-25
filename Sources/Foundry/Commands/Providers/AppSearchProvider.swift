@@ -121,11 +121,11 @@ final class AppSearchProvider: CommandProvider, Sendable {
         for root in roots where FileManager.default.fileExists(atPath: root.path) {
             guard let enumerator = FileManager.default.enumerator(
                 at: root,
-                includingPropertiesForKeys: [.isApplicationKey, .isDirectoryKey],
+                includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
-            for case let url as URL in enumerator {
+            while let url = autoreleasepool(invoking: { enumerator.nextObject() as? URL }) {
                 guard url.pathExtension == "app" else { continue }
                 enumerator.skipDescendants()
 
@@ -165,6 +165,7 @@ private final class InstalledAppCache: Sendable {
         var refreshTask: Task<[InstalledApp], Never>?
         var refreshGeneration = 0
         var nextRefresh = Date.distantPast
+        var nextSignatureCheck = Date.distantPast
         /// Live index pushed changes after the last reload began — the next read waits for a reload.
         var invalidated = false
         var updateGeneration = 0
@@ -176,12 +177,14 @@ private final class InstalledAppCache: Sendable {
     private let diagnostics: DiagnosticsService
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let refreshInterval: TimeInterval = 30
+    private let signatureCheckInterval: TimeInterval
 
     init(roots: [URL], extraApps: [URL], index: (any AppIndexing)?, diagnostics: DiagnosticsService) {
         self.roots = roots
         self.extraApps = extraApps
         self.index = index
         self.diagnostics = diagnostics
+        self.signatureCheckInterval = index == nil ? 0 : 1.0
         index?.onUpdate = { [weak self] in
             self?.state.withLock {
                 $0.nextRefresh = .distantPast
@@ -194,14 +197,25 @@ private final class InstalledAppCache: Sendable {
 
     func current() async -> [InstalledApp] {
         index?.start()
-        let signature = rootSignatures()
         let now = Date()
 
-        let (cached, stale): ([InstalledApp]?, Bool) = state.withLock { state in
-            guard state.hasLoaded, signature == state.rootSignature else { return (nil, false) }
-            return (state.apps, now >= state.nextRefresh || state.invalidated)
+        let (cached, stale, needsSignatureCheck): ([InstalledApp]?, Bool, Bool) = state.withLock { state in
+            guard state.hasLoaded else { return (nil, false, false) }
+            let isStale = now >= state.nextRefresh || state.invalidated
+            let shouldCheckSignature = signatureCheckInterval <= 0 || now >= state.nextSignatureCheck
+            return (state.apps, isStale, shouldCheckSignature)
         }
         if let cached {
+            if needsSignatureCheck {
+                let signature = rootSignatures()
+                let signatureMatches = state.withLock { state -> Bool in
+                    state.nextSignatureCheck = now.addingTimeInterval(signatureCheckInterval)
+                    return signature == state.rootSignature
+                }
+                if signatureMatches == false {
+                    return await finishRefresh(loadTask().value)
+                }
+            }
             if stale {
                 let task = loadTask()
                 // Index-driven invalidation awaits the reload; the periodic
@@ -236,14 +250,17 @@ private final class InstalledAppCache: Sendable {
 
     @discardableResult
     private func finishRefresh(_ discovered: [InstalledApp]) -> [InstalledApp] {
-        state.withLock { state in
+        let signature = rootSignatures()
+        let now = Date()
+        return state.withLock { state in
             if discovered.isEmpty == false || state.apps.isEmpty {
                 state.apps = discovered
             }
-            state.rootSignature = rootSignatures()
+            state.rootSignature = signature
             state.hasLoaded = true
             state.invalidated = state.refreshGeneration != state.updateGeneration
-            state.nextRefresh = Date().addingTimeInterval(refreshInterval)
+            state.nextRefresh = now.addingTimeInterval(refreshInterval)
+            state.nextSignatureCheck = now.addingTimeInterval(signatureCheckInterval)
             state.refreshTask = nil
             return state.apps
         }
@@ -251,14 +268,19 @@ private final class InstalledAppCache: Sendable {
 
     private func rootSignatures() -> [AppRootSignature] {
         roots.map { root in
-            let attributes = FileManager.default.attributesIfPresent(atPath: root.path)
-            return AppRootSignature(modificationDate: attributes?[.modificationDate] as? Date)
+            var info = stat()
+            guard stat(root.path, &info) == 0 else {
+                return AppRootSignature(exists: false, mtimeSec: 0, mtimeNsec: 0)
+            }
+            return AppRootSignature(exists: true, mtimeSec: info.st_mtimespec.tv_sec, mtimeNsec: info.st_mtimespec.tv_nsec)
         }
     }
 }
 
 private struct AppRootSignature: Equatable {
-    let modificationDate: Date?
+    let exists: Bool
+    let mtimeSec: Int
+    let mtimeNsec: Int
 }
 
 private struct InstalledApp: Sendable {
@@ -281,21 +303,36 @@ private struct InstalledApp: Sendable {
     }
 
     init?(url: URL) {
-        guard let bundle = Bundle(url: url) else { return nil }
+        let metadata: (displayName: String?, bundleName: String?, bundleIdentifier: String)? = autoreleasepool {
+            let plistURL = url.appendingPathComponent("Contents/Info.plist")
+            if let data = try? Data(contentsOf: plistURL),
+               let info = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                return (
+                    info["CFBundleDisplayName"] as? String,
+                    info["CFBundleName"] as? String,
+                    info["CFBundleIdentifier"] as? String ?? ""
+                )
+            }
+            guard let bundle = Bundle(url: url) else { return nil }
+            let info = bundle.infoDictionary ?? [:]
+            return (
+                info["CFBundleDisplayName"] as? String,
+                info["CFBundleName"] as? String,
+                bundle.bundleIdentifier ?? ""
+            )
+        }
+        guard let metadata else { return nil }
 
-        let info = bundle.infoDictionary ?? [:]
-        let displayName = info["CFBundleDisplayName"] as? String
-        let bundleName = info["CFBundleName"] as? String
         let fileName = url.deletingPathExtension().lastPathComponent
-        let resolvedName = displayName ?? bundleName ?? fileName
+        let resolvedName = metadata.displayName ?? metadata.bundleName ?? fileName
 
         self.name = resolvedName
-        self.bundleIdentifier = bundle.bundleIdentifier ?? ""
+        self.bundleIdentifier = metadata.bundleIdentifier
         self.path = url
         self.normalizedName = SearchScoring.normalize(resolvedName)
         self.normalizedSearchCandidates = [
             resolvedName,
-            bundle.bundleIdentifier ?? "",
+            metadata.bundleIdentifier,
             fileName
         ]
         .map(SearchScoring.normalize)

@@ -16,10 +16,11 @@ struct FileSearchSettingsPane: View {
 
             SettingsSectionLabel(title: "Search folders", value: "\(config.folders.count)")
             SettingsGroup {
+                let lastFolder = config.folders.last
                 ForEach(config.folders, id: \.self) { folder in
                     HStack(spacing: 10) {
                         SettingsLabel(
-                            title: LocalizedStringResource(stringLiteral: FileManager.default.displayName(atPath: (folder as NSString).expandingTildeInPath)),
+                            title: LocalizedStringResource(stringLiteral: AppDisplayNameCache.folderDisplayName(for: folder)),
                             subtitle: LocalizedStringResource(stringLiteral: folder))
                         Spacer()
                         SettingsIconButton(symbol: "minus",
@@ -30,7 +31,7 @@ struct FileSearchSettingsPane: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 12)
-                    if folder != config.folders.last { SettingsDivider() }
+                    if folder != lastFolder { SettingsDivider() }
                 }
             }
             HStack(spacing: 8) {

@@ -275,82 +275,126 @@ public enum ConversionGraph {
         return edges
     }
 
+    private struct IndexedEdge: Sendable {
+        let edge: ConversionEdge
+        let requiresMediaOrigin: Bool
+    }
+
+    /// Junk-route guard: audio and subtitle outputs are only meaningful when
+    /// the chain started from media (prevents png→gif→mov→mp3 empty streams).
+    private static let mediaOnlyOutputs: Set<String> = audioExts.union(subtitleExts)
+
+    private static let wildcardEdges: [IndexedEdge] = edges
+        .filter { $0.input == "*" }
+        .map { IndexedEdge(edge: $0, requiresMediaOrigin: mediaOnlyOutputs.contains($0.output)) }
+
+    private static let edgesBySource: [String: [IndexedEdge]] = {
+        var sources = Set<String>()
+        for edge in edges where edge.input != "*" {
+            sources.insert(edge.input)
+        }
+        var grouped: [String: [IndexedEdge]] = Dictionary(minimumCapacity: sources.count)
+        for source in sources {
+            grouped[source] = edges.compactMap { edge in
+                guard (edge.input == source || edge.input == "*") && edge.output != source else { return nil }
+                return IndexedEdge(edge: edge, requiresMediaOrigin: mediaOnlyOutputs.contains(edge.output))
+            }
+        }
+        return grouped
+    }()
+
+    private static func outgoingEdges(from ext: String) -> [IndexedEdge] {
+        edgesBySource[ext] ?? wildcardEdges
+    }
+
     // MARK: Routing
 
     /// Best route (≤3 hops) from `input` ext to `output` ext, or nil.
     /// Ranking: fewest hops, then fewest external engines, then graph order.
     public static func route(from input: String, to output: String) -> ConversionRoute? {
         guard input != output else { return nil }
+        let originIsMedia = mediaOrigins.contains(input)
+
         // Single-hop fast path — pick the best direct edge.
-        let direct = edges.filter { ($0.input == input || $0.input == "*") && $0.output == output }
-            .filter { edgeAllowed(origin: input, edge: $0) }
-            .sorted(by: edgePreference)
-        if let best = direct.first { return ConversionRoute(edges: [best]) }
+        var bestDirect: ConversionEdge?
+        for entry in outgoingEdges(from: input) where entry.edge.output == output {
+            if entry.requiresMediaOrigin && originIsMedia == false { continue }
+            if let current = bestDirect {
+                if edgePreference(entry.edge, current) { bestDirect = entry.edge }
+            } else {
+                bestDirect = entry.edge
+            }
+        }
+        if let bestDirect { return ConversionRoute(edges: [bestDirect]) }
 
         // BFS up to 3 hops.
         var visited: Set<String> = [input]
         var frontier: [(ext: String, route: ConversionRoute)] = [
             (input, ConversionRoute(edges: []))
         ]
-        var candidates: [ConversionRoute] = []
-        for _ in 0..<3 where !frontier.isEmpty {
+        var bestCandidate: ConversionRoute?
+        for hop in 0..<3 where frontier.isEmpty == false {
             var next: [(String, ConversionRoute)] = []
+            let canExpand = hop < 2
             for (ext, route) in frontier {
-                for edge in edges where (edge.input == ext || edge.input == "*") && edge.output != ext {
-                    guard edgeAllowed(origin: input, edge: edge) else { continue }
-                    let newRoute = ConversionRoute(edges: route.edges + [edge])
+                for entry in outgoingEdges(from: ext) {
+                    if entry.requiresMediaOrigin && originIsMedia == false { continue }
+                    let edge = entry.edge
                     if edge.output == output {
-                        candidates.append(newRoute)
+                        let newRoute = ConversionRoute(edges: route.edges + [edge])
+                        if let current = bestCandidate {
+                            if routePreference(newRoute, current) { bestCandidate = newRoute }
+                        } else {
+                            bestCandidate = newRoute
+                        }
                         continue
                     }
-                    guard visited.insert(edge.output).inserted else { continue }
-                    next.append((edge.output, newRoute))
+                    guard canExpand, visited.insert(edge.output).inserted else { continue }
+                    next.append((edge.output, ConversionRoute(edges: route.edges + [edge])))
                 }
             }
-            if candidates.isEmpty == false { break }
+            if bestCandidate != nil { break }
             frontier = next
         }
-        return candidates.sorted(by: routePreference).first
+        return bestCandidate
     }
 
     /// All reachable output extensions from `input`, each with its best route.
     public static func routes(from input: String) -> [String: ConversionRoute] {
+        let originIsMedia = mediaOrigins.contains(input)
         var best: [String: ConversionRoute] = [:]
-        var visited: Set<String> = [input]
-        var frontier: [(ext: String, route: ConversionRoute)] = [
-            (input, ConversionRoute(edges: []))
+        var frontier: [(ext: String, route: ConversionRoute, externalCount: Int)] = [
+            (input, ConversionRoute(edges: []), 0)
         ]
-        for _ in 0..<3 where !frontier.isEmpty {
-            var next: [(String, ConversionRoute)] = []
-            for (ext, route) in frontier {
-                for edge in edges where (edge.input == ext || edge.input == "*") && edge.output != ext && edge.output != input {
-                    guard edgeAllowed(origin: input, edge: edge) else { continue }
-                    let newRoute = ConversionRoute(edges: route.edges + [edge])
+        for hop in 0..<3 where frontier.isEmpty == false {
+            var next: [(String, ConversionRoute, Int)] = []
+            let nextHopCount = hop + 1
+            let canExpand = hop < 2
+            for (ext, route, externalCount) in frontier {
+                for entry in outgoingEdges(from: ext) {
+                    if entry.requiresMediaOrigin && originIsMedia == false { continue }
+                    let edge = entry.edge
+                    guard edge.output != input else { continue }
+                    let nextExternalCount = externalCount + (edge.engine.isNative ? 0 : 1)
                     if let existing = best[edge.output] {
+                        if existing.hopCount < nextHopCount { continue }
+                        if existing.hopCount == nextHopCount && existing.externalEngineCount < nextExternalCount { continue }
+                        let newRoute = ConversionRoute(edges: route.edges + [edge])
                         if routePreference(newRoute, existing) {
                             best[edge.output] = newRoute
                         }
                     } else {
+                        let newRoute = ConversionRoute(edges: route.edges + [edge])
                         best[edge.output] = newRoute
-                    }
-                    if visited.insert(edge.output).inserted {
-                        next.append((edge.output, newRoute))
+                        if canExpand {
+                            next.append((edge.output, newRoute, nextExternalCount))
+                        }
                     }
                 }
             }
             frontier = next
         }
         return best
-    }
-
-    /// Junk-route guard: audio outputs are only meaningful when the chain
-    /// *started* from media. Without this, paths like png→gif→mov→mp3 would
-    /// offer "convert this image to audio" (an empty stream).
-    private static func edgeAllowed(origin: String, edge: ConversionEdge) -> Bool {
-        if audioExts.contains(edge.output) || subtitleExts.contains(edge.output) {
-            return mediaOrigins.contains(origin)
-        }
-        return true
     }
 
     private static let mediaOrigins: Set<String> = audioExts.union(videoExts).union(subtitleExts)

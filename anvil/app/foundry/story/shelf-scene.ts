@@ -14,6 +14,55 @@ import { createShelfTiles, phase, heroLift, introProgress, writePeelExitPose, wr
 
 const yieldToMain = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+export type SceneDatasetKey = "progress" | "drawCalls" | "triangles" | "frames" | "tiles";
+
+export function createDatasetWriter(dataset: Partial<Record<SceneDatasetKey, string>>) {
+  const cache: Partial<Record<SceneDatasetKey, string>> = {};
+  return (key: SceneDatasetKey, value: string) => {
+    if (cache[key] === value) return false;
+    cache[key] = value;
+    dataset[key] = value;
+    return true;
+  };
+}
+
+export function activeInstanceLimit(
+  progress: number,
+  departure: number,
+  inventoryLength: number,
+  toolSelectionLength: number,
+  toolPreviousLength: number,
+  toolTransition: number,
+  memoryLength: number,
+  downloadLength: number,
+  figureLength: number,
+): number {
+  if (progress <= toolsEnter) {
+    return departure > 0 ? Math.max(inventoryLength, figureLength) : inventoryLength;
+  }
+  if (progress <= memoryStart) {
+    const linear = phase(progress, toolsEnter, toolsEnter + .16);
+    if (linear < 1 && 1 - phase(linear, 0, .35) > 0) {
+      return Math.max(inventoryLength, toolSelectionLength, toolPreviousLength);
+    }
+    const maxTool = toolTransition < 1 ? Math.max(toolSelectionLength, toolPreviousLength) : toolSelectionLength;
+    return departure > 0 ? Math.max(maxTool, figureLength) : maxTool;
+  }
+  if (progress <= downloadStart) {
+    const settle = phase(progress, memoryStart, memorySettled);
+    if (1 - phase(settle, 0, .35) > 0) {
+      const maxTool = toolTransition < 1 ? Math.max(toolSelectionLength, toolPreviousLength) : toolSelectionLength;
+      return Math.max(memoryLength, maxTool, departure > 0 ? figureLength : 0);
+    }
+    return departure > 0 ? Math.max(memoryLength, figureLength) : memoryLength;
+  }
+  const settle = phase(progress, downloadStart, downloadStart + .2);
+  if (settle < 1) {
+    return Math.max(memoryLength, downloadLength, departure > 0 ? figureLength : 0);
+  }
+  return downloadLength;
+}
+
 export async function createShelfScene(canvas: HTMLCanvasElement, tiles: Tile[]) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "low-power" });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -51,8 +100,11 @@ export async function createShelfScene(canvas: HTMLCanvasElement, tiles: Tile[])
     const position = geometry.getAttribute("position");
     const colors = new Float32Array(position.count * 3);
     for (let i = 0; i < position.count; i++) {
-      const color = position.getZ(i) > -0.5 ? face : side;
-      colors.set([color.r, color.g, color.b], i * 3);
+      const current = position.getZ(i) > -0.5 ? face : side;
+      const offset = i * 3;
+      colors[offset] = current.r;
+      colors[offset + 1] = current.g;
+      colors[offset + 2] = current.b;
     }
     geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
   };
@@ -115,6 +167,7 @@ export async function createShelfScene(canvas: HTMLCanvasElement, tiles: Tile[])
   let path = createFlightPath({ paletteX: 966, paletteY: 572 }, tiles);
   let layout: ShelfLayout;
   let draws = 0;
+  const writeDataset = createDatasetWriter(canvas.dataset);
   let toolPoints: ReturnType<typeof toolTargets>[];
   let memoryPoints: ReturnType<typeof memoryTargets>;
   let closingPoints: ReturnType<typeof downloadPoints>;
@@ -145,14 +198,31 @@ export async function createShelfScene(canvas: HTMLCanvasElement, tiles: Tile[])
       const intro = introProgress(progress);
       const scale = layout.wordmark.width / 1672;
       const lift = heroLift(progress, layout.height);
-      for (let index = 0; index < capacity; index++) {
+      const currentToolPoints = toolPoints[toolSelection];
+      const previousToolPoints = toolPoints[toolPrevious];
+      const limit = Math.min(
+        capacity,
+        activeInstanceLimit(
+          progress,
+          departure,
+          inventory.length,
+          currentToolPoints.length,
+          previousToolPoints.length,
+          toolTransition,
+          memoryPoints.length,
+          closingPoints.length,
+          figurePoints.length,
+        ),
+      );
+      let activeCount = 0;
+      for (let index = 0; index < limit; index++) {
         const original = index < inventory.length;
         const sourceIndex = index % inventory.length;
         const entry = inventory[sourceIndex];
         writeShelfPose(pose, entry, tilePose(entry.tile, intro, path), Math.min(progress, ribbonIndices[sourceIndex] >= 0 ? .875 : 1), layout);
         writeClipboardTilePose(pose, ribbonIndices[sourceIndex], Math.min(progress, toolsEnter), layout, clipboardBelt);
         if (!original) pose.sx = pose.sy = 0;
-        writeToolsTilePose(pose, index, Math.min(progress, memoryStart), layout, toolSelection, toolReveal, toolPoints[toolSelection], toolPoints[toolPrevious], toolTransition);
+        writeToolsTilePose(pose, index, Math.min(progress, memoryStart), layout, toolSelection, toolReveal, currentToolPoints, previousToolPoints, toolTransition);
         writeMemoryTilePose(pose, index, Math.min(progress, downloadStart), memoryPoints);
         if (departure > 0) {
           const target = figurePoints[index];
@@ -169,19 +239,28 @@ export async function createShelfScene(canvas: HTMLCanvasElement, tiles: Tile[])
           }
         }
         writeDownloadTilePose(pose, index, progress, layout, closingPoints);
+        if (pose.sx <= 1e-5 || pose.sy <= 1e-5) continue;
         object.position.set(pose.x, -pose.y, pose.z);
         object.rotation.set(pose.rx, pose.ry, -pose.rz);
         object.scale.set(pose.sx, pose.sy, Math.min(pose.sx, pose.sy));
         object.updateMatrix();
-        instances.setMatrixAt(index, object.matrix);
+        instances.setMatrixAt(activeCount, object.matrix);
         face.copy(sourceColors[sourceIndex]).lerp(colors[sourceIndex], pose.color);
         if (progress > toolsEnter) face.lerp(toolFace.copy(chalk).lerp(orange, pose.color), phase(progress, toolsEnter, toolsEnter + .16));
         if (progress > memoryStart) face.lerp(memoryPoints[index]?.accent ? orange : chalk, phase(progress, memoryStart, memorySettled));
         if (progress > downloadStart) face.lerp(chalk, phase(progress, downloadStart, downloadStart + .2));
-        faceColors.setXYZ(index, face.r, face.g, face.b);
+        faceColors.setXYZ(activeCount, face.r, face.g, face.b);
+        activeCount++;
       }
-      instances.instanceMatrix.needsUpdate = true;
-      faceColors.needsUpdate = true;
+      instances.count = activeCount;
+      if (activeCount > 0) {
+        instances.instanceMatrix.clearUpdateRanges();
+        instances.instanceMatrix.addUpdateRange(0, activeCount * 16);
+        instances.instanceMatrix.needsUpdate = true;
+        faceColors.clearUpdateRanges();
+        faceColors.addUpdateRange(0, activeCount * 3);
+        faceColors.needsUpdate = true;
+      }
       partials.position.set(layout.wordmark.x, -layout.wordmark.y + lift, 0);
       partials.scale.setScalar(scale);
       partials.visible = progress < 0.44;
@@ -194,11 +273,11 @@ export async function createShelfScene(canvas: HTMLCanvasElement, tiles: Tile[])
         mesh.scale.set(pose.sx * 24 / tile.width, pose.sy * 24 / tile.height, Math.min(pose.sx, pose.sy));
       }
       renderer.render(scene, camera);
-      canvas.dataset.progress = progress.toFixed(4);
-      canvas.dataset.drawCalls = String(renderer.info.render.calls);
-      canvas.dataset.triangles = String(renderer.info.render.triangles);
-      canvas.dataset.frames = String(++draws);
-      canvas.dataset.tiles = String(capacity);
+      writeDataset("progress", progress.toFixed(4));
+      writeDataset("drawCalls", String(renderer.info.render.calls));
+      writeDataset("triangles", String(renderer.info.render.triangles));
+      writeDataset("frames", String(++draws));
+      writeDataset("tiles", String(activeCount));
     },
     dispose() {
       geometries.forEach((geometry) => geometry.dispose());

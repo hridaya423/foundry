@@ -147,7 +147,29 @@ extension CalculatorProvider {
     ]
 
     private static func unitKey(_ text: String) -> String {
-        text.lowercased()
+        var str = text
+        let ascii: String? = str.withUTF8 { buf -> String? in
+            var start = 0
+            var end = buf.count
+            while start < end && buf[start] == 0x20 { start += 1 }
+            while end > start && buf[end - 1] == 0x20 { end -= 1 }
+            var needsCopy = (start > 0 || end < buf.count)
+            for i in start..<end {
+                let b = buf[i]
+                if b >= 0x80 { return nil }
+                if b >= 0x41 && b <= 0x5A { needsCopy = true }
+            }
+            if needsCopy == false { return text }
+            var out: [UInt8] = []
+            out.reserveCapacity(end - start)
+            for i in start..<end {
+                let b = buf[i]
+                out.append((b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b)
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+        if let ascii { return ascii }
+        return text.lowercased()
             .replacingOccurrences(of: "°", with: "")
             .replacingOccurrences(of: "²", with: "2")
             .replacingOccurrences(of: "³", with: "3")
@@ -164,13 +186,13 @@ extension CalculatorProvider {
     private static let unitQuery = try! NSRegularExpression(pattern: "^(" + numberPattern + #")\s*(\D.*)$"#)
     private static let unitPart = try! NSRegularExpression(pattern: "(" + numberPattern + #")\s*([^\d\s][^\d]*?)\s*(?=[-+]?\d|$)"#)
     private static let unitSeparator = try! NSRegularExpression(pattern: #"\s(?:to|in|into|as)(?=\s)"#)
-    private static let unitMarks: [(pattern: String, replacement: String)] = [
-        (#"(\d)\s*['′]\s*(\d+(?:\.\d+)?)\s*(?:"|″|'')?"#, "$1 ft $2 in "),
-        (#"(\d)\s*['′]"#, "$1 ft "),
-        (#"(\d)\s*["″]"#, "$1 in "),
-        (#"^(?:convert|what is|what's|whats)\s+"#, ""),
-        (#"\s+"#, " ")
+    private static let quoteMarks: [(regex: NSRegularExpression, replacement: String)] = [
+        (try! NSRegularExpression(pattern: #"(\d)\s*['′]\s*(\d+(?:\.\d+)?)\s*(?:"|″|'')?"#), "$1 ft $2 in "),
+        (try! NSRegularExpression(pattern: #"(\d)\s*['′]"#), "$1 ft "),
+        (try! NSRegularExpression(pattern: #"(\d)\s*["″]"#), "$1 in ")
     ]
+    private static let leadingPrefixRegex = try! NSRegularExpression(pattern: #"^(?:convert|what is|what's|whats)\s+"#)
+    private static let multiSpaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
 
     private struct Quantity {
         let base: Double
@@ -213,10 +235,56 @@ extension CalculatorProvider {
         )
     }
 
+    private static func preprocess(_ query: String) -> String? {
+        guard query.utf8.count <= 128 else { return nil }
+        var hasDigit = false
+        var hasNonASCII = false
+        var hasQuote = false
+        var needsSpaceCollapse = false
+        var prevSpace = false
+        for b in query.utf8 {
+            if b >= 0x30 && b <= 0x39 {
+                hasDigit = true
+                prevSpace = false
+            } else if b >= 0x80 {
+                hasNonASCII = true
+                prevSpace = false
+            } else if b == 0x27 || b == 0x22 {
+                hasQuote = true
+                prevSpace = false
+            } else if b == 0x20 {
+                if prevSpace { needsSpaceCollapse = true }
+                prevSpace = true
+            } else if b == 0x09 || b == 0x0A || b == 0x0D {
+                needsSpaceCollapse = true
+                prevSpace = true
+            } else {
+                prevSpace = false
+            }
+        }
+        guard hasDigit else { return nil }
+
+        var text = unitKey(query)
+        if hasQuote || hasNonASCII {
+            for mark in quoteMarks {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                text = mark.regex.stringByReplacingMatches(in: text, range: range, withTemplate: mark.replacement)
+            }
+            needsSpaceCollapse = true
+        }
+        if let first = text.utf8.first, first == 0x63 || first == 0x77 {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = leadingPrefixRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        }
+        if needsSpaceCollapse {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = multiSpaceRegex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
+        }
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
     static func convert(_ query: String) -> [CalculatorEvaluation] {
-        let text = unitMarks.reduce(unitKey(query)) {
-            $0.replacingOccurrences(of: $1.pattern, with: $1.replacement, options: .regularExpression)
-        }.trimmingCharacters(in: .whitespaces)
+        guard let text = preprocess(query), text.isEmpty == false else { return [] }
 
         var source = quantity(text, convertingTo: nil)
         var targets = source.map { quantity in
@@ -226,8 +294,9 @@ extension CalculatorProvider {
             for split in unitSeparator.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)).reversed() {
                 guard let range = Range(split.range, in: text) else { continue }
                 let targetName = unitKey(String(text[range.upperBound...]))
-                guard let quantity = quantity(String(text[..<range.lowerBound]), convertingTo: targetName),
-                      let target = unitsByName[targetName]?.first(where: { $0.kind == quantity.unit.kind }),
+                guard let candidates = unitsByName[targetName],
+                      let quantity = quantity(String(text[..<range.lowerBound]), convertingTo: targetName),
+                      let target = candidates.first(where: { $0.kind == quantity.unit.kind }),
                       quantity.isCompound || target.symbol != quantity.unit.symbol else { continue }
                 source = quantity
                 targets = [target]

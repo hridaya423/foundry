@@ -6,9 +6,23 @@ import os
 final class CalculatorProvider: CommandProvider {
     typealias RateSource = @Sendable (URL) async -> [FrankfurterRate]?
 
+    private struct CurrencyFetchState {
+        var inFlight: [String: Task<[FrankfurterRate]?, Never>] = [:]
+        var negativeFailures: [String: Date] = [:]
+    }
+
     let id = "foundry.calculator"
     private let rateSource: RateSource
     private let rateCache: CurrencyRateCache
+    private let currencyFetchState = OSAllocatedUnfairLock(initialState: CurrencyFetchState())
+    private static let negativeCacheLifetime: TimeInterval = 30
+
+    private static let rateSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 10
+        return URLSession(configuration: configuration)
+    }()
 
     init(rateSource: @escaping RateSource = CalculatorProvider.fetchRates, rateCache: CurrencyRateCache = .shared) {
         self.rateSource = rateSource
@@ -17,29 +31,38 @@ final class CalculatorProvider: CommandProvider {
 
     static let fetchRates: RateSource = { url in
         await BestEffort.attempt("fetch exchange rates") {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, response) = try await rateSession.data(from: url)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
             return try JSONDecoder().decode([FrankfurterRate].self, from: data)
         }
     }
 
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
-        let trimmed = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = request.query
+        let scan = Self.scanQuery(query)
+        guard scan.couldBeCalculation else { return [] }
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed == "calc" || trimmed == "=" || trimmed.lowercased() == "calc history" {
             return Self.historyResults()
         }
 
-        let conversions = Self.convert(request.query)
-        if conversions.isEmpty == false {
-            return Self.conversionResults(conversions)
+        if scan.hasASCIIDigit {
+            let conversions = Self.convert(query)
+            if conversions.isEmpty == false {
+                return Self.conversionResults(conversions)
+            }
+
+            let currencyConversions = await convertCurrency(query)
+            if currencyConversions.isEmpty == false {
+                return Self.conversionResults(currencyConversions)
+            }
         }
 
-        let currencyConversions = await convertCurrency(request.query)
-        if currencyConversions.isEmpty == false {
-            return Self.conversionResults(currencyConversions)
-        }
-
-        let explicitCalculation = Self.isExplicitCalculation(request.query)
-        let expression = Self.expression(from: request.query)
+        let explicitCalculation = Self.isExplicitCalculation(trimmed)
+        let expression = Self.expression(from: trimmed)
         guard expression.isEmpty == false, Self.looksLikeCalculation(expression, explicit: explicitCalculation) else { return [] }
 
         guard let evaluation = Self.evaluate(expression: expression) else { return [] }
@@ -61,45 +84,128 @@ final class CalculatorProvider: CommandProvider {
         ]
     }
 
-    private static func expression(from query: String) -> String {
-        var expression = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if expression.lowercased().hasPrefix("calc ") {
+    private struct QueryScan {
+        let couldBeCalculation: Bool
+        let hasASCIIDigit: Bool
+    }
+
+    private static func scanQuery(_ query: String) -> QueryScan {
+        let utf8 = query.utf8
+        guard utf8.isEmpty == false else { return QueryScan(couldBeCalculation: false, hasASCIIDigit: false) }
+        var hasASCIIDigit = false
+        var hasMathSymbol = false
+        var hasNonASCII = false
+        for byte in utf8 {
+            if byte >= 48 && byte <= 57 {
+                hasASCIIDigit = true
+            } else if byte >= 128 {
+                hasNonASCII = true
+            } else {
+                switch byte {
+                case 33, 37, 40, 41, 42, 43, 45, 47, 61, 94: // ! % ( ) * + - / = ^
+                    hasMathSymbol = true
+                default:
+                    break
+                }
+            }
+        }
+        if hasASCIIDigit || hasMathSymbol || hasNonASCII {
+            return QueryScan(couldBeCalculation: true, hasASCIIDigit: hasASCIIDigit)
+        }
+        return QueryScan(couldBeCalculation: startsWithCalcKeyword(utf8), hasASCIIDigit: false)
+    }
+
+    private static func startsWithCalcKeyword(_ utf8: String.UTF8View) -> Bool {
+        var index = utf8.startIndex
+        while index < utf8.endIndex {
+            let byte = utf8[index]
+            if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+                index = utf8.index(after: index)
+            } else {
+                break
+            }
+        }
+        let target: [UInt8] = [99, 97, 108, 99] // "calc"
+        for expected in target {
+            guard index < utf8.endIndex else { return false }
+            let byte = utf8[index]
+            let lower = (byte >= 65 && byte <= 90) ? byte &+ 32 : byte
+            guard lower == expected else { return false }
+            index = utf8.index(after: index)
+        }
+        if index == utf8.endIndex { return true }
+        let next = utf8[index]
+        return next == 32 || next == 9 || next == 10 || next == 13
+    }
+
+    private static let functionCallRegex = try! NSRegularExpression(pattern: #"[a-z]\("#, options: .caseInsensitive)
+    private static let thousandsCommaRegex = try! NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}(?!\d))"#)
+    private static let groupedNumberRegex = try! NSRegularExpression(pattern: #"^[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$"#)
+
+    private static let compiledWordOperators: [(regex: NSRegularExpression, replacement: String)] = (
+        [
+            ("plus", "+"), ("minus", "-"), ("times|multiplied by|x", "*"), ("divided by|over", "/"), ("mod", " % ")
+        ].map { (#"(?<=[\d%)])\s+(?:"# + $0 + #")\s+(?=[\d(.-])"#, $1) } + [(#"(?<=%)\s+of\s+(?=[\d(.])"#, "*")]
+    ).map { (try! NSRegularExpression(pattern: $0.0, options: .caseInsensitive), $0.1) }
+
+    private static let allowedExpressionScalars = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,_ +-*/%^!()=√"
+    )
+
+    private static func expression(from trimmed: String) -> String {
+        var expression = trimmed
+        if expression.count >= 5, startsWithCalcKeyword(expression.utf8) {
             expression.removeFirst(5)
         } else if expression.hasPrefix("=") {
             expression.removeFirst()
         }
 
-        if expression.range(of: #"[a-z]\("#, options: [.regularExpression, .caseInsensitive]) == nil {
-            expression = expression.replacingOccurrences(of: #"(?<=\d),(?=\d{3}(?!\d))"#, with: "", options: .regularExpression)
+        if expression.utf8.contains(44) { // ','
+            let whole = NSRange(expression.startIndex..<expression.endIndex, in: expression)
+            if functionCallRegex.firstMatch(in: expression, range: whole) == nil {
+                expression = thousandsCommaRegex.stringByReplacingMatches(in: expression, range: whole, withTemplate: "")
+            }
         }
-        for (words, symbol) in wordOperators {
-            expression = expression.replacingOccurrences(of: words, with: symbol, options: [.regularExpression, .caseInsensitive])
+        if expression.utf8.contains(32) { // ' '
+            for (regex, symbol) in compiledWordOperators {
+                let whole = NSRange(expression.startIndex..<expression.endIndex, in: expression)
+                expression = regex.stringByReplacingMatches(in: expression, range: whole, withTemplate: symbol)
+            }
         }
 
-        return expression
-            .replacingOccurrences(of: "×", with: "*")
-            .replacingOccurrences(of: "÷", with: "/")
-            .replacingOccurrences(of: "−", with: "-")
-            .replacingOccurrences(of: "π", with: "pi")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if expression.utf8.allSatisfy({ $0 < 128 }) == false {
+            expression = expression
+                .replacingOccurrences(of: "×", with: "*")
+                .replacingOccurrences(of: "÷", with: "/")
+                .replacingOccurrences(of: "−", with: "-")
+                .replacingOccurrences(of: "π", with: "pi")
+        }
+
+        return expression.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static let wordOperators = [
-        ("plus", "+"), ("minus", "-"), ("times|multiplied by|x", "*"), ("divided by|over", "/"), ("mod", " % ")
-    ].map { (#"(?<=[\d%)])\s+(?:"# + $0 + #")\s+(?=[\d(.-])"#, $1) } + [(#"(?<=%)\s+of\s+(?=[\d(.])"#, "*")]
-
-    private static func isExplicitCalculation(_ query: String) -> Bool {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.hasPrefix("=") || trimmed.lowercased().hasPrefix("calc ")
+    private static func isExplicitCalculation(_ trimmed: String) -> Bool {
+        trimmed.hasPrefix("=") || (trimmed.count >= 5 && startsWithCalcKeyword(trimmed.utf8))
     }
 
     private static func looksLikeCalculation(_ expression: String, explicit: Bool) -> Bool {
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,_ +-*/%^!()=√")
-        guard expression.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        guard expression.unicodeScalars.allSatisfy({ allowedExpressionScalars.contains($0) }) else { return false }
 
-        let hasOperator = expression.contains { "+-*/%^!()=√".contains($0) }
-        let hasFunction = expression.contains("(") && expression.rangeOfCharacter(from: .letters) != nil
-        return explicit || hasOperator || hasFunction
+        var hasOperator = false
+        var hasOpenParen = false
+        var hasLetter = false
+        for scalar in expression.unicodeScalars {
+            switch scalar.value {
+            case 43, 45, 42, 47, 37, 94, 33, 40, 41, 61, 0x221A: // +-*/%^!()=√
+                hasOperator = true
+                if scalar.value == 40 { hasOpenParen = true }
+            case 65...90, 97...122:
+                hasLetter = true
+            default:
+                break
+            }
+        }
+        return explicit || hasOperator || (hasOpenParen && hasLetter)
     }
 
     private static func evaluate(expression: String) -> CalculatorEvaluation? {
@@ -155,19 +261,11 @@ final class CalculatorProvider: CommandProvider {
         let quotes = request.quote.map { [$0] } ?? Self.preferredCurrencyQuotes(base: request.base)
         guard quotes.isEmpty == false else { return [] }
 
-        var components = URLComponents(string: "https://api.frankfurter.dev/v2/rates")
-        components?.queryItems = [
-            URLQueryItem(name: "base", value: request.base),
-            URLQueryItem(name: "quotes", value: quotes.joined(separator: ","))
-        ]
-        guard let url = components?.url else { return [] }
-        let cacheKey = "\(request.base):\(quotes.sorted().joined(separator: ","))"
         let rates: [FrankfurterRate]
-        if let cached = rateCache.value(for: cacheKey) {
+        if let cached = rateCache.value(for: request.base) {
             rates = cached
         } else {
-            guard let fetched = await rateSource(url) else { return [] }
-            rateCache.store(fetched, for: cacheKey)
+            guard let fetched = await fetchRatesForBase(request.base) else { return [] }
             rates = fetched
         }
 
@@ -179,6 +277,51 @@ final class CalculatorProvider: CommandProvider {
         }
     }
 
+    private func fetchRatesForBase(_ base: String) async -> [FrankfurterRate]? {
+        var components = URLComponents(string: "https://api.frankfurter.dev/v2/rates")
+        components?.queryItems = [URLQueryItem(name: "base", value: base)]
+        guard let url = components?.url else { return nil }
+
+        let task: Task<[FrankfurterRate]?, Never>? = currencyFetchState.withLock { state in
+            if let existing = state.inFlight[base] {
+                return existing
+            }
+            if rateCache.value(for: base) != nil {
+                return nil
+            }
+            if let failedAt = state.negativeFailures[base] {
+                if Date().timeIntervalSince(failedAt) < Self.negativeCacheLifetime {
+                    return nil
+                }
+                state.negativeFailures[base] = nil
+            }
+            let rateSource = self.rateSource
+            let rateCache = self.rateCache
+            let fetchState = self.currencyFetchState
+            let newTask = Task<[FrankfurterRate]?, Never> {
+                let fetched = await rateSource(url)
+                if let fetched {
+                    rateCache.store(fetched, for: base)
+                }
+                fetchState.withLock { state in
+                    if fetched == nil {
+                        state.negativeFailures[base] = Date()
+                    } else {
+                        state.negativeFailures[base] = nil
+                    }
+                    state.inFlight[base] = nil
+                }
+                return fetched
+            }
+            state.inFlight[base] = newTask
+            return newTask
+        }
+        if let task {
+            return await task.value
+        }
+        return rateCache.value(for: base)
+    }
+
     static func rateNote(isoDay: String) -> String {
         guard let date = try? Date(isoDay, strategy: .iso8601.year().month().day()) else { return String(localized: "Rate from \(isoDay)") }
         return String(localized: "Rate from \(date.formatted(.dateTime.day().month(.abbreviated)))")
@@ -187,7 +330,9 @@ final class CalculatorProvider: CommandProvider {
     static let numberPattern = #"[-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[\.,]\d+)?)"#
 
     static func numberValue(_ text: String) -> Double? {
-        let groupsThousands = text.range(of: #"^[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$"#, options: .regularExpression) != nil
+        guard text.utf8.contains(44) else { return Double(text) }
+        let whole = NSRange(text.startIndex..<text.endIndex, in: text)
+        let groupsThousands = groupedNumberRegex.firstMatch(in: text, range: whole) != nil
         return Double(text.replacingOccurrences(of: ",", with: groupsThousands ? "" : "."))
     }
 
@@ -295,9 +440,13 @@ final class CalculatorProvider: CommandProvider {
 
     private static func formatCurrency(_ value: Double) -> String {
         if let integer = integerText(value) { return integer }
-        return String(format: "%.2f", value)
-            .replacingOccurrences(of: #"\.0+$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(\.\d)0$"#, with: "$1", options: .regularExpression)
+        var formatted = String(format: "%.2f", value)
+        if formatted.hasSuffix(".00") {
+            formatted.removeLast(3)
+        } else if formatted.hasSuffix("0") {
+            formatted.removeLast()
+        }
+        return formatted
     }
 
     private static let defaultCurrencyQuotes = ["USD", "EUR", "GBP", "INR", "JPY", "CAD", "AUD"]
@@ -450,7 +599,12 @@ final class CalculatorProvider: CommandProvider {
         if let integer = integerText(value) { return integer }
         let magnitude = abs(value)
         let digits = magnitude >= 1 ? 2 : min(12, 2 - Int(log10(magnitude).rounded(.down)))
-        return String(format: "%.\(digits)f", value).replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
+        var formatted = String(format: "%.\(digits)f", value)
+        if formatted.utf8.contains(46) { // '.'
+            while formatted.last == "0" { formatted.removeLast() }
+            if formatted.last == "." { formatted.removeLast() }
+        }
+        return formatted
     }
 
     private static func integerText(_ value: Double) -> String? {

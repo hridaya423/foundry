@@ -280,24 +280,19 @@ final class DeveloperToolsState {
             jsonError = nil
             return
         }
-        guard let output = DeveloperToolsEngine.formatJSON(input) else {
+        switch DeveloperToolsEngine.formatJSONResult(input) {
+        case let .success(output):
+            jsonOutput = output
+            jsonError = nil
+        case let .failure(error):
             jsonOutput = ""
-            let problem = Self.jsonProblem(in: input).map { ": \($0)" } ?? ""
+            let problem = error.detail.isEmpty ? "" : ": \(error.detail)"
             jsonError = String(localized: "That isn’t valid JSON\(problem). Example: {\"name\": \"Foundry\", \"tags\": [1, 2]}")
-            return
         }
-        jsonOutput = output
-        jsonError = nil
     }
 
     static func jsonProblem(in input: String) -> String? {
-        do {
-            _ = try JSONSerialization.jsonObject(with: Data(input.utf8), options: [.fragmentsAllowed])
-            return nil
-        } catch {
-            guard let detail = (error as NSError).userInfo[NSDebugDescriptionErrorKey] as? String, detail.isEmpty == false else { return nil }
-            return detail.prefix(1).lowercased() + detail.dropFirst().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        }
+        DeveloperToolsEngine.jsonProblem(in: input)
     }
 
     private func refreshCase() {

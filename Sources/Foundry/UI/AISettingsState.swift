@@ -20,6 +20,7 @@ final class AISettingsState {
     var codexDeviceAuthorization: OpenAIDeviceAuthorization?
     var acceptedCodexPrivateBackendWarning: Bool
     var settingsPersistenceError: String?
+    private(set) var hasCredentialByProfileID: [UUID: Bool] = [:]
 
     private let configService: ConfigService
     private let diagnostics: DiagnosticsService
@@ -29,6 +30,7 @@ final class AISettingsState {
     private var aiProfileTestTask: Task<Void, Never>?
     private var aiModelTask: Task<Void, Never>?
     private var codexOAuthTask: Task<Void, Never>?
+    private var credentialRefreshTask: Task<Void, Never>?
 
     init(
         config: ConfigService,
@@ -61,6 +63,8 @@ final class AISettingsState {
         fallbackAIProfileIDs = ai.fallbackProfileIDs
         selectedAIProfileID = ai.defaultProfileID ?? ai.profiles.first?.id
         acceptedCodexPrivateBackendWarning = ai.acceptedCodexPrivateBackendWarning
+        hasCredentialByProfileID.removeAll()
+        refreshCredentialStatus()
     }
 
     var selectedAIProfile: AIProviderProfile? {
@@ -72,6 +76,9 @@ final class AISettingsState {
         selectedAIProfileID = id
         aiCredentialInput = ""
         aiProfileStatus = nil
+        if hasCredentialByProfileID[id] == nil, let profile = selectedAIProfile {
+            refreshCredentialStatus(for: [profile])
+        }
         refreshAIModels()
     }
 
@@ -80,6 +87,7 @@ final class AISettingsState {
         let profile = preset.makeProfile()
         aiProfiles.append(profile)
         selectedAIProfileID = profile.id
+        hasCredentialByProfileID[profile.id] = profile.authentication == .none
         aiCredentialInput = ""
         aiProfileStatus = nil
         refreshAIModels()
@@ -88,6 +96,7 @@ final class AISettingsState {
             settingsPersistenceError = nil
         } catch {
             aiProfiles.removeAll { $0.id == profile.id }
+            hasCredentialByProfileID.removeValue(forKey: profile.id)
             showSettingsPersistenceError(error)
         }
     }
@@ -105,6 +114,7 @@ final class AISettingsState {
         do {
             try configService.removeAIProfile(id: profile.id)
             try aiCredentialStore.delete(for: profile.id)
+            hasCredentialByProfileID.removeValue(forKey: profile.id)
             settingsPersistenceError = nil
         } catch {
             aiProfiles = previousProfiles
@@ -197,9 +207,11 @@ final class AISettingsState {
         do {
             if key.isEmpty {
                 try aiCredentialStore.delete(for: id)
+                hasCredentialByProfileID[id] = false
                 aiProfileStatus = String(localized: "Credential removed.")
             } else {
                 try aiCredentialStore.save(.apiKey(key), for: id)
+                hasCredentialByProfileID[id] = true
                 aiProfileStatus = String(localized: "Credential stored in Keychain.")
             }
             aiCredentialInput = ""
@@ -239,6 +251,7 @@ final class AISettingsState {
                 _ = try await self?.codexOAuthService.browserLogin(profileID: profile.id)
                 guard Task.isCancelled == false else { return }
                 self?.codexLoginState = .connected
+                self?.hasCredentialByProfileID[profile.id] = true
                 self?.aiProfileStatus = String(localized: "ChatGPT subscription connected.")
                 self?.updateAIProfile(id: profile.id) { $0.enabled = true }
             } catch {
@@ -286,6 +299,7 @@ final class AISettingsState {
                 guard Task.isCancelled == false else { return }
                 self?.codexDeviceAuthorization = nil
                 self?.codexLoginState = .connected
+                self?.hasCredentialByProfileID[profile.id] = true
                 self?.aiProfileStatus = String(localized: "ChatGPT subscription connected.")
                 self?.updateAIProfile(id: profile.id) { $0.enabled = true }
             } catch {
@@ -312,6 +326,7 @@ final class AISettingsState {
             do {
                 try await self?.codexOAuthService.signOut(profileID: profile.id)
                 self?.codexLoginState = .disconnected
+                self?.hasCredentialByProfileID[profile.id] = false
                 self?.aiProfileStatus = String(localized: "ChatGPT subscription disconnected.")
                 self?.updateAIProfile(id: profile.id) { $0.enabled = false }
             } catch {
@@ -322,15 +337,43 @@ final class AISettingsState {
     }
 
     func aiProfileHasCredential(_ profile: AIProviderProfile) -> Bool {
+        guard profile.authentication != .none else { return true }
+        return hasCredentialByProfileID[profile.id] ?? false
+    }
+
+    func refreshCredentialStatus(for profiles: [AIProviderProfile]? = nil) {
+        let targets = (profiles ?? aiProfiles).filter { $0.authentication != .none }
+        guard targets.isEmpty == false else { return }
+        credentialRefreshTask?.cancel()
+        let store = aiCredentialStore
+        credentialRefreshTask = Task { [weak self] in
+            let resolved = await Task.detached(priority: .utility) {
+                var result: [UUID: Bool] = [:]
+                result.reserveCapacity(targets.count)
+                for profile in targets {
+                    if Task.isCancelled { return result }
+                    result[profile.id] = Self.resolveCredentialPresence(for: profile, store: store)
+                }
+                return result
+            }.value
+            guard let self, Task.isCancelled == false else { return }
+            for (id, present) in resolved where self.hasCredentialByProfileID[id] != present {
+                self.hasCredentialByProfileID[id] = present
+            }
+            self.credentialRefreshTask = nil
+        }
+    }
+
+    nonisolated private static func resolveCredentialPresence(for profile: AIProviderProfile, store: any AICredentialStore) -> Bool {
         if profile.authentication == .oauth {
             do {
-                guard let credential = try aiCredentialStore.credential(for: profile.id), case let .oauth(value) = credential else { return false }
+                guard let credential = try store.credential(for: profile.id), case let .oauth(value) = credential else { return false }
                 return value.isUsable
             } catch { return false }
         }
         guard profile.authentication == .apiKey || profile.authentication == .optionalAPIKey else { return profile.authentication == .none }
         do {
-            return try aiCredentialStore.credential(for: profile.id) != nil
+            return try store.credential(for: profile.id) != nil
         } catch {
             return false
         }
@@ -389,6 +432,8 @@ final class AISettingsState {
         aiModelTask = nil
         codexOAuthTask?.cancel()
         codexOAuthTask = nil
+        credentialRefreshTask?.cancel()
+        credentialRefreshTask = nil
         Task { await codexOAuthService.cancelCurrentLogin() }
     }
 

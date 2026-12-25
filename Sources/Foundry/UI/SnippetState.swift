@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import FoundryDomain
@@ -16,8 +17,16 @@ final class SnippetState {
     private let localState: LocalStateStore
     private let contentLimit = 65_536
     private var persistTask: Task<Void, Never>?
-    private var visibleItemsCache: [StoredSnippet]?
-    private var visibleItemsCacheQuery = ""
+    @ObservationIgnored private var hasLoaded = false
+    @ObservationIgnored private var loadedFileStamp: SnippetFileStamp?
+    @ObservationIgnored private var visibleItemsCache: [StoredSnippet]?
+    @ObservationIgnored private var visibleItemsCacheKey: (trimmed: String, tag: String?, sort: SortMode)?
+    @ObservationIgnored private var visibleItemsByIDCache: [String: StoredSnippet]?
+    @ObservationIgnored private var itemsByIDCache: [String: StoredSnippet]?
+    @ObservationIgnored private var allTagsCache: [String]?
+    @ObservationIgnored private var duplicateKeywordCountsCache: [String: Int]?
+    @ObservationIgnored private var firstDuplicateKeywordCache: String?
+    @ObservationIgnored private var searchIndexCache: SnippetSearchIndex?
     private var exportFormatTarget: FormatPickerTarget?
     var selectedTag: String? {
         didSet { keepSelectionValid() }
@@ -35,9 +44,13 @@ final class SnippetState {
     /// Tags present across the library, sorted by frequency — drives the
     /// filter chips row.
     var allTags: [String] {
+        _ = items
+        if let cached = allTagsCache { return cached }
         var counts: [String: Int] = [:]
         for item in items { for tag in item.tags { counts[tag, default: 0] += 1 } }
-        return counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map(\.key)
+        let sorted = counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map(\.key)
+        allTagsCache = sorted
+        return sorted
     }
 
     init(store: any SnippetStore = FileSnippetStore(), localState: LocalStateStore = .shared) {
@@ -46,71 +59,157 @@ final class SnippetState {
     }
 
     var visibleItems: [StoredSnippet] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cacheKey = "\(trimmed)\u{0}\(selectedTag ?? "")"
-        if cacheKey == visibleItemsCacheQuery, let visibleItemsCache { return visibleItemsCache }
-        var filtered = items
-        if let selectedTag {
-            filtered = filtered.filter { $0.tags.contains(selectedTag) }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = selectedTag
+        let sort = sortMode
+        let items = self.items
+        if let key = visibleItemsCacheKey,
+           key.trimmed == trimmed,
+           key.tag == tag,
+           key.sort == sort,
+           let cached = visibleItemsCache {
+            return cached
         }
-        let visibleItems: [StoredSnippet]
+        let filtered: [StoredSnippet]
         if trimmed.isEmpty {
-            visibleItems = filtered
+            if let tag {
+                filtered = items.filter { $0.tags.contains(tag) }
+            } else {
+                filtered = items
+            }
         } else {
-            visibleItems = filtered.filter {
-            $0.title.lowercased().contains(trimmed)
-                || $0.content.lowercased().contains(trimmed)
-                || $0.keyword.lowercased().contains(trimmed)
-                || $0.tags.joined(separator: " ").lowercased().contains(trimmed)
+            let lowered = trimmed.lowercased()
+            let utf8 = lowered.utf8
+            if utf8.allSatisfy({ $0 > 0 && $0 < 0x80 }) {
+                let index = searchIndexCache ?? {
+                    let built = SnippetSearchIndex(items: items)
+                    searchIndexCache = built
+                    return built
+                }()
+                let matchedIndices = index.matchingIndices(asciiLoweredNeedle: Array(utf8))
+                var matches: [StoredSnippet] = []
+                matches.reserveCapacity(matchedIndices.count)
+                for idx in matchedIndices {
+                    let item = items[idx]
+                    if let tag, item.tags.contains(tag) == false { continue }
+                    matches.append(item)
+                }
+                filtered = matches
+            } else {
+                filtered = items.filter { item in
+                    if let tag, item.tags.contains(tag) == false { return false }
+                    return item.title.lowercased().contains(lowered)
+                        || item.content.lowercased().contains(lowered)
+                        || item.keyword.lowercased().contains(lowered)
+                        || item.tags.joined(separator: " ").lowercased().contains(lowered)
+                }
             }
         }
         let sortedItems: [StoredSnippet]
-        switch sortMode {
+        switch sort {
         case .recent:
-            sortedItems = visibleItems
+            sortedItems = filtered
         case .title:
-            sortedItems = visibleItems.sorted {
+            sortedItems = filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
             }
         case .mostUsed:
-            sortedItems = visibleItems.sorted {
+            sortedItems = filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 if $0.useCount != $1.useCount { return $0.useCount > $1.useCount }
                 return $0.updatedAt > $1.updatedAt
             }
         }
-        visibleItemsCacheQuery = cacheKey
+        visibleItemsCacheKey = (trimmed, tag, sort)
         visibleItemsCache = sortedItems
+        visibleItemsByIDCache = nil
         return sortedItems
     }
 
     private(set) var freshSnippetID: String?
     var selectedItem: StoredSnippet? {
-        visibleItems.first { $0.id == selectedID } ?? visibleItems.first
+        let visible = visibleItems
+        guard let selectedID else { return visible.first }
+        if visible.count == items.count {
+            return item(withID: selectedID) ?? visible.first
+        }
+        let lookup = visibleItemsByIDCache ?? {
+            var map = Dictionary<String, StoredSnippet>(minimumCapacity: visible.count)
+            for item in visible { map[item.id] = item }
+            visibleItemsByIDCache = map
+            return map
+        }()
+        return lookup[selectedID] ?? visible.first
+    }
+
+    func item(withID id: String) -> StoredSnippet? {
+        _ = items
+        let lookup = itemsByIDCache ?? {
+            var map = Dictionary<String, StoredSnippet>(minimumCapacity: items.count)
+            for item in items { map[item.id] = item }
+            itemsByIDCache = map
+            return map
+        }()
+        return lookup[id]
     }
 
     /// The duplicated keyword to warn about: the selected snippet's when it
     /// clashes, otherwise the first clash in the library.
     var duplicateKeyword: (keyword: String, count: Int)? {
-        let counts = Dictionary(grouping: items.map { $0.keyword.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.isEmpty == false },
-            by: { $0 }).mapValues(\.count).filter { $0.value > 1 }
+        _ = items
+        let counts: [String: Int]
+        let firstKeyword: String?
+        if let cachedCounts = duplicateKeywordCountsCache {
+            counts = cachedCounts
+            firstKeyword = firstDuplicateKeywordCache
+        } else {
+            var built: [String: Int] = [:]
+            for item in items {
+                let keyword = item.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard keyword.isEmpty == false else { continue }
+                built[keyword, default: 0] += 1
+            }
+            let duplicates = built.filter { $0.value > 1 }
+            counts = duplicates
+            firstKeyword = duplicates.keys.min()
+            duplicateKeywordCountsCache = duplicates
+            firstDuplicateKeywordCache = firstKeyword
+        }
+        guard counts.isEmpty == false else { return nil }
         let selected = selectedItem?.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let keyword = selected.flatMap({ counts[$0] == nil ? nil : $0 }) ?? counts.keys.sorted().first,
+        guard let keyword = selected.flatMap({ counts[$0] == nil ? nil : $0 }) ?? firstKeyword,
               let count = counts[keyword] else { return nil }
         return (keyword, count)
     }
 
     func load() {
+        loadedFileStamp = Self.fileStamp(at: store.url)
+        hasLoaded = true
         items = sorted(store.load())
-        invalidateVisibleItems()
+        invalidateItemCaches()
         keepSelectionValid()
     }
 
-    func reset() {
-        flushPendingPersistence()
-        query = ""
+    func reloadIfChanged() {
+        let stamp = Self.fileStamp(at: store.url)
+        if hasLoaded, (stamp != nil || store is FileSnippetStore), loadedFileStamp == stamp {
+            keepSelectionValid()
+            return
+        }
         load()
+    }
+
+    func resetTransientState() {
+        flushPendingPersistence()
+        if query.isEmpty == false {
+            query = ""
+        }
+    }
+
+    func reset() {
+        resetTransientState()
+        reloadIfChanged()
     }
 
     func flushPendingPersistence() {
@@ -141,7 +240,7 @@ final class SnippetState {
             || edited.keyword != items[index].keyword || edited.tags != items[index].tags else { return }
         edited.updatedAt = Date()
         items[index] = edited
-        invalidateVisibleItems()
+        invalidateItemCaches()
         schedulePersist()
     }
 
@@ -151,7 +250,7 @@ final class SnippetState {
         copy.keyword = ""
         items.insert(copy, at: 0)
         items = sorted(items)
-        invalidateVisibleItems()
+        invalidateItemCaches()
         selectedID = copy.id
         persist()
     }
@@ -166,7 +265,7 @@ final class SnippetState {
     func removeSelected() {
         guard let selectedID else { return }
         items.removeAll { $0.id == selectedID }
-        invalidateVisibleItems()
+        invalidateItemCaches()
         keepSelectionValid()
         persist()
     }
@@ -180,7 +279,7 @@ final class SnippetState {
     func markUsed(id: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].recordUse()
-        invalidateVisibleItems()
+        invalidateItemCaches()
         schedulePersist()
     }
 
@@ -199,6 +298,7 @@ final class SnippetState {
     @discardableResult
     func add(_ incoming: [StoredSnippet]) -> Int {
         flushPendingPersistence()
+        reloadIfChanged()
         var added = 0
         for var snippet in incoming {
             snippet.title = snippet.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -210,7 +310,7 @@ final class SnippetState {
         }
         guard added > 0 else { return 0 }
         items = sorted(items)
-        invalidateVisibleItems()
+        invalidateItemCaches()
         keepSelectionValid()
         persist()
         selectedID = items.first?.id
@@ -296,9 +396,11 @@ final class SnippetState {
 
     private func persist() {
         items = sorted(items)
-        invalidateVisibleItems()
+        invalidateItemCaches()
         switch store.save(items) {
         case .success:
+            loadedFileStamp = Self.fileStamp(at: store.url)
+            hasLoaded = true
             persistenceError = nil
             onSaved?()
         case let .failure(error):
@@ -328,12 +430,122 @@ final class SnippetState {
 
     private func keepSelectionValid() {
         let visible = visibleItems
-        if let selectedID, visible.contains(where: { $0.id == selectedID }) { return }
+        if let selectedID {
+            if visible.count == items.count {
+                if item(withID: selectedID) != nil { return }
+            } else if visible.contains(where: { $0.id == selectedID }) {
+                return
+            }
+        }
         selectedID = visible.first?.id
     }
 
     private func invalidateVisibleItems() {
         visibleItemsCache = nil
+        visibleItemsCacheKey = nil
+        visibleItemsByIDCache = nil
+    }
+
+    private func invalidateItemCaches() {
+        invalidateVisibleItems()
+        itemsByIDCache = nil
+        allTagsCache = nil
+        duplicateKeywordCountsCache = nil
+        firstDuplicateKeywordCache = nil
+        searchIndexCache = nil
+    }
+
+    private static func fileStamp(at url: URL) -> SnippetFileStamp? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return SnippetFileStamp(
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            fileSize: st.st_size,
+            inode: st.st_ino
+        )
+    }
+}
+
+private struct SnippetFileStamp: Equatable {
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let fileSize: Int64
+    let inode: UInt64
+}
+
+private struct SnippetSearchIndex {
+    let buffer: [UInt8]
+    let spanEnds: [Int]
+
+    init(items: [StoredSnippet]) {
+        var estimatedBytes = 0
+        for item in items {
+            estimatedBytes += item.title.utf8.count + item.content.utf8.count + item.keyword.utf8.count + 16
+        }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(estimatedBytes)
+        var ends: [Int] = []
+        ends.reserveCapacity(items.count)
+
+        func appendLowercasedASCII(_ string: String) {
+            for byte in string.utf8 {
+                bytes.append((byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte)
+            }
+        }
+
+        for item in items {
+            appendLowercasedASCII(item.title)
+            bytes.append(0)
+            appendLowercasedASCII(item.content)
+            bytes.append(0)
+            appendLowercasedASCII(item.keyword)
+            bytes.append(0)
+            for (tagIndex, tag) in item.tags.enumerated() {
+                if tagIndex > 0 { bytes.append(0x20) }
+                appendLowercasedASCII(tag)
+            }
+            bytes.append(0)
+            ends.append(bytes.count)
+        }
+        self.buffer = bytes
+        self.spanEnds = ends
+    }
+
+    func matchingIndices(asciiLoweredNeedle needle: [UInt8]) -> [Int] {
+        guard needle.isEmpty == false, buffer.isEmpty == false else { return [] }
+        var indices: [Int] = []
+        let totalCount = buffer.count
+        let itemCount = spanEnds.count
+        buffer.withUnsafeBufferPointer { haystack in
+            guard let base = haystack.baseAddress else { return }
+            needle.withUnsafeBufferPointer { pattern in
+                guard let needleBase = pattern.baseAddress else { return }
+                let needleLen = pattern.count
+                var pos = 0
+                var itemIndex = 0
+                while pos + needleLen <= totalCount && itemIndex < itemCount {
+                    guard let hit = memmem(base.advanced(by: pos), totalCount - pos, needleBase, needleLen) else {
+                        break
+                    }
+                    let hitOffset = base.distance(to: hit.assumingMemoryBound(to: UInt8.self))
+                    var low = itemIndex
+                    var high = itemCount - 1
+                    while low < high {
+                        let mid = (low + high) >> 1
+                        if spanEnds[mid] <= hitOffset {
+                            low = mid + 1
+                        } else {
+                            high = mid
+                        }
+                    }
+                    indices.append(low)
+                    pos = spanEnds[low]
+                    itemIndex = low + 1
+                }
+            }
+        }
+        return indices
     }
 }
 

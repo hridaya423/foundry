@@ -18,9 +18,27 @@ struct CopyToClipboardAction: ResultAction, Equatable {
     }
 
     static func copiedMessage(for value: String) -> String {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false, trimmed.count <= 32, trimmed.contains(where: \.isNewline) == false else { return "Copied to clipboard" }
-        return "Copied \(trimmed)"
+        var start = value.startIndex
+        var end = value.endIndex
+        while start < end, value[start].isWhitespace || value[start].isNewline {
+            start = value.index(after: start)
+        }
+        guard start < end else { return "Copied to clipboard" }
+        while end > start {
+            let prev = value.index(before: end)
+            let ch = value[prev]
+            guard ch.isWhitespace || ch.isNewline else { break }
+            end = prev
+        }
+        var count = 0
+        var cursor = start
+        while cursor < end {
+            if value[cursor].isNewline { return "Copied to clipboard" }
+            count += 1
+            if count > 32 { return "Copied to clipboard" }
+            cursor = value.index(after: cursor)
+        }
+        return "Copied \(value[start..<end])"
     }
 }
 

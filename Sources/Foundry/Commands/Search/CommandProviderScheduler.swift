@@ -4,26 +4,53 @@ import FoundryServices
 import os
 
 final class CommandProviderScheduler: Sendable {
+    private struct AliasKeyCache {
+        var aliases: [String: [String]] = [:]
+        var key: String = ""
+    }
+
     private let diagnostics: DiagnosticsService
     private let providerGates = OSAllocatedUnfairLock(initialState: [String: ProviderExecutionGate]())
+    private let aliasKeyCache = OSAllocatedUnfairLock(initialState: AliasKeyCache())
 
     init(diagnostics: DiagnosticsService) {
         self.diagnostics = diagnostics
+    }
+
+    static func makeAliasKey(for aliases: [String: [String]]) -> String {
+        guard aliases.isEmpty == false else { return "" }
+        return aliases
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value.joined(separator: ","))" }
+            .joined(separator: "|")
     }
 
     func search(
         query: String,
         providers: [CommandProvider],
         aliases: [String: [String]],
+        aliasKey precomputedAliasKey: String? = nil,
         sensitivity: SearchSensitivity,
         snippetInsertAsPrimary: Bool = true,
         timeout: Duration,
         priority: TaskPriority = .userInitiated
     ) async -> ([RankCandidate], [ProviderSearchTiming]) {
-        let aliasKey = aliases
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value.joined(separator: ","))" }
-            .joined(separator: "|")
+        let aliasKey: String
+        if let precomputedAliasKey {
+            aliasKey = precomputedAliasKey
+        } else if aliases.isEmpty {
+            aliasKey = ""
+        } else {
+            aliasKey = aliasKeyCache.withLock { cache in
+                if cache.aliases == aliases {
+                    return cache.key
+                }
+                let computed = Self.makeAliasKey(for: aliases)
+                cache.aliases = aliases
+                cache.key = computed
+                return computed
+            }
+        }
 
         return await withTaskGroup(of: ProviderSearchResult.self, returning: ([RankCandidate], [ProviderSearchTiming]).self) { group in
             for provider in providers {
@@ -232,7 +259,15 @@ final class FirstResultRace<Value: Sendable>: Sendable {
 }
 
 private actor ProviderExecutionGate {
-    private var inFlight: [String: Task<ProviderOperationResult<[CommandResult]>, Never>] = [:]
+    private struct ActiveOperation {
+        let id: UInt64
+        let key: String
+        let task: Task<ProviderOperationResult<[CommandResult]>, Never>
+    }
+
+    private var current: ActiveOperation?
+    private var latestGeneration: UInt64 = 0
+    private var nextOperationID: UInt64 = 0
 
     func task(
         for key: String,
@@ -241,21 +276,35 @@ private actor ProviderExecutionGate {
         priority: TaskPriority
     ) async -> Task<ProviderOperationResult<[CommandResult]>, Never>? {
         guard Task.isCancelled == false else { return nil }
-        if let existing = inFlight[key] {
-            return existing
-        }
-        if let existing = inFlight.values.first {
-            existing.cancel()
-            guard await waitForCompletion(of: existing, until: deadline), inFlight.isEmpty else { return nil }
-            guard Task.isCancelled == false else { return nil }
+        if let current, current.key == key {
+            return current.task
         }
 
+        latestGeneration &+= 1
+        let generation = latestGeneration
+
+        while let existing = current {
+            if existing.key == key {
+                return existing.task
+            }
+            existing.task.cancel()
+            let completed = await waitForCompletion(of: existing.task, until: deadline)
+            guard Task.isCancelled == false, generation == latestGeneration else { return nil }
+            if completed == false, current?.id == existing.id {
+                return nil
+            }
+        }
+
+        guard Task.isCancelled == false, generation == latestGeneration else { return nil }
+
+        nextOperationID &+= 1
+        let operationID = nextOperationID
         let task = Task.detached(priority: priority) { [self] in
             let result = await work()
-            await self.finish(key: key)
+            await self.finish(id: operationID)
             return result
         }
-        inFlight[key] = task
+        current = ActiveOperation(id: operationID, key: key, task: task)
         return task
     }
 
@@ -273,13 +322,19 @@ private actor ProviderExecutionGate {
             if remaining > .zero { try? await Task.sleep(for: remaining) }
             race.finish(false)
         }
-        let completed = await race.wait() ?? false
+        let completed = await withTaskCancellationHandler {
+            await race.wait() ?? false
+        } onCancel: {
+            race.finish(false)
+        }
         watcher.cancel()
         timeout.cancel()
         return completed
     }
 
-    private func finish(key: String) {
-        inFlight.removeValue(forKey: key)
+    private func finish(id: UInt64) {
+        if current?.id == id {
+            current = nil
+        }
     }
 }

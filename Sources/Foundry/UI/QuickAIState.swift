@@ -20,8 +20,10 @@ final class QuickAIState {
     private var quickAITask: Task<Void, Never>?
     private var chatPersistenceTask: Task<Void, Never>?
     private var initialLoadTask: Task<AIChatLoadResult, Never>?
+    private var initialLoadStarted = false
     private var initialLoadFinished = false
     private var initialLoadFailed = false
+    private var hasPendingMutations = false
     private var quickAIRequestID: UUID?
 
     init(aiProvider: AIProvider, chatStore: any AIChatStoring = AIChatStore()) {
@@ -30,8 +32,13 @@ final class QuickAIState {
         self.persistenceWriter = AIChatPersistenceWriter(store: chatStore)
         self.quickAIThreads = []
         self.activeQuickAIThreadID = nil
+    }
 
-        let loadTask = Task { await chatStore.loadResultAsync() }
+    func loadIfNeeded() {
+        guard initialLoadStarted == false else { return }
+        initialLoadStarted = true
+        let store = aiChatStore
+        let loadTask = Task { await store.loadResultAsync() }
         initialLoadTask = loadTask
         Task { [weak self] in
             await self?.finishInitialLoad()
@@ -51,6 +58,7 @@ final class QuickAIState {
     }
 
     func startNewThread(initialPrompt: String = "", selectedAIProfileID: UUID?) {
+        loadIfNeeded()
         resetTransientState()
         let prompt = AIProvider.request(from: initialPrompt)?.prompt ?? initialPrompt
         quickAIQuery = prompt
@@ -70,6 +78,7 @@ final class QuickAIState {
     }
 
     func submit() async {
+        loadIfNeeded()
         let prompt = quickAIQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard prompt.isEmpty == false else { return }
         quickAIQuery = ""
@@ -88,6 +97,7 @@ final class QuickAIState {
     }
 
     func retry() {
+        loadIfNeeded()
         guard let prompt = quickAILastFailedPrompt, isQuickAILoading == false else { return }
         quickAILastFailedPrompt = nil
         quickAIError = nil
@@ -103,12 +113,14 @@ final class QuickAIState {
     var activeProfileID: UUID? { activeThread?.providerProfileID }
 
     func useProfile(_ id: UUID) {
+        loadIfNeeded()
         guard let index = quickAIThreads.firstIndex(where: { $0.id == activeQuickAIThreadID }) else { return }
         quickAIThreads[index].providerProfileID = id
         persistAIThreads()
     }
 
     func deleteThread(id: UUID) {
+        loadIfNeeded()
         guard let deleted = quickAIThreads.first(where: { $0.id == id }) else { return }
         quickAIThreads.removeAll { $0.id == id }
         if activeQuickAIThreadID == id {
@@ -127,6 +139,7 @@ final class QuickAIState {
     }
 
     func selectThread(_ thread: AIChatThread) {
+        loadIfNeeded()
         quickAITask?.cancel()
         quickAITask = nil
         quickAIRequestID = nil
@@ -145,6 +158,7 @@ final class QuickAIState {
         quickAIRequestID = nil
         chatPersistenceTask?.cancel()
         chatPersistenceTask = nil
+        guard initialLoadStarted || hasPendingMutations || quickAIThreads.isEmpty == false else { return }
         if initialLoadFinished == false {
             applyInitialLoad(aiChatStore.loadResult())
         }
@@ -156,6 +170,8 @@ final class QuickAIState {
     private var savedThreads: [AIChatThread] { quickAIThreads.filter { $0.messages.isEmpty == false } }
 
     private func persistAIThreads() {
+        hasPendingMutations = true
+        loadIfNeeded()
         chatPersistenceTask?.cancel()
         let writer = persistenceWriter
         chatPersistenceTask = Task { [weak self, writer] in
@@ -233,7 +249,7 @@ final class QuickAIState {
             case let .textDelta(delta):
                 response += delta
                 let now = clock.now
-                if lastResponsePublication.duration(to: now) >= .milliseconds(33) {
+                if quickAIResponse.isEmpty || lastResponsePublication.duration(to: now) >= .milliseconds(33) {
                     quickAIResponse = response
                     lastResponsePublication = now
                 }

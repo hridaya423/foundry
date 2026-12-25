@@ -63,11 +63,72 @@ enum SettingsSearch {
         SettingItem(title: "Check for updates", keywords: ["update", "new version", "release", "github"], pane: .about, anchorID: "about.updates")
     ]
 
+    private struct IndexedItem {
+        let item: SettingItem
+        let fields: [String]
+        let asciiHaystack: [UInt8]
+        let isASCII: Bool
+    }
+
+    private static let indexedItems: [IndexedItem] = items.map { item in
+        let fields = [item.title, item.pane.title] + item.keywords
+        let isASCII = fields.allSatisfy { $0.utf8.allSatisfy { $0 < 128 } }
+        var bytes: [UInt8] = []
+        if isASCII {
+            bytes.reserveCapacity(fields.reduce(0) { $0 + $1.utf8.count + 1 })
+            for (idx, field) in fields.enumerated() {
+                if idx > 0 { bytes.append(0) }
+                for byte in field.utf8 {
+                    bytes.append(byte >= 65 && byte <= 90 ? byte &+ 32 : byte)
+                }
+            }
+        }
+        return IndexedItem(item: item, fields: fields, asciiHaystack: bytes, isASCII: isASCII)
+    }
+
     static func matches(_ query: String) -> [SettingItem] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard needle.isEmpty == false else { return [] }
-        return items.filter { item in
-            ([item.title, item.pane.title] + item.keywords).contains { $0.localizedCaseInsensitiveContains(needle) }
+        var needleBytes: [UInt8] = []
+        var needleIsASCII = true
+        needleBytes.reserveCapacity(needle.utf8.count)
+        for byte in needle.utf8 {
+            if byte >= 128 || byte == 0 {
+                needleIsASCII = false
+                break
+            }
+            needleBytes.append(byte >= 65 && byte <= 90 ? byte &+ 32 : byte)
         }
+        var results: [SettingItem] = []
+        for entry in indexedItems {
+            if needleIsASCII && entry.isASCII {
+                if containsASCII(needleBytes, in: entry.asciiHaystack) {
+                    results.append(entry.item)
+                }
+            } else if entry.fields.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) {
+                results.append(entry.item)
+            }
+        }
+        return results
+    }
+
+    private static func containsASCII(_ needle: [UInt8], in haystack: [UInt8]) -> Bool {
+        let nCount = needle.count
+        let hCount = haystack.count
+        guard nCount > 0, nCount <= hCount else { return false }
+        let first = needle[0]
+        let limit = hCount - nCount
+        var i = 0
+        while i <= limit {
+            if haystack[i] == first {
+                var j = 1
+                while j < nCount && haystack[i &+ j] == needle[j] {
+                    j &+= 1
+                }
+                if j == nCount { return true }
+            }
+            i &+= 1
+        }
+        return false
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import FoundryServices
+import os
 
 #if canImport(FoundationModels)
 import FoundationModels
@@ -62,8 +63,12 @@ struct OllamaStreamFrame: Sendable, Equatable {
 
 struct OllamaStreamDecoder: Sendable {
     mutating func decode(line: String) -> OllamaStreamFrame? {
-        guard let data = line.data(using: .utf8),
-              let root = (BestEffort.attempt("agent transcript JSON") { try JSONSerialization.jsonObject(with: data) }) as? [String: Any] else { return nil }
+        decode(utf8Bytes: line.utf8)
+    }
+
+    mutating func decode<C: BidirectionalCollection>(utf8Bytes line: C) -> OllamaStreamFrame? where C.Element == UInt8 {
+        let trimmed = AITransportSupport.trimASCIIWhitespace(line)
+        guard let root = AITransportSupport.parseJSONObject(utf8Bytes: trimmed) else { return nil }
         let message = root["message"] as? [String: Any]
         let contentDelta = message?["content"] as? String ?? ""
         var toolCall: AgentToolCall?
@@ -98,13 +103,14 @@ struct AgentRunner: Sendable {
         let fallbackProfiles = config.current.ai.fallbackProfileIDs.compactMap { id in
             config.current.ai.profiles.first { $0.id == id && $0.enabled && $0.id != profile.id }
         }
-        if AIFallbackPolicy.shouldFallback(failureKind: result.failureKind, hasFallback: fallbackProfiles.isEmpty == false) {
+        if result.streamedText == false,
+           AIFallbackPolicy.shouldFallback(failureKind: result.failureKind, hasFallback: fallbackProfiles.isEmpty == false) {
             for fallbackProfile in fallbackProfiles {
                 continuation.yield(.status("\(profile.name) unavailable · switching to \(fallbackProfile.name)"))
                 let fallback = await runLoop(prompt: prompt, context: context, profile: fallbackProfile, sessionID: sessionID, continuation: continuation)
                 if fallback.failureMessage == nil { return }
                 finalFailureMessage = fallback.failureMessage
-                if fallback.failureKind != .unavailable && fallback.failureKind != .rateLimited { break }
+                if fallback.streamedText || (fallback.failureKind != .unavailable && fallback.failureKind != .rateLimited) { break }
             }
         }
         if let failureMessage = finalFailureMessage {
@@ -126,21 +132,42 @@ struct AgentRunner: Sendable {
             ["role": "user", "content": transcript]
         ]
         let tools = AgentTools.catalog
+        var streamedAnyText = false
 
         for step in 0..<6 {
-            guard Task.isCancelled == false else { return AgentRunResult(failureKind: .cancelled) }
+            guard Task.isCancelled == false else { return AgentRunResult(failureKind: .cancelled, streamedText: streamedAnyText) }
             continuation.yield(.status(step == 0 ? "Thinking" : "Working through step \(step + 1)"))
 
-            let response: AgentModelResponse
-            response = await AITransportRouter.respond(profile: profile, prompt: prompt, context: context, messages: messages, tools: tools,
-                sessionID: sessionID, continuation: continuation)
+            let stepStreamed = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let onTextDelta: @Sendable (String) -> Void = { delta in
+                stepStreamed.withLock { $0 = true }
+                continuation.yield(.textDelta(delta))
+            }
+
+            let response = await AITransportRouter.respond(
+                profile: profile,
+                prompt: prompt,
+                context: context,
+                messages: messages,
+                tools: tools,
+                sessionID: sessionID,
+                continuation: continuation,
+                onTextDelta: onTextDelta
+            )
+            let didStreamStep = stepStreamed.withLock { $0 }
+            if didStreamStep { streamedAnyText = true }
 
             switch response {
             case let .final(text):
-                continuation.yield(.textDelta(text))
+                if didStreamStep == false {
+                    continuation.yield(.textDelta(text))
+                }
                 continuation.yield(.completed)
-                return AgentRunResult()
+                return AgentRunResult(streamedText: streamedAnyText)
             case let .toolCalls(calls, assistantText):
+                if didStreamStep {
+                    continuation.yield(.textDelta("\n\n"))
+                }
                 var exchange: [(call: AgentToolCall, result: String)] = []
                 for call in calls {
                     continuation.yield(.toolCallStarted(name: call.name))
@@ -151,24 +178,26 @@ struct AgentRunner: Sendable {
                 }
                 AgentTranscript.appendToolExchange(exchange, assistantText: assistantText, to: &messages)
             case let .failure(text, kind):
-                return AgentRunResult(failureMessage: text, failureKind: kind)
+                return AgentRunResult(failureMessage: text, failureKind: kind, streamedText: streamedAnyText)
             }
         }
 
         let message = String(localized: "I stopped after reaching the maximum of 6 tool steps.")
         continuation.yield(.textDelta(message))
         continuation.yield(.completed)
-        return AgentRunResult()
+        return AgentRunResult(streamedText: streamedAnyText)
     }
 }
 
 private struct AgentRunResult: Sendable {
     let failureMessage: String?
     let failureKind: AgentFailureKind?
+    let streamedText: Bool
 
-    init(failureMessage: String? = nil, failureKind: AgentFailureKind? = nil) {
+    init(failureMessage: String? = nil, failureKind: AgentFailureKind? = nil, streamedText: Bool = false) {
         self.failureMessage = failureMessage
         self.failureKind = failureKind
+        self.streamedText = streamedText
     }
 }
 
@@ -445,7 +474,12 @@ private struct AppleGroundedAnswer {
 #endif
 
 enum AppleAgentClient {
-    static func respond(request: String, context: String?, continuation: AsyncStream<AIStreamEvent>.Continuation) async -> AgentModelResponse {
+    static func respond(
+        request: String,
+        context: String?,
+        continuation: AsyncStream<AIStreamEvent>.Continuation,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async -> AgentModelResponse {
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, *) else { return .failure("Apple Foundation Models require macOS 26 or newer", .unavailable) }
         guard case .available = SystemLanguageModel.default.availability else { return .failure("Apple Intelligence unavailable", .unavailable) }
@@ -503,18 +537,28 @@ enum AppleAgentClient {
             let focusedQueries = plan.webSearchQueries.isEmpty ? [request] : plan.webSearchQueries
             let queries = WebSearchQuerySet.validated(focusedQueries, maxCount: 4)
             var seenURLs = Set<String>()
-            var groupedResults: [[WebSearchResult]] = []
+            var orderedResults = Array(repeating: [WebSearchResult](), count: queries.count)
             for query in queries {
                 continuation.yield(.status("web_search:\(query)"))
-                let queryResults = await WebSearch.results(query)
-                groupedResults.append(Array(queryResults.prefix(2)))
-                let formattedQueryResults = queryResults.isEmpty ? "No verified web results found." : WebSearch.formatted(queryResults,
-                    maxResults: 2, summaryLimit: 220)
-                let eventLabel = queryResults.first?.url ?? query
-                let eventName = "web_search:\(eventLabel)"
-                observer.started(eventName)
-                observer.finished(eventName, result: formattedQueryResults)
             }
+            await withTaskGroup(of: (Int, String, [WebSearchResult]).self) { group in
+                for (index, query) in queries.enumerated() {
+                    group.addTask {
+                        let results = await WebSearch.results(query)
+                        return (index, query, results)
+                    }
+                }
+                for await (index, query, queryResults) in group {
+                    orderedResults[index] = queryResults
+                    let formattedQueryResults = queryResults.isEmpty ? "No verified web results found." : WebSearch.formatted(queryResults,
+                        maxResults: 2, summaryLimit: 220)
+                    let eventLabel = queryResults.first?.url ?? query
+                    let eventName = "web_search:\(eventLabel)"
+                    observer.started(eventName)
+                    observer.finished(eventName, result: formattedQueryResults)
+                }
+            }
+            let groupedResults = orderedResults.map { Array($0.prefix(2)) }
             for resultIndex in 0..<2 {
                 for results in groupedResults where results.indices.contains(resultIndex) {
                     let result = results[resultIndex]
@@ -625,10 +669,15 @@ enum AppleAgentClient {
 
             let session = LanguageModelSession(tools: nativeTools, instructions: instructions())
             let stream = session.streamResponse(to: groundedPrompt)
+            var emitter = LiveTextStreamEmitter(onTextDelta: onTextDelta)
             var latest = ""
             for try await snapshot in stream {
                 guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
-                latest = snapshot.content
+                let content = snapshot.content
+                if content.hasPrefix(latest), content.count > latest.count {
+                    emitter.append(String(content.dropFirst(latest.count)))
+                }
+                latest = content
             }
             return .final(latest.trimmingCharacters(in: .whitespacesAndNewlines))
         } catch let error as LanguageModelSession.GenerationError {
@@ -673,12 +722,19 @@ enum AppleAgentClient {
 }
 
 enum OllamaAgentClient {
-    static func respond(host: String, model: String, messages: [[String: Any]], tools: [AgentTool]) async -> AgentModelResponse {
+    static func respond(
+        host: String,
+        model: String,
+        messages: [[String: Any]],
+        tools: [AgentTool],
+        timeoutSeconds: Double = 60,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async -> AgentModelResponse {
         guard let url = URL(string: host)?.appendingPathComponent("api/chat") else { return .failure(
             "The Ollama host URL isn't valid. Fix it in Settings › AI.", .configuration) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 60
+        request.timeoutInterval = timeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: [
@@ -696,23 +752,33 @@ enum OllamaAgentClient {
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return .failure("Ollama unavailable", .unavailable) }
             var textParts: [String] = []
             var toolCall: AgentToolCall?
+            var sawDone = false
             var decoder = OllamaStreamDecoder()
-            for try await line in bytes.lines {
-                guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
-                guard let frame = decoder.decode(line: line) else { continue }
+            var emitter = LiveTextStreamEmitter(onTextDelta: onTextDelta)
+            try await AITransportSupport.forEachUTF8Line(in: bytes) { line in
+                if Task.isCancelled { return false }
+                guard let frame = decoder.decode(utf8Bytes: line) else { return true }
+                if toolCall == nil, let call = frame.toolCall {
+                    toolCall = call
+                    emitter.disableLiveEmission()
+                }
                 if frame.contentDelta.isEmpty == false {
                     textParts.append(frame.contentDelta)
+                    if toolCall == nil { emitter.append(frame.contentDelta) }
                 }
-                if toolCall == nil { toolCall = frame.toolCall }
-                if frame.isDone { break }
+                if frame.isDone {
+                    sawDone = true
+                    return false
+                }
+                return true
             }
+            guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
+            guard sawDone else { return .failure(AITransportError.interruptedStream.message, .transient) }
             let text = textParts.joined()
             if let toolCall { return .toolCalls([toolCall], assistantText: text) }
             return .final(AgentProtocolDecoder.displayContent(from: text))
-        } catch is CancellationError {
-            return .failure("Cancelled", .cancelled)
         } catch {
-            return .failure("Ollama failed: \(error.localizedDescription)", .transient)
+            return AITransportSupport.makeFailure(error)
         }
     }
 }

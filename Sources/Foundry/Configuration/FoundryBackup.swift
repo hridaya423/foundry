@@ -1,7 +1,7 @@
 import Foundation
 import FoundryServices
 
-struct FoundryBackup: Codable, Equatable {
+struct FoundryBackup: Codable, Equatable, Sendable {
     static let formatID = "foundry-backup"
     static let currentVersion = 1
     static let fileExtension = "foundrybackup"
@@ -10,8 +10,42 @@ struct FoundryBackup: Codable, Equatable {
     var version: Int
     var createdAt: Date
     var appVersion: String
-    var files: [String: Data]
+    var files: [String: Data] {
+        didSet { decodedConfig = nil }
+    }
     var scriptDirectories: [String]
+    private(set) var decodedConfig: FoundryConfig?
+
+    enum CodingKeys: String, CodingKey {
+        case format, version, createdAt, appVersion, files, scriptDirectories
+    }
+
+    init(
+        format: String,
+        version: Int,
+        createdAt: Date,
+        appVersion: String,
+        files: [String: Data],
+        scriptDirectories: [String],
+        decodedConfig: FoundryConfig? = nil
+    ) {
+        self.format = format
+        self.version = version
+        self.createdAt = createdAt
+        self.appVersion = appVersion
+        self.files = files
+        self.scriptDirectories = scriptDirectories
+        self.decodedConfig = decodedConfig
+    }
+
+    static func == (lhs: FoundryBackup, rhs: FoundryBackup) -> Bool {
+        lhs.format == rhs.format
+            && lhs.version == rhs.version
+            && lhs.createdAt == rhs.createdAt
+            && lhs.appVersion == rhs.appVersion
+            && lhs.files == rhs.files
+            && lhs.scriptDirectories == rhs.scriptDirectories
+    }
 
     struct Locations {
         var config: URL
@@ -44,15 +78,25 @@ struct FoundryBackup: Codable, Equatable {
         return try encoder.encode(self)
     }
 
+    private struct EmptyJSONValue: Decodable {}
+
+    private struct TrustedScriptsOnly: Decodable {
+        struct Local: Decodable {
+            var trustedScriptDirectories: [String]?
+        }
+        var localState: Local?
+    }
+
     static func decode(_ data: Data) throws -> FoundryBackup {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let backup = BestEffort.attempt("decode backup") {
+        let decoded = BestEffort.attempt("decode backup") {
             try decoder.decode(FoundryBackup.self, from: data)
         }
-        guard let backup, backup.format == formatID else { throw BackupError.notABackup }
+        guard var backup = decoded, backup.format == formatID else { throw BackupError.notABackup }
         guard backup.version <= currentVersion else { throw BackupError.newerVersion }
         let known = Set(Locations.standard.byName.keys)
+        let entryDecoder = JSONDecoder()
         for (name, contents) in backup.files {
             guard known.contains(name) else { throw BackupError.damaged(name) }
             let valid: Bool
@@ -62,33 +106,46 @@ struct FoundryBackup: Codable, Equatable {
                     try FoundryConfigMigration.migrate(contents)
                 }
                 if let config, let bare = Self.bareHotkey(in: config) { throw BackupError.bareHotkey(bare) }
+                backup.decodedConfig = config
                 valid = config != nil
             case "snippets.json":
                 valid = BestEffort.attempt("validate backup snippets.json") {
-                    try JSONDecoder().decode([StoredSnippet].self, from: contents)
+                    try entryDecoder.decode([StoredSnippet].self, from: contents)
                 } != nil
             case "quicklinks.json":
                 valid = BestEffort.attempt("validate backup quicklinks.json") {
-                    try JSONDecoder().decode([Quicklink].self, from: contents)
+                    try entryDecoder.decode([Quicklink].self, from: contents)
                 } != nil
             default:
                 valid = BestEffort.attempt("validate backup \(name)") {
-                    try JSONSerialization.jsonObject(with: contents)
-                } is [String: Any]
+                    try entryDecoder.decode([String: EmptyJSONValue].self, from: contents)
+                } != nil
             }
             guard valid else { throw BackupError.damaged(name) }
         }
         return backup
     }
 
-    func restore(to locations: Locations = .standard, scripts: ScriptDirectoryStore = .shared, now: Date = Date(),
-        write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) throws {
+    func restore(
+        to locations: Locations = .standard,
+        scripts: ScriptDirectoryStore = .shared,
+        now: Date = Date(),
+        currentTrustedScriptDirectories: [String]? = nil,
+        write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
+    ) throws {
         let fileManager = FileManager.default
         var replaced: [(url: URL, saved: URL?)] = []
         do {
             for (name, url) in locations.byName.sorted(by: { $0.key < $1.key }) {
                 guard var contents = files[name] else { continue }
-                if name == "config.json" { contents = try Self.keepingLocalTrust(contents, at: url) }
+                if name == "config.json" {
+                    contents = try Self.keepingLocalTrust(
+                        contents,
+                        decodedConfig: decodedConfig,
+                        at: url,
+                        currentTrustedScriptDirectories: currentTrustedScriptDirectories
+                    )
+                }
                 try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let saved = fileManager.fileExists(atPath: url.path) ? try fileManager.setAside(url, label: "pre-import", moving: false, now: now) : nil
                 replaced.append((url, saved))
@@ -110,19 +167,35 @@ struct FoundryBackup: Codable, Equatable {
         scripts.directories = scriptDirectories
     }
 
-    private static func keepingLocalTrust(_ contents: Data, at url: URL) throws -> Data {
-        var config = try FoundryConfigMigration.migrate(contents)
-        let current = BestEffort.attempt("read current config for script trust") {
-            try FoundryConfigMigration.migrate(Data(contentsOf: url))
+    private static func keepingLocalTrust(
+        _ contents: Data,
+        decodedConfig: FoundryConfig?,
+        at url: URL,
+        currentTrustedScriptDirectories: [String]?
+    ) throws -> Data {
+        let localTrust: [String]
+        if let currentTrustedScriptDirectories {
+            localTrust = currentTrustedScriptDirectories
+        } else if FileManager.default.fileExists(atPath: url.path) {
+            let existing = BestEffort.attempt("read current config for script trust") {
+                try JSONDecoder().decode(TrustedScriptsOnly.self, from: Data(contentsOf: url))
+            }
+            localTrust = existing?.localState?.trustedScriptDirectories ?? []
+        } else {
+            localTrust = []
         }
-        config.localState.trustedScriptDirectories = current?.localState.trustedScriptDirectories ?? []
+        var config = try decodedConfig ?? FoundryConfigMigration.migrate(contents)
+        if config.localState.trustedScriptDirectories == localTrust {
+            return contents
+        }
+        config.localState.trustedScriptDirectories = localTrust
         return try JSONEncoder().encode(config)
     }
 
     /// What an import would change that can send data or run code: shortcuts, AI endpoints and script folders.
     func sensitiveChanges(from current: FoundryConfig, scriptDirectories currentScripts: [String]) -> [String] {
         var changes: [String] = []
-        if let config = files["config.json"].flatMap({ try? FoundryConfigMigration.migrate($0) }) {
+        if let config = decodedConfig ?? files["config.json"].flatMap({ try? FoundryConfigMigration.migrate($0) }) {
             if config.hotkey != current.hotkey {
                 changes.append(String(localized: "Launcher shortcut becomes \(config.hotkey.displayName)"))
             }
