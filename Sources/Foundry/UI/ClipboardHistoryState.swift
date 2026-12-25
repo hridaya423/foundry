@@ -208,22 +208,20 @@ final class ClipboardHistoryState {
     func copySelected() { if let item = selectedItem { copy(item) } }
     func copy(_ item: ClipboardHistoryItem) { pasteboard.write(hydrated(item).payload); lastChangeCount = pasteboard.changeCount }
 
-    var canMergeSelectedWithPrevious: Bool { mergedWithPrevious != nil }
+    var canMergeSelectedWithPrevious: Bool { mergePair != nil }
 
-    private var mergedWithPrevious: String? {
-        guard let id = selectedRawItem?.id,
-              let index = items.firstIndex(where: { $0.id == id }), index > 0,
+    private var mergePair: (previous: String, current: String)? {
+        guard let id = selectedRawItem?.id, let index = items.firstIndex(where: { $0.id == id }), index > 0,
               case let .text(current) = items[index].payload,
               case let .text(previous) = items[index - 1].payload else { return nil }
-        return previous + "\n\n" + current
+        return (previous, current)
     }
 
-    /// Copies the selected text merged with the entry copied after it (the
-    /// row above it in history). Returns false when either side isn't text.
+    /// Copies the next newer history entry followed by the selected text.
     @discardableResult
     func copyMergedWithPreviousSelected() -> Bool {
-        guard let merged = mergedWithPrevious else { return false }
-        pasteboard.write(.text(merged))
+        guard let pair = mergePair else { return false }
+        pasteboard.write(.text(pair.previous + "\n\n" + pair.current))
         lastChangeCount = pasteboard.changeCount
         return true
     }
@@ -298,7 +296,7 @@ final class ClipboardHistoryState {
                 || lower.contains("foundry")
         }
         if hostile || snapshot.sourceBundleIdentifier?.lowercased().contains("password") == true { return }
-        let item: ClipboardHistoryItem
+        var item: ClipboardHistoryItem
         switch snapshot.payload {
         case .text(let value):
             guard value.utf8.count <= policy.maxTextBytes, ClipboardHistoryPolicy.looksLikeSecret(value) == false else { return }
@@ -308,6 +306,10 @@ final class ClipboardHistoryState {
             item = ClipboardHistoryItem(payload: .image(data), sourceBundleIdentifier: snapshot.sourceBundleIdentifier)
         case .files:
             item = ClipboardHistoryItem(payload: snapshot.payload, sourceBundleIdentifier: snapshot.sourceBundleIdentifier)
+        }
+        if let duplicate = items.first(where: { $0.isPinned && $0.signature == item.signature }) {
+            item.isPinned = true
+            if selectedID == duplicate.id { selectedID = item.id }
         }
         items = policy.bounded([item] + items)
         recomputeKindCounts()
