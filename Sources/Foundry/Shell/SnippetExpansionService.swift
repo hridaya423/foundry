@@ -45,6 +45,8 @@ final class SnippetExpansionService {
 
     var isRunning: Bool { eventTap != nil || testEventTapRunning }
 
+    private static let deleteCharacter = String(UnicodeScalar(NSDeleteCharacter)!)
+
     private var hapticsEnabled = true
 
     func configure(isEnabled: Bool, excludedBundleIdentifiers: [String], delimiters: [String] = SnippetExpansionConfig.defaultDelimiters,
@@ -53,14 +55,20 @@ final class SnippetExpansionService {
         onStatusChanged?(nil)
         activeDelimiters = Set(delimiters)
         self.hapticsEnabled = hapticsEnabled
+        isConfigured = isEnabled
+        guard isEnabled else {
+            engine = SnippetExpansionEngine(snippets: [], excludedBundleIdentifiers: excludedBundleIdentifiers)
+            engine.setEnabled(false)
+            stop()
+            return
+        }
         engine = SnippetExpansionEngine(
             snippets: snippetStore.load().filter { SnippetRenderer.argumentNames(in: $0.content).isEmpty },
             excludedBundleIdentifiers: excludedBundleIdentifiers,
             render: { SnippetRenderer.render($0.content) }
         )
-        engine.setEnabled(isEnabled)
-        isConfigured = isEnabled
-        if isEnabled && accessibilityTrusted() { start() } else { stop() }
+        engine.setEnabled(true)
+        if accessibilityTrusted() { start() } else { stop() }
     }
 
     func start() {
@@ -144,7 +152,7 @@ final class SnippetExpansionService {
             _ = engine.receive(.modifier); return Unmanaged.passUnretained(event)
         }
         guard let characters = nsEvent.characters, !characters.isEmpty else { _ = engine.receive(.nonText); return Unmanaged.passUnretained(event) }
-        if characters == String(UnicodeScalar(NSDeleteCharacter)!) { _ = engine.receive(.backspace); return Unmanaged.passUnretained(event) }
+        if characters == Self.deleteCharacter { _ = engine.receive(.backspace); return Unmanaged.passUnretained(event) }
         if characters.count != 1 {
             _ = engine.receive(.nonText); return Unmanaged.passUnretained(event)
         }

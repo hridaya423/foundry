@@ -30,7 +30,7 @@ extension CommandPanelState {
         mode = .search
         router.resetTransientFeatures()
         clipboardHistory.reset()
-        snippets.reset()
+        snippets.resetTransientState()
         quickAI.resetTransientState()
         session.resetHome()
     }
@@ -69,7 +69,7 @@ extension CommandPanelState {
         router.resetTransientFeatures()
         clipboardHistory.stop()
         clipboardHistory.reset()
-        snippets.reset()
+        snippets.resetTransientState()
         agents.stopPolling()
         ClipboardImagePreview.releaseCachedImages()
         AIFormattedText.releaseCachedMarkdown()
