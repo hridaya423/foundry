@@ -37,11 +37,20 @@ else
 fi
 
 echo "Building $APP_NAME in release mode..."
-swift package clean
-swift build -c release --product "$APP_NAME"
+if [[ "${FOUNDRY_CLEAN:-0}" == "1" ]]; then
+    swift package clean
+fi
+RELEASE_BIN_DIR="$(swift build -c release --show-bin-path)"
+# Drop any stale resource bundle from an earlier incremental build so removed
+# resources never survive into the staged app without wiping compiled objects.
+rm -rf "$RELEASE_BIN_DIR/Foundry_Foundry.bundle"
+swift build -c release --product "$APP_NAME" \
+    -Xlinker -dead_strip \
+    -Xlinker -exported_symbol -Xlinker _main \
+    -Xlinker -exported_symbol -Xlinker __mh_execute_header
 
-EXECUTABLE="$(swift build -c release --show-bin-path)/$APP_NAME"
-RESOURCE_BUNDLE="$(swift build -c release --show-bin-path)/Foundry_Foundry.bundle"
+EXECUTABLE="$RELEASE_BIN_DIR/$APP_NAME"
+RESOURCE_BUNDLE="$RELEASE_BIN_DIR/Foundry_Foundry.bundle"
 DEBUG_EXECUTABLE="$(swift build --show-bin-path)/$APP_NAME"
 
 if [[ "${INSTALL_APP:-0}" == "1" ]]; then
@@ -109,7 +118,7 @@ if find "$RESOURCE_BUNDLE_DIR" -type f -perm -111 -print -quit | grep -q .; then
     exit 1
 fi
 
-for required in NOTICE.txt background_removal_worker.py manifest.json background.js emoji.tsv Geist-Regular.ttf; do
+for required in NOTICE.txt background_removal_worker.py manifest.json background.js emoji.tsv Geist-Regular.ttf Geist-Medium.ttf; do
     if [[ ! -f "$RESOURCE_CONTENTS_DIR/$required" ]]; then
         echo "error: required resource is missing: $required" >&2
         exit 1

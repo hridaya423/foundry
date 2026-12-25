@@ -370,7 +370,7 @@ enum FoundryTheme {
         /// Geist ships inside the app's resource bundle; registering it once
         /// makes the `Font.custom` names above resolve.
         static let registerFonts: Void = {
-            let urls = ["Geist-Light", "Geist-Regular", "Geist-Medium"]
+            let urls = ["Geist-Regular", "Geist-Medium"]
                 .compactMap { Bundle.packagedResources?.url(forResource: $0, withExtension: "ttf") }
             CTFontManagerRegisterFontURLs(urls as CFArray, .process, true, nil)
         }()

@@ -34,7 +34,6 @@ let package = Package(
                 .copy("Resources/BackgroundRemoval/NOTICE.txt"),
                 .copy("Resources/BackgroundRemoval/background_removal_worker.py"),
                 .copy("Resources/emoji.tsv"),
-                .copy("Resources/Onboarding/Geist-Light.ttf"),
                 .copy("Resources/Onboarding/Geist-Regular.ttf"),
                 .copy("Resources/Onboarding/Geist-Medium.ttf"),
                 .copy("Resources/Onboarding/OFL-Geist.txt")

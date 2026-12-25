@@ -31,7 +31,24 @@ final class ResourcePackagingTests: XCTestCase {
         XCTAssertTrue(package.contains(".copy(\"Resources/BackgroundRemoval/NOTICE.txt\")"))
         XCTAssertTrue(package.contains(".copy(\"Resources/BackgroundRemoval/background_removal_worker.py\")"))
         XCTAssertTrue(package.contains(".copy(\"Resources/emoji.tsv\")"))
+        XCTAssertTrue(package.contains(".copy(\"Resources/Onboarding/Geist-Regular.ttf\")"))
+        XCTAssertTrue(package.contains(".copy(\"Resources/Onboarding/Geist-Medium.ttf\")"))
+        XCTAssertFalse(package.contains("Geist-Light.ttf"))
         XCTAssertFalse(package.contains(".process(\"Resources\")"))
+    }
+
+    func testUnusedGeistLightFontIsNotBundled() throws {
+        let bundle = try XCTUnwrap(Bundle.packagedResources, "Foundry_Foundry.bundle must be reachable")
+        XCTAssertNotNil(bundle.url(forResource: "Geist-Regular", withExtension: "ttf"))
+        XCTAssertNotNil(bundle.url(forResource: "Geist-Medium", withExtension: "ttf"))
+        XCTAssertNil(bundle.url(forResource: "Geist-Light", withExtension: "ttf"))
+    }
+
+    func testBuildPackagingUsesOptInCleanAndStripsInternalExports() throws {
+        let buildScript = try String(contentsOf: rootURL().appendingPathComponent("scripts/build-app.sh"), encoding: .utf8)
+        XCTAssertTrue(buildScript.contains("FOUNDRY_CLEAN"))
+        XCTAssertTrue(buildScript.contains("-dead_strip"))
+        XCTAssertTrue(buildScript.contains("-exported_symbol"))
     }
 
     func testPackagingScriptsAndEntitlementsParse() async throws {
