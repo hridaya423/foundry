@@ -29,7 +29,8 @@ final class ShortcutsProvider: CommandProvider, Sendable {
             let normalized = SearchScoring.normalize(name)
             self.normalizedTitle = normalized
             self.searchableMask = SearchScoring.characterMask(normalized) | ShortcutsProvider.shortcutKeywordMask
-            let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
+            let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))
+            let encoded = name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name
             self.editURL = "shortcuts://open-shortcut?name=\(encoded)"
         }
     }

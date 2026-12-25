@@ -18,6 +18,20 @@ final class ScriptCommandTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    func testCacheRefreshesAfterInPlaceEditsAndPermissionChanges() async throws {
+        let path = try writeScript("demo", body: "", title: "Before")
+        let store = ScriptDirectoryStore(localState: localState)
+        store.directories = [directory.path]
+        let provider = ScriptCommandProvider(store: store)
+        XCTAssertEqual(provider.scripts().map(\.title), ["Before"])
+        try "# @raycast.title After".write(toFile: path, atomically: false, encoding: .utf8)
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertEqual(provider.scripts().map(\.title), ["After"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertTrue(provider.scripts().isEmpty)
+    }
+
     func testRemovingAScriptFolderRevokesItsTrust() {
         let store = ScriptDirectoryStore(localState: LocalStateStore())
         store.directories = ["/tmp/kept", "/tmp/removed"]

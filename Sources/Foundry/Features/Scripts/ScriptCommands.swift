@@ -141,6 +141,7 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
 
     private struct CachedDirectory: Sendable {
         let modified: DirectoryStat?
+        let expires: ContinuousClock.Instant
         let scripts: [ScriptCommand]
         let entries: [IndexedScript]
     }
@@ -224,11 +225,12 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
 
     private func cachedDirectory(for directory: String) -> CachedDirectory {
         let modified = DirectoryStat.read(path: directory)
-        if let cached = cache.withLock({ $0[directory] }), cached.modified == modified {
+        if let cached = cache.withLock({ $0[directory] }), cached.modified == modified, .now < cached.expires {
             return cached
         }
         let scripts = Self.scan(directory)
-        let entry = CachedDirectory(modified: modified, scripts: scripts, entries: scripts.map(IndexedScript.init))
+        // In-place edits and chmod leave the parent directory timestamp unchanged.
+        let entry = CachedDirectory(modified: modified, expires: .now + .seconds(1), scripts: scripts, entries: scripts.map(IndexedScript.init))
         cache.withLock { $0[directory] = entry }
         return entry
     }

@@ -4,6 +4,22 @@ import FoundryServices
 @testable import Foundry
 
 final class AppleNotesProviderTests: XCTestCase {
+    func testPreviewBoundariesKeepTheListDecodable() throws {
+        let script = try XCTUnwrap(AppleNotesProvider().listScriptArguments().last)
+        let fixture = """
+        const fixtureNotes = {
+            id: () => ['1', '2', '3'], name: () => ['A', 'B', 'C'],
+            plaintext: () => ['a'.repeat(179) + '😀', ' '.repeat(598) + 'b😀', 'a'.repeat(178) + '😀']
+        };
+        """
+        let source = script.replacingOccurrences(of: "Application('Notes')", with: "({notes: fixtureNotes})")
+        XCTAssertFalse(source.contains("Application("))
+        let result = try XCTUnwrap(ProcessRunner.runSynchronously(path: "/usr/bin/osascript",
+            arguments: ["-l", "JavaScript", "-e", fixture + "\n" + source], timeout: 20))
+        let rows = try JSONDecoder().decode([[String: String]].self, from: Data(result.stdout.utf8))
+        XCTAssertEqual(rows.compactMap { $0["preview"] }, [String(repeating: "a", count: 179), "b", String(repeating: "a", count: 178) + "😀"])
+    }
+
     func testASlowNotesIsReportedAsSlowAndNotAskedAgainOnTheNextKeystroke() async {
         let calls = OSAllocatedUnfairLock(initialState: 0)
         let provider = AppleNotesProvider { _ in
@@ -99,7 +115,7 @@ final class AppleNotesProviderTests: XCTestCase {
         let listScript = provider.listScriptArguments().last ?? ""
         let openScript = provider.openScriptArguments(noteID: "x-coredata://1")[3]
 
-        XCTAssertTrue(listScript.contains(".slice(0, 600).replace"))
+        XCTAssertTrue(listScript.contains("clip(String(s || ''), 600).replace"))
         XCTAssertTrue(openScript.contains("Notes.notes.byId(target)"))
     }
 }

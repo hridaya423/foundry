@@ -265,13 +265,14 @@ final class AppleNotesProvider: CommandProvider {
             "-e", """
             function run(argv) {
                 const Notes = Application('Notes');
-                const strip = s => String(s || '').slice(0, 600).replace(/\\s+/g, ' ').trim();
+                const clip = (s, limit) => s.slice(0, limit).replace(/[\\uD800-\\uDBFF]$/, '');
+                const strip = s => clip(String(s || ''), 600).replace(/\\s+/g, ' ').trim();
                 const notes = Notes.notes;
                 const ids = notes.id(), titles = notes.name(), texts = notes.plaintext();
                 return JSON.stringify(ids.slice(0, 4000).map((id, i) => ({
                     id: id,
                     title: String(titles[i] || ''),
-                    preview: strip(texts[i]).slice(0, 180),
+                    preview: clip(strip(texts[i]), 180),
                 })));
             }
             """
