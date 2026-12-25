@@ -28,7 +28,7 @@ enum OpenAICompatibleTransport {
             if let error = AITransportSupport.classify(httpResponse) {
                 return .failure(error.message, error.failureKind)
             }
-            return try await decodeStream(bytes: bytes, onTextDelta: onTextDelta)
+            return try await decodeStream(bytes: bytes, requireCompletionMarker: profile.kind == .openAI, onTextDelta: onTextDelta)
         } catch {
             return AITransportSupport.makeFailure(error)
         }

@@ -321,7 +321,7 @@ final class DeveloperToolsProvider: CommandProvider {
             candidate = nil
         }
         let conversion = candidate.flatMap(DeveloperToolsEngine.baseConversion)
-            ?? (prepared.tokenCount == 3 ? DeveloperToolsEngine.namedBaseConversion(from: query) : nil)
+            ?? (query.split(separator: " ").count == 3 ? DeveloperToolsEngine.namedBaseConversion(from: query) : nil)
         guard let conversion else { return [] }
         return conversion.map { item in
             makeResult(

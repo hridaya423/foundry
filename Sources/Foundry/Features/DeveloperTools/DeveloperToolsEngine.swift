@@ -299,7 +299,7 @@ enum DeveloperToolsEngine {
                 guard buf[i] >= 0x30 && buf[i] <= 0x39 else { return nil }
             }
             let sep = buf[4]
-            guard sep == 0x2D || sep == 0x2F else { return nil }
+            guard sep == 0x2D || sep == 0x2F || sep == 0x2E || sep == 0x20 else { return nil }
             var secondSepIndex = -1
             for i in 5..<count {
                 if buf[i] == sep {

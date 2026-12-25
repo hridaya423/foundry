@@ -12,6 +12,13 @@ final class SnippetStateTests: XCTestCase {
         return state
     }
 
+    func testImportBeforeTheLibraryLoadsKeepsExistingSnippets() {
+        let store = InMemorySnippetStore(snippets: [StoredSnippet(title: "Mine", content: "keep")])
+        let state = SnippetState(store: store)
+        XCTAssertEqual(state.add([StoredSnippet(title: "Imported", content: "new")]), 1)
+        XCTAssertEqual(Set(state.items.map(\.title)), ["Mine", "Imported"])
+    }
+
     func testNewSnippetWithAFilterActiveIsTheOneShownAndEdited() {
         let state = makeState([StoredSnippet(title: "Mail", content: "hi", tags: ["work"], updatedAt: Date(timeIntervalSince1970: 1))])
         state.query = "mail"

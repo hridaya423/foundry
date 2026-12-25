@@ -174,7 +174,8 @@ final class MediaDownloadManager {
     }
 
     var selectedItem: MediaDownloadItem? {
-        selectedID.flatMap { entries[$0]?.item }
+        _ = itemsRevision
+        return selectedID.flatMap { entries[$0]?.item }
     }
 
     func entry(for id: UUID) -> MediaDownloadEntry? {

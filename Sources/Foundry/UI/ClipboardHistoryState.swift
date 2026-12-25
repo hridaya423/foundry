@@ -327,12 +327,12 @@ final class ClipboardHistoryState {
                 self.error = NSError(domain: "ClipboardHistoryPersistence", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
                 return
             }
-            if offloadsImages { self.unloadPersistedInlineImages() }
+            if offloadsImages { self.unloadPersistedInlineImages(savedIDs: Set(snapshot.map(\.id))) }
         }
     }
-    private func unloadPersistedInlineImages() {
+    private func unloadPersistedInlineImages(savedIDs: Set<String>) {
         var changed = false
-        for index in items.indices {
+        for index in items.indices where savedIDs.contains(items[index].id) {
             if case let .image(data) = items[index].payload, !data.isEmpty {
                 let item = items[index]
                 hydratedImageCache.setObject(data as NSData, forKey: item.signature as NSString, cost: data.count)

@@ -7,7 +7,7 @@ import XCTest
 
 @MainActor
 final class CommandIconRepositoryTests: XCTestCase {
-    func testFileIconIsRasterizedToSingle64x64Representation() async throws {
+    func testFileIconIsRasterizedToASingleRepresentation() async throws {
         let repository = CommandIconRepository()
         let path = "/System/Library/CoreServices/Finder.app"
 
@@ -18,7 +18,7 @@ final class CommandIconRepositoryTests: XCTestCase {
         let rep = try XCTUnwrap(icon.representations.first)
         XCTAssertEqual(rep.pixelsWide, CommandIconRepository.listIconPixels)
         XCTAssertEqual(rep.pixelsHigh, CommandIconRepository.listIconPixels)
-        XCTAssertEqual(CommandIconRepository.listIconCost, 64 * 64 * 4)
+        XCTAssertEqual(CommandIconRepository.listIconCost, 96 * 96 * 4)
         XCTAssertTrue(repository.cachedImage(for: path) === icon)
     }
 
@@ -37,7 +37,7 @@ final class CommandIconRepositoryTests: XCTestCase {
         XCTAssertNil(repository.cachedImage(for: path), "preview icons must not populate the 256-slot list cache")
     }
 
-    func testRemoteFaviconIsDownscaledTo64x64SingleRep() async throws {
+    func testRemoteFaviconIsDownscaledToASingleRep() async throws {
         let png256 = try makeSolidPNG(width: 256, height: 256)
         let server = try LocalIconHTTPServer { path in
             if path == "/big.png" {
@@ -56,8 +56,8 @@ final class CommandIconRepositoryTests: XCTestCase {
         let image = try XCTUnwrap(icon)
         XCTAssertEqual(image.representations.count, 1)
         let rep = try XCTUnwrap(image.representations.first)
-        XCTAssertLessThanOrEqual(rep.pixelsWide, 64)
-        XCTAssertLessThanOrEqual(rep.pixelsHigh, 64)
+        XCTAssertLessThanOrEqual(rep.pixelsWide, CommandIconRepository.listIconPixels)
+        XCTAssertLessThanOrEqual(rep.pixelsHigh, CommandIconRepository.listIconPixels)
         XCTAssertEqual(server.hits(for: "/big.png"), 1)
         XCTAssertTrue(repository.cachedImage(forRemoteURL: url) === image)
     }

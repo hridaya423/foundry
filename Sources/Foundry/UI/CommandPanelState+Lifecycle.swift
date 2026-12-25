@@ -89,6 +89,7 @@ extension CommandPanelState {
     }
 
     func prepareForTermination() async {
+        registry.flushUsage()
         await clipboardHistory.shutdown()
         shutdown()
     }

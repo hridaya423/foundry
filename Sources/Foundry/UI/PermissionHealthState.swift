@@ -172,7 +172,7 @@ final class PermissionHealthState {
     func request(_ kind: PermissionKind) {
         switch kind {
         case .accessibility:
-            let granted = accessibilityTrusted?() ?? (status(for: .accessibility) == .granted)
+            let granted = accessibilityTrusted?() ?? asyncAccessibilityTrusted?() ?? false
             guard granted == false else { break }
             if localState.get(\.accessibilityPrompted) {
                 open(kind.settingsURL)
@@ -181,7 +181,7 @@ final class PermissionHealthState {
                 prompt()
             }
         case .screenRecording:
-            let granted = screenCaptureAllowed?() ?? (status(for: .screenRecording) == .granted)
+            let granted = screenCaptureAllowed?() ?? asyncScreenCaptureAllowed?() ?? false
             guard granted == false else { break }
             if localState.get(\.screenRecordingPrompted) {
                 open(kind.settingsURL)

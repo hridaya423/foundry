@@ -158,6 +158,10 @@ private struct AgentShelfList: View {
         }
     }
 
+    private func age(of session: AgentSessionCard) -> String? {
+        session.updatedAt.map { RelativeDateTimeFormatter.abbreviated.localizedString(for: $0, relativeTo: Date()) }
+    }
+
     @ViewBuilder
     private func flatSection(title: String, sessions: [AgentSessionCard], selectedID: String?, topPadding: CGFloat) -> some View {
         let firstID = sessions.first?.id
@@ -175,7 +179,7 @@ private struct AgentShelfList: View {
                 topTrailingRadius: isFirst ? FoundryTheme.Radius.row : .zero,
                 style: .continuous
             )
-            AgentShelfRow(session: session, isSelected: selectedID == session.id) { open(session) }
+            AgentShelfRow(session: session, age: age(of: session), isSelected: selectedID == session.id) { open(session) }
                 .equatable()
                 .background(FoundryTheme.fillSubtle)
                 .clipShape(shape)
@@ -194,12 +198,13 @@ private struct AgentShelfList: View {
 
 private struct AgentShelfRow: View, Equatable {
     let session: AgentSessionCard
+    let age: String?
     let isSelected: Bool
     let open: () -> Void
     @State private var hovering = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.session == rhs.session && lhs.isSelected == rhs.isSelected
+        lhs.session == rhs.session && lhs.age == rhs.age && lhs.isSelected == rhs.isSelected
     }
 
     var body: some View {
@@ -226,8 +231,8 @@ private struct AgentShelfRow: View, Equatable {
                             .font(FoundryTheme.micro)
                             .foregroundStyle(statusColor)
                     }
-                    if let updatedAt = session.updatedAt {
-                        Text(RelativeDateTimeFormatter.abbreviated.localizedString(for: updatedAt, relativeTo: Date()))
+                    if let age {
+                        Text(age)
                             .font(FoundryTheme.caption)
                             .foregroundStyle(FoundryTheme.textQuaternary)
                     }

@@ -517,7 +517,7 @@ final class ClipboardHistoryStore: ClipboardHistoryPersisting, Sendable {
         if clearAllImages {
             removeOrphanedImages(keeping: [])
         } else if !orphanSignatures.isEmpty {
-            for signature in orphanSignatures {
+            for signature in orphanSignatures where state.imageSignatureCounts[signature] == nil {
                 try? FileManager.default.removeItem(at: imagesURL.appendingPathComponent(signature))
             }
         }

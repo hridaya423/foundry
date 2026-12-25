@@ -177,6 +177,8 @@ final class TranslatorState {
             return
         }
 
+        activeRequest = nil
+        isTranslating = false
         let textSnapshot = sourceText
         let targetSnapshot = targetLanguage
         let debounce = self.debounce

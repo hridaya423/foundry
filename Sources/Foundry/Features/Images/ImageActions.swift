@@ -48,6 +48,7 @@ private func stageTextPreview(_ text: String, named name: String) throws -> URL 
 
 func cgImage(from data: Data) -> CGImage? {
     if let source = CGImageSourceCreateWithData(data as CFData, nil),
+       (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyOrientation] as? Int ?? 1 == 1,
        let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
         return image
     }

@@ -311,6 +311,12 @@ final class DeveloperToolsProviderTests: XCTestCase {
         }
     }
 
+    func testDottedAndSpacedDatesStillConvert() {
+        for value in ["2024.01.05", "2024 01 05", "2024.01.05 10:30"] {
+            XCTAssertFalse(DeveloperToolsEngine.timestampConversions(for: value).isEmpty, value)
+        }
+    }
+
     func testURLEncodeHandlesASCIIAndUnicode() {
         XCTAssertEqual(DeveloperToolsEngine.urlEncode("a-b_c.d~1 2&3=4"), "a-b_c.d~1%202%263%3D4")
         XCTAssertEqual(DeveloperToolsEngine.urlEncode("café"), "caf%C3%A9")

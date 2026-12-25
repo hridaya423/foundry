@@ -188,6 +188,19 @@ final class SearchScoringTests: XCTestCase {
         XCTAssertNil(SearchScoring.payload(in: "port", prefixes: ["base64"]))
     }
 
+    func testAliasFollowedByInputPassesThePrefilter() {
+        let title = SearchScoring.normalize("Unix Timestamp")
+        XCTAssertTrue(SearchScoring.matches(
+            SearchScoring.PreparedQuery(query: "epoch 1700000000"),
+            searchableMask: SearchScoring.characterMask(title),
+            normalizedTitle: title,
+            normalizedSubtitle: nil,
+            normalizedAliases: ["epoch"],
+            normalizedCustomAliases: [],
+            sensitivity: .medium
+        ))
+    }
+
     func testPreparedPayloadAndNormalizedCustomAliasesMatchUnpreparedBehavior() {
         let prepared = SearchScoring.PreparedQuery(query: "base64!!SGVsbG8=")
         XCTAssertEqual(

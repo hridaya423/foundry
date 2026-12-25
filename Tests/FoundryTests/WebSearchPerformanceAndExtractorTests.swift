@@ -218,6 +218,14 @@ final class WebSearchPerformanceAndExtractorTests: XCTestCase {
         XCTAssertLessThan(cancelElapsed, .seconds(2))
     }
 
+    func testCombiningMarkFloodAndUTF16PagesStayBounded() {
+        let start = ContinuousClock.now
+        let flood = String(repeating: "a", count: 2_400) + String(repeating: "\u{0301}", count: 500_000)
+        _ = WebPageTextExtractor.extract(data: Data(flood.utf8), limit: 2_400)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(5))
+        XCTAssertEqual(WebPageTextExtractor.extract(data: "<p>hi</p>".data(using: .utf16)!, limit: 100), "")
+    }
+
     func testBoundedDataConcurrentRequestsOnSharedSession() async throws {
         let server = try LoopbackHTTPServer()
         defer { server.stop() }
@@ -296,15 +304,8 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
         stopped.withLock { $0 = true }
         shutdown(listenFD, SHUT_RDWR)
         close(listenFD)
-        let fds = openSockets.withLock { list -> [Int32] in
-            let copy = list
-            list.removeAll()
-            return copy
-        }
-        for clientFD in fds {
-            shutdown(clientFD, SHUT_RDWR)
-            close(clientFD)
-        }
+        // Each handler closes its own socket. Closing here too would hit a reused descriptor.
+        openSockets.withLock { $0.forEach { _ = shutdown($0, SHUT_RDWR) } }
     }
 
     private func acceptLoop() {

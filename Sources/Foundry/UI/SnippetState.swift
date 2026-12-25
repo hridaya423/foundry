@@ -298,6 +298,7 @@ final class SnippetState {
     @discardableResult
     func add(_ incoming: [StoredSnippet]) -> Int {
         flushPendingPersistence()
+        reloadIfChanged()
         var added = 0
         for var snippet in incoming {
             snippet.title = snippet.title.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -55,6 +55,15 @@ final class ClipboardHistoryStoreTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.imagesURL.path), [])
     }
 
+    func testCopyingTheSameImageAgainKeepsItsFile() throws {
+        let store = store()
+        let text = ClipboardHistoryItem(payload: .text("keep"))
+        try store.save([ClipboardHistoryItem(payload: .image(image)), text])
+        let again = ClipboardHistoryItem(payload: .image(image))
+        try store.save([again, text])
+        XCTAssertEqual(try store.imageData(signature: again.signature), image)
+    }
+
     func testImagesStayOnDiskUntilShownButCountTowardTheSizeLimit() throws {
         let store = store()
         let images = (0..<30).map { ClipboardHistoryItem(payload: .image(Data(repeating: UInt8($0), count: 64))) }

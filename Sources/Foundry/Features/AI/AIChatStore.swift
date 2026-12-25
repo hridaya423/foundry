@@ -219,6 +219,7 @@ final class AIChatStore: Sendable, AIChatStoring {
             }
             do {
                 try openIfNeeded(&state)
+                if try needsLegacyMigration(state) { return migrateLegacyJSON(&state) }
                 let threads = try selectAll(state.db, into: &state)
                 return .loaded(threads)
             } catch {
@@ -234,12 +235,14 @@ final class AIChatStore: Sendable, AIChatStoring {
             if fileManager.fileExists(atPath: databaseURL.path) == false {
                 guard legacyJSONURL != databaseURL, fileManager.fileExists(atPath: legacyJSONURL.path) else { return [] }
                 guard case let .loaded(migrated) = migrateLegacyJSON(&state) else { return [] }
-                return migrated.map {
-                    AIChatThread(id: $0.id, title: $0.title, updatedAt: $0.updatedAt, providerProfileID: $0.providerProfileID)
-                }
+                return migrated.map(Self.summary)
             }
             do {
                 try openIfNeeded(&state)
+                if try needsLegacyMigration(state) {
+                    guard case let .loaded(migrated) = migrateLegacyJSON(&state) else { return [] }
+                    return migrated.map(Self.summary)
+                }
                 return try selectThreadSummaries(state.db)
             } catch {
                 diagnostics?.log("Failed to load AI chat summaries: \(error.localizedDescription)")
@@ -284,6 +287,16 @@ final class AIChatStore: Sendable, AIChatStoring {
                 diagnostics?.log("Failed to save AI chats: \(error.localizedDescription)")
             }
         }
+    }
+
+    private static func summary(_ thread: AIChatThread) -> AIChatThread {
+        AIChatThread(id: thread.id, title: thread.title, updatedAt: thread.updatedAt, providerProfileID: thread.providerProfileID)
+    }
+
+    /// The database file exists before the migration commits, so an interrupted migration leaves it empty beside the JSON.
+    private func needsLegacyMigration(_ state: State) throws -> Bool {
+        guard legacyJSONURL != databaseURL, FileManager.default.fileExists(atPath: legacyJSONURL.path) else { return false }
+        return try selectThreadSummaries(state.db).isEmpty
     }
 
     private func migrateLegacyJSON(_ state: inout State) -> AIChatLoadResult {
@@ -331,6 +344,7 @@ final class AIChatStore: Sendable, AIChatStoring {
         try exec(handle, """
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA secure_delete = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA temp_store = MEMORY;
             PRAGMA mmap_size = 67108864;
@@ -420,6 +434,7 @@ final class AIChatStore: Sendable, AIChatStoring {
         guard hasChanges else { return }
 
         guard let db = state.db else { return }
+        var removedText = deletedIDs.isEmpty == false
         try exec(db, "BEGIN IMMEDIATE")
         do {
             for deletedID in deletedIDs {
@@ -473,6 +488,7 @@ final class AIChatStore: Sendable, AIChatStoring {
                         try bindUUID(trim, 1, thread.id)
                         sqlite3_bind_int(trim, 2, Int32(newMessages.count))
                         try stepDone(trim, db: db)
+                        removedText = true
                     }
                 }
             }
@@ -480,6 +496,9 @@ final class AIChatStore: Sendable, AIChatStoring {
         } catch {
             BestEffort.attempt("AI chat rollback") { try exec(db, "ROLLBACK") }
             throw error
+        }
+        if removedText {
+            BestEffort.attempt("AI chat checkpoint") { try exec(db, "PRAGMA wal_checkpoint(TRUNCATE)") }
         }
 
         for deletedID in deletedIDs {
@@ -605,7 +624,7 @@ final class AIChatStore: Sendable, AIChatStoring {
         var indexByID: [UUID: Int] = [:]
         var hasToolMessage: [Bool] = []
 
-        while sqlite3_step(threadStmt) == SQLITE_ROW {
+        while try stepRow(threadStmt, db: db) {
             guard let id = readUUID(threadStmt, 0) else { continue }
             let title = readText(threadStmt, 1)
             let updatedAt = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(threadStmt, 2))
@@ -623,7 +642,7 @@ final class AIChatStore: Sendable, AIChatStoring {
 
             var lastThreadID: UUID?
             var lastThreadIndex: Int = -1
-            while sqlite3_step(msgStmt) == SQLITE_ROW {
+            while try stepRow(msgStmt, db: db) {
                 guard let threadID = readUUID(msgStmt, 0), let messageID = readUUID(msgStmt, 1) else { continue }
                 let threadIndex: Int
                 if threadID == lastThreadID {
@@ -648,10 +667,10 @@ final class AIChatStore: Sendable, AIChatStoring {
         state.cachedOrder.removeAll(keepingCapacity: true)
         state.cachedOrder.reserveCapacity(threads.count)
         for index in threads.indices {
-            if hasToolMessage[index] {
-                threads[index].messages = compacted(threads[index].messages)
-            }
             let thread = threads[index]
+            if hasToolMessage[index] {
+                threads[index].messages = compacted(thread.messages)
+            }
             state.cachedThreads[thread.id] = CachedThread(
                 title: thread.title,
                 updatedAt: thread.updatedAt.timeIntervalSinceReferenceDate,
@@ -669,7 +688,7 @@ final class AIChatStore: Sendable, AIChatStoring {
         let stmt = try prepare(db, "SELECT id, title, updated_at, provider_profile_id FROM threads ORDER BY sort_order ASC")
         defer { sqlite3_finalize(stmt) }
         var threads: [AIChatThread] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try stepRow(stmt, db: db) {
             guard let id = readUUID(stmt, 0) else { continue }
             threads.append(AIChatThread(
                 id: id,
@@ -688,7 +707,7 @@ final class AIChatStore: Sendable, AIChatStoring {
         try bindUUID(stmt, 1, threadID)
         var messages: [AIChatMessage] = []
         var hasTool = false
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try stepRow(stmt, db: db) {
             guard let id = readUUID(stmt, 0) else { continue }
             let role = AIChatMessage.Role(sqliteValue: sqlite3_column_int(stmt, 1))
             if role == .tool { hasTool = true }
@@ -717,6 +736,14 @@ final class AIChatStore: Sendable, AIChatStoring {
             throw SQLiteError(message: String(cString: sqlite3_errmsg(db)))
         }
         return statement
+    }
+
+    private func stepRow(_ statement: OpaquePointer?, db: OpaquePointer?) throws -> Bool {
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw SQLiteError(message: String(cString: sqlite3_errmsg(db)))
+        }
     }
 
     private func stepDone(_ statement: OpaquePointer?, db: OpaquePointer?) throws {

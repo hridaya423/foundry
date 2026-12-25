@@ -316,6 +316,33 @@ final class BrowserProviderTests: XCTestCase {
         XCTAssertEqual(results.map(\.title), ["Fallback Entry"])
     }
 
+    func testReadingHistoryNeverTouchesTheBrowsersOwnFiles() async throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let profile = home.appendingPathComponent("Library/Application Support/Google/Chrome/Default")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let dbURL = profile.appendingPathComponent("History")
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &handle), SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        let sql = """
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE urls (id INTEGER PRIMARY KEY, title TEXT, url TEXT, last_visit_time INTEGER, visit_count INTEGER, hidden INTEGER DEFAULT 0);
+            INSERT INTO urls VALUES (1, 'Live Page', 'https://live.example', 1, 1, 0);
+            CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER);
+            INSERT INTO visits VALUES (1, 1, 1);
+            """
+        XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK)
+        let shm = URL(fileURLWithPath: dbURL.path + "-shm")
+        let wal = URL(fileURLWithPath: dbURL.path + "-wal")
+        let before = try [shm, wal, dbURL].map { try Data(contentsOf: $0) }
+
+        let results = await BrowserProvider(homeDirectory: home).results(matching: "chrome history live")
+
+        XCTAssertEqual(results.map(\.title), ["Live Page"])
+        XCTAssertEqual(try [shm, wal, dbURL].map { try Data(contentsOf: $0) }, before)
+    }
+
     func testLockedDatabaseFallsBackToTemporaryCopyUnderBeginExclusive() async throws {
         let home = temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }

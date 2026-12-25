@@ -130,7 +130,6 @@ enum AITransportSupport {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpMaximumConnectionsPerHost = 4
         configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 300
         return URLSession(configuration: configuration, delegate: AIProviderSessionDelegate(), delegateQueue: nil)
     }()
 

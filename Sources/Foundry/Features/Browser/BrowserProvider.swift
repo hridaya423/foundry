@@ -797,7 +797,7 @@ private final class BrowserLiveTabsCache: Sendable {
     private let lifetime: TimeInterval
     private let maxEntries: Int
 
-    init(lifetime: TimeInterval, maxEntries: Int = 8) {
+    init(lifetime: TimeInterval, maxEntries: Int = BrowserSource.allCases.count * 2) {
         self.lifetime = lifetime
         self.maxEntries = max(1, maxEntries)
     }
@@ -869,7 +869,7 @@ final class BrowserRecordsCache: Sendable {
     private let lifetime: TimeInterval
     private let maxEntries: Int
 
-    init(lifetime: TimeInterval = 60, maxEntries: Int = 8) {
+    init(lifetime: TimeInterval = 60, maxEntries: Int = BrowserSource.allCases.count * 2) {
         self.lifetime = lifetime
         self.maxEntries = max(1, maxEntries)
     }
@@ -1300,25 +1300,14 @@ private enum LocalSQLite {
         return "file:\(escaped)?mode=ro"
     }
 
+    /// Reads a copy: even a read-only connection to a live WAL database writes its -shm file and takes locks the browser sees.
     static func withDatabase<Value>(
         at database: URL,
         _ body: (OpaquePointer) -> StepOutcome<Value>
     ) -> Value? {
         guard FileManager.default.fileExists(atPath: database.path) else { return nil }
 
-        let directResult = openAndRun(
-            path: readOnlyURI(for: database),
-            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
-            body: body
-        )
-        switch directResult {
-        case .success(let value):
-            return value
-        case .failed:
-            return nil
-        case .busyOrLocked:
-            return withTemporaryCopy(of: database, body: body)
-        }
+        return withTemporaryCopy(of: database.resolvingSymlinksInPath(), body: body)
     }
 
     static func queryRows<Row>(

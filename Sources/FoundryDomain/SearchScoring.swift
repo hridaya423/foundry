@@ -615,7 +615,8 @@ public enum SearchScoring {
         sensitivity: SearchSensitivity
     ) -> Bool {
         if customAliases.isEmpty {
-            guard probableMatch(query: query, searchableMask: searchableMask, sensitivity: sensitivity) else { return false }
+            guard probableMatch(query: query, searchableMask: searchableMask, sensitivity: sensitivity)
+                || startsWithAlias(query, normalizedAliases) else { return false }
             return matchPrepared(query: query, normalizedTitle: normalizedTitle, normalizedSubtitle: normalizedSubtitle,
                 normalizedKeywords: normalizedKeywords, normalizedAliases: normalizedAliases,
                 sensitivity: sensitivity) != nil
@@ -652,11 +653,17 @@ public enum SearchScoring {
         } else {
             mask = normalizedCustomAliases.reduce(searchableMask) { $0 | characterMask($1) }
         }
-        guard probableMatch(query: query, searchableMask: mask, sensitivity: sensitivity) else { return false }
         let aliases = normalizedCustomAliases.isEmpty ? normalizedAliases : normalizedAliases + normalizedCustomAliases
+        guard probableMatch(query: query, searchableMask: mask, sensitivity: sensitivity)
+            || startsWithAlias(query, aliases) else { return false }
         return matchPrepared(query: query, normalizedTitle: normalizedTitle, normalizedSubtitle: normalizedSubtitle,
             normalizedKeywords: normalizedKeywords, normalizedAliases: aliases,
             sensitivity: sensitivity) != nil
+    }
+
+    /// An alias followed by input ("epoch 1700000000") matches even though the input's characters are not in the candidate.
+    private static func startsWithAlias(_ query: PreparedQuery, _ aliases: [String]) -> Bool {
+        query.tokenMasks.count > 1 && aliases.contains { $0.isEmpty == false && query.normalized.hasPrefix($0 + " ") }
     }
 
     public static func probableMatch(query: PreparedQuery, searchableMask: UInt64, sensitivity: SearchSensitivity = .medium) -> Bool {

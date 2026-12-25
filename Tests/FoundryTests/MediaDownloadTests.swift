@@ -223,7 +223,7 @@ final class MediaDownloadTests: XCTestCase {
         XCTAssertEqual(staged.filter { FileManager.default.fileExists(atPath: $0.path) }, [])
     }
 
-    func testDirectDownloadResolvesDNSOncePerHopAndReusesURLSession() async throws {
+    func testDirectDownloadResolvesDNSOncePerHopAndNeverSharesASession() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-media-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         let mp4 = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 1024)
@@ -259,11 +259,11 @@ final class MediaDownloadTests: XCTestCase {
         locator.reset()
         _ = try await service.download(urlString: "http://hop0.test:\(server.port)/hop0.mp4")
         XCTAssertEqual(locator.count, 4)
-        XCTAssertEqual(service.transportSessionCreationCount, 1, "shared URLSession must be reused across downloads")
+        XCTAssertEqual(service.transportSessionCreationCount, 2, "a pooled TLS connection must not serve another host")
         XCTAssertEqual(service.activeTransportTaskCount, 0)
     }
 
-    func testMidStreamResetAndCancellationLeaveReusedSessionHealthy() async throws {
+    func testMidStreamResetAndCancellationLeaveServiceHealthy() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-media-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         let mp4 = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 1024)
@@ -316,9 +316,8 @@ final class MediaDownloadTests: XCTestCase {
         XCTAssertLessThan(cancelStart.duration(to: .now), .milliseconds(500))
         XCTAssertEqual(service.activeTransportTaskCount, 0)
 
-        // 4. Subsequent download on the SAME reused URLSession still succeeds
+        // 4. Subsequent download still succeeds
         _ = try await service.download(urlString: "http://media.test:\(server.port)/good.mp4")
-        XCTAssertEqual(service.transportSessionCreationCount, 1)
         XCTAssertEqual(service.activeTransportTaskCount, 0)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["good.mp4"])
     }
@@ -944,6 +943,8 @@ final class MediaDownloadSelectionTests: XCTestCase {
         XCTAssertTrue(none.isEmpty)
         XCTAssertEqual(dupes, 0)
 
+        let punctuated = MediaDownloadProvider.mediaURLs(in: "https://files.example.org/Song%20(Live).mp3")
+        XCTAssertEqual(punctuated.count, 1)
         let bare = MediaDownloadProvider.mediaURLs(in: "youtube.com/watch?v=abc123")
         XCTAssertEqual(bare.count, 1)
         let shortYT = MediaDownloadProvider.mediaURLs(in: "https://youtu.be/abc123")

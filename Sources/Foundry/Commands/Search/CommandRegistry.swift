@@ -255,6 +255,10 @@ final class CommandRegistry: Sendable {
         usageRanking.hasUsage(for: resultID)
     }
 
+    func flushUsage() {
+        usageRanking.flush()
+    }
+
     /// Re-reads the usage file after a backup restore swapped it on disk.
     func reloadUsage() {
         usageRanking.reload()

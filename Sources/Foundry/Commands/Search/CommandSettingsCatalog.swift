@@ -58,9 +58,8 @@ enum CommandSettingsCatalog {
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let visibleRows = rows
             .filter { normalizedQuery.isEmpty || $0.searchText.contains(normalizedQuery) }
-            .map { (row: $0, sortKey: $0.title.lowercased()) }
             .sorted { lhs, rhs in
-                switch (lhs.row.preference.favoriteRank, rhs.row.preference.favoriteRank) {
+                switch (lhs.preference.favoriteRank, rhs.preference.favoriteRank) {
                 case let (lhsRank?, rhsRank?):
                     if lhsRank != rhsRank { return lhsRank < rhsRank }
                 case (_?, nil):
@@ -70,12 +69,8 @@ enum CommandSettingsCatalog {
                 default:
                     break
                 }
-                if lhs.sortKey != rhs.sortKey {
-                    return lhs.sortKey < rhs.sortKey
-                }
-                return lhs.row.title.localizedCaseInsensitiveCompare(rhs.row.title) == .orderedAscending
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
             }
-            .map(\.row)
         return (rows: rows, visibleRows: visibleRows)
     }
 }

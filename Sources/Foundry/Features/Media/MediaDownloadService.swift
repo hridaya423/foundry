@@ -520,27 +520,13 @@ struct CobaltMediaResponse: Equatable, Sendable {
 }
 
 private final class MediaSessionTransport: Sendable {
-    private struct SessionState {
-        var session: URLSession?
-        var creationCount = 0
-    }
-
     private let baseSession: URLSession
     private let delegate: MediaSessionDelegate
-    private let sessionState = OSAllocatedUnfairLock<SessionState>(uncheckedState: SessionState())
+    private let createdSessions = OSAllocatedUnfairLock(initialState: 0)
 
     init(baseSession: URLSession, trustEvaluator: @escaping @Sendable (SecTrust) -> Bool) {
         self.baseSession = baseSession
         self.delegate = MediaSessionDelegate(trustEvaluator: trustEvaluator)
-    }
-
-    deinit {
-        let session = sessionState.withLockUnchecked { state -> URLSession? in
-            let current = state.session
-            state.session = nil
-            return current
-        }
-        session?.invalidateAndCancel()
     }
 
     var activeTaskCount: Int {
@@ -548,19 +534,14 @@ private final class MediaSessionTransport: Sendable {
     }
 
     var sessionCreationCount: Int {
-        sessionState.withLockUnchecked { $0.creationCount }
+        createdSessions.withLock { $0 }
     }
 
-    private func sharedSession() -> URLSession {
-        sessionState.withLockUnchecked { state in
-            if let existing = state.session {
-                return existing
-            }
-            let created = URLSession(configuration: baseSession.configuration, delegate: delegate, delegateQueue: nil)
-            state.session = created
-            state.creationCount += 1
-            return created
-        }
+    /// One session per transfer. Downloads connect to pinned IP addresses, so a shared pool would reuse
+    /// a TLS connection verified for one host to reach another host on the same address.
+    private func makeSession() -> URLSession {
+        createdSessions.withLock { $0 += 1 }
+        return URLSession(configuration: baseSession.configuration, delegate: delegate, delegateQueue: nil)
     }
 
     func download(
@@ -582,12 +563,14 @@ private final class MediaSessionTransport: Sendable {
         request.setValue(pinned.host, forHTTPHeaderField: "Host")
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let session = sharedSession()
+                let session = makeSession()
+                defer { session.finishTasksAndInvalidate() }
                 let task = session.downloadTask(with: request)
-                let taskID = task.taskIdentifier
+                let taskID = ObjectIdentifier(task)
                 delegate.register(download: handle, for: taskID)
                 guard handle.attach(task: task, taskID: taskID, continuation: continuation) else {
                     delegate.removeDownload(for: taskID)
+                    task.cancel()
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -606,12 +589,14 @@ private final class MediaSessionTransport: Sendable {
         let handle = CobaltTaskHandle(policy: policy, maxBytes: maxBytes, certificateHost: request.url?.host)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let session = sharedSession()
+                let session = makeSession()
+                defer { session.finishTasksAndInvalidate() }
                 let task = session.dataTask(with: request)
-                let taskID = task.taskIdentifier
+                let taskID = ObjectIdentifier(task)
                 delegate.register(dataTask: handle, for: taskID)
                 guard handle.attach(task: task, taskID: taskID, continuation: continuation) else {
                     delegate.removeDataTask(for: taskID)
+                    task.cancel()
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -625,8 +610,8 @@ private final class MediaSessionTransport: Sendable {
 
 private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate, URLSessionTaskDelegate, Sendable {
     private struct Registry {
-        var downloads: [Int: DownloadTaskHandle] = [:]
-        var dataTasks: [Int: CobaltTaskHandle] = [:]
+        var downloads: [ObjectIdentifier: DownloadTaskHandle] = [:]
+        var dataTasks: [ObjectIdentifier: CobaltTaskHandle] = [:]
     }
 
     private let registry = OSAllocatedUnfairLock<Registry>(uncheckedState: Registry())
@@ -640,19 +625,19 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         registry.withLockUnchecked { $0.downloads.count + $0.dataTasks.count }
     }
 
-    func register(download handle: DownloadTaskHandle, for taskID: Int) {
+    func register(download handle: DownloadTaskHandle, for taskID: ObjectIdentifier) {
         registry.withLockUnchecked { $0.downloads[taskID] = handle }
     }
 
-    func removeDownload(for taskID: Int) {
+    func removeDownload(for taskID: ObjectIdentifier) {
         _ = registry.withLockUnchecked { $0.downloads.removeValue(forKey: taskID) }
     }
 
-    func register(dataTask handle: CobaltTaskHandle, for taskID: Int) {
+    func register(dataTask handle: CobaltTaskHandle, for taskID: ObjectIdentifier) {
         registry.withLockUnchecked { $0.dataTasks[taskID] = handle }
     }
 
-    func removeDataTask(for taskID: Int) {
+    func removeDataTask(for taskID: ObjectIdentifier) {
         _ = registry.withLockUnchecked { $0.dataTasks.removeValue(forKey: taskID) }
     }
 
@@ -668,11 +653,11 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         }
     }
 
-    private func lookupDownload(for taskID: Int) -> DownloadTaskHandle? {
+    private func lookupDownload(for taskID: ObjectIdentifier) -> DownloadTaskHandle? {
         registry.withLockUnchecked { $0.downloads[taskID] }
     }
 
-    private func lookupDataTask(for taskID: Int) -> CobaltTaskHandle? {
+    private func lookupDataTask(for taskID: ObjectIdentifier) -> CobaltTaskHandle? {
         registry.withLockUnchecked { $0.dataTasks[taskID] }
     }
 
@@ -683,7 +668,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         newRequest request: URLRequest,
         completionHandler: @Sendable @escaping (URLRequest?) -> Void
     ) {
-        let taskID = task.taskIdentifier
+        let taskID = ObjectIdentifier(task)
         if let download = lookupDownload(for: taskID) {
             guard let url = request.url else {
                 completionHandler(nil)
@@ -706,6 +691,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
                     pinnedRequest.setValue(pinned.host, forHTTPHeaderField: "Host")
                     completionHandler(pinnedRequest)
                 case let .failure(error):
+                    download.setPendingError(error)
                     completionHandler(nil)
                     self.cancelDownload(download, with: error)
                 }
@@ -752,7 +738,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        let taskID = task.taskIdentifier
+        let taskID = ObjectIdentifier(task)
         let download = lookupDownload(for: taskID)
         let dataTask = download == nil ? lookupDataTask(for: taskID) : nil
         let expectedHost = download?.certificateHost ?? dataTask?.certificateHost ?? host
@@ -772,7 +758,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         didReceive response: URLResponse,
         completionHandler: @Sendable @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard let handle = lookupDataTask(for: dataTask.taskIdentifier) else {
+        guard let handle = lookupDataTask(for: ObjectIdentifier(dataTask)) else {
             completionHandler(.cancel)
             return
         }
@@ -781,7 +767,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
     }
 
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let handle = lookupDataTask(for: dataTask.taskIdentifier) else { return }
+        guard let handle = lookupDataTask(for: ObjectIdentifier(dataTask)) else { return }
         if handle.append(data) == false {
             dataTask.cancel()
         }
@@ -794,7 +780,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite totalBytesExpected: Int64
     ) {
-        guard let handle = lookupDownload(for: downloadTask.taskIdentifier) else { return }
+        guard let handle = lookupDownload(for: ObjectIdentifier(downloadTask)) else { return }
         handle.didWrite(
             totalBytesWritten: totalBytesWritten,
             totalBytesExpected: totalBytesExpected,
@@ -804,7 +790,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
     }
 
     func urlSession(_: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let handle = lookupDownload(for: downloadTask.taskIdentifier) else {
+        guard let handle = lookupDownload(for: ObjectIdentifier(downloadTask)) else {
             try? FileManager.default.removeItem(at: location)
             return
         }
@@ -812,7 +798,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
     }
 
     func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let taskID = task.taskIdentifier
+        let taskID = ObjectIdentifier(task)
         let (download, dataTask) = registry.withLockUnchecked { reg -> (DownloadTaskHandle?, CobaltTaskHandle?) in
             (reg.downloads.removeValue(forKey: taskID), reg.dataTasks.removeValue(forKey: taskID))
         }
@@ -829,7 +815,7 @@ private final class CobaltTaskHandle: Sendable {
         var pendingError: Error?
         var redirectCount = 0
         var task: URLSessionDataTask?
-        var taskID: Int?
+        var taskID: ObjectIdentifier?
         var certificateHost: String?
         var didFinish = false
     }
@@ -848,7 +834,7 @@ private final class CobaltTaskHandle: Sendable {
         state.withLockUnchecked { $0.certificateHost }
     }
 
-    func attach(task: URLSessionDataTask, taskID: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) -> Bool {
+    func attach(task: URLSessionDataTask, taskID: ObjectIdentifier, continuation: CheckedContinuation<(Data, URLResponse), Error>) -> Bool {
         state.withLockUnchecked { state in
             guard !state.didFinish else { return false }
             state.task = task
@@ -894,8 +880,8 @@ private final class CobaltTaskHandle: Sendable {
         }
     }
 
-    func cancel(with error: Error) -> Int? {
-        let gathered = state.withLockUnchecked { state -> (CheckedContinuation<(Data, URLResponse), Error>?, URLSessionDataTask?, Int?) in
+    func cancel(with error: Error) -> ObjectIdentifier? {
+        let gathered = state.withLockUnchecked { state -> (CheckedContinuation<(Data, URLResponse), Error>?, URLSessionDataTask?, ObjectIdentifier?) in
             guard !state.didFinish else { return (nil, nil, nil) }
             state.didFinish = true
             state.pendingError = error
@@ -936,7 +922,7 @@ private final class CobaltTaskHandle: Sendable {
 private final class DownloadTaskHandle: Sendable {
     private struct State {
         var task: URLSessionDownloadTask?
-        var taskID: Int?
+        var taskID: ObjectIdentifier?
         var continuation: CheckedContinuation<(URL, URLResponse?), Error>?
         var temporaryURL: URL?
         var response: URLResponse?
@@ -972,7 +958,7 @@ private final class DownloadTaskHandle: Sendable {
         state.withLockUnchecked { $0.certificateHost }
     }
 
-    func attach(task: URLSessionDownloadTask, taskID: Int, continuation: CheckedContinuation<(URL, URLResponse?), Error>) -> Bool {
+    func attach(task: URLSessionDownloadTask, taskID: ObjectIdentifier, continuation: CheckedContinuation<(URL, URLResponse?), Error>) -> Bool {
         state.withLockUnchecked { state in
             guard !state.didFinish else { return false }
             state.task = task
@@ -1003,8 +989,9 @@ private final class DownloadTaskHandle: Sendable {
         state.withLockUnchecked { $0.pendingError = error }
     }
 
-    func cancel(with error: Error) -> Int? {
-        let gathered = state.withLockUnchecked { state -> (CheckedContinuation<(URL, URLResponse?), Error>?, URLSessionDownloadTask?, Int?, URL?) in
+    func cancel(with error: Error) -> ObjectIdentifier? {
+        let gathered = state.withLockUnchecked { state
+            -> (CheckedContinuation<(URL, URLResponse?), Error>?, URLSessionDownloadTask?, ObjectIdentifier?, URL?) in
             guard !state.didFinish else { return (nil, nil, nil, nil) }
             state.didFinish = true
             state.pendingError = error

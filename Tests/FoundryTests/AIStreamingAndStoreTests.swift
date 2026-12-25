@@ -519,7 +519,7 @@ final class AIStreamingAndStoreTests: XCTestCase {
 
         let finProfile = AIProviderProfile(
             name: "FIN",
-            kind: .openAICompatible,
+            kind: .openAI,
             authentication: .none,
             endpoint: "http://127.0.0.1:\(finServer.port)/v1",
             model: "m"
@@ -532,6 +532,17 @@ final class AIStreamingAndStoreTests: XCTestCase {
         )
         guard case let .failure(_, finKind) = finResponse else { return XCTFail("Expected failure on FIN truncation, got \(finResponse)") }
         XCTAssertEqual(finKind, .transient)
+
+        // Many compatible servers close a finished stream without any marker.
+        var unmarkedProfile = finProfile
+        unmarkedProfile.kind = .openAICompatible
+        let unmarked = await OpenAICompatibleTransport.respond(
+            profile: unmarkedProfile,
+            messages: [["role": "user", "content": "hi"]],
+            tools: [],
+            credentials: StaticCredentialStore(key: "k")
+        )
+        guard case .final("cut off") = unmarked else { return XCTFail("Expected the text, got \(unmarked)") }
 
         // Mid-stream TCP RST
         let rstServer = try LoopbackHTTPServer { fd, _ in
@@ -568,9 +579,9 @@ final class AIStreamingAndStoreTests: XCTestCase {
         }
         XCTAssertEqual(kind, .cancelled)
         XCTAssertEqual(AITransportSupport.session.configuration.timeoutIntervalForRequest, 60)
-        XCTAssertEqual(AITransportSupport.session.configuration.timeoutIntervalForResource, 300)
+        XCTAssertGreaterThan(AITransportSupport.session.configuration.timeoutIntervalForResource, 86_400, "long answers must not be cut off")
         XCTAssertEqual(CodexOAuthHTTP.session.configuration.timeoutIntervalForRequest, 60)
-        XCTAssertEqual(CodexOAuthHTTP.session.configuration.timeoutIntervalForResource, 300)
+        XCTAssertGreaterThan(CodexOAuthHTTP.session.configuration.timeoutIntervalForResource, 86_400, "long answers must not be cut off")
 
         let release = DispatchSemaphore(value: 0)
         let server = try LoopbackHTTPServer { _, _ in
@@ -688,6 +699,51 @@ final class AIStreamingAndStoreTests: XCTestCase {
     }
 
     // MARK: - SQLite AIChatStore Migration & 500x50 Persistence Tests
+
+    func testAppendingAfterRelaunchKeepsAnswersThatFollowDroppedToolRows() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-chat-tool-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ai-chats.json")
+        var thread = AIChatThread(title: "T", messages: [
+            AIChatMessage(role: .user, content: "u1"),
+            AIChatMessage(role: .tool, content: "complete:open_app\nSafari"),
+            AIChatMessage(role: .assistant, content: "a1")
+        ])
+        AIChatStore(url: url).save([thread])
+
+        let relaunched = AIChatStore(url: url)
+        thread = try XCTUnwrap(relaunched.load().first)
+        XCTAssertEqual(thread.messages.map(\.content), ["u1", "a1"])
+        thread.messages.append(AIChatMessage(role: .user, content: "u2"))
+        relaunched.save([thread])
+
+        XCTAssertEqual(AIChatStore(url: url).load().first?.messages.map(\.content), ["u1", "a1", "u2"])
+    }
+
+    func testInterruptedMigrationRunsAgain() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-chat-mig-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ai-chats.json")
+        _ = AIChatStore(url: url).save([])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: AIChatStore.databaseURL(for: url).path))
+        let legacy = AIChatThread(title: "Old", messages: [AIChatMessage(role: .user, content: "hello")])
+        try JSONEncoder().encode([legacy]).write(to: url)
+
+        XCTAssertEqual(AIChatStore(url: url).load().map(\.title), ["Old"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testDeletedChatTextLeavesTheDisk() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-chat-del-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AIChatStore(url: dir.appendingPathComponent("ai-chats.json"))
+        store.save([AIChatThread(title: "T", messages: [AIChatMessage(role: .user, content: "UNIQUE-SECRET-TEXT")])])
+        store.save([])
+        for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            let data = try Data(contentsOf: dir.appendingPathComponent(name))
+            XCTAssertNil(data.range(of: Data("UNIQUE-SECRET-TEXT".utf8)), name)
+        }
+    }
 
     func testAIChatStoreMigratesLegacyJSONAndPersistsLargeHistoryIncrementally() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-chat-sql-\(UUID().uuidString)")

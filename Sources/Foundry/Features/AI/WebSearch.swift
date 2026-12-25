@@ -582,7 +582,7 @@ enum WebPageTextExtractor {
     }
 
     static func extract(data: Data, limit: Int) -> String {
-        guard limit > 0, !data.isEmpty else { return "" }
+        guard limit > 0, !data.isEmpty, !data.starts(with: [0xFF, 0xFE]), !data.starts(with: [0xFE, 0xFF]) else { return "" }
         return data.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return "" }
             return extractClean(base: base, count: raw.count, limit: limit, skipBlocks: true, tagsAsSpace: true)
@@ -626,9 +626,10 @@ enum WebPageTextExtractor {
 
         func shouldContinueAfterLimit() -> Bool {
             if limit == .max { return true }
+            if out.count / 32 > limit { return false }
             let charCount = String(decoding: out, as: UTF8.self).count
             if charCount > limit { return false }
-            scalarStop = emittedScalars + (limit - charCount) + 1
+            scalarStop = emittedScalars + max(limit - charCount, emittedScalars / 8) + 1
             return true
         }
 

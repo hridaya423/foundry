@@ -7,7 +7,7 @@ import os
 final class CommandIconRepository {
     static let shared = CommandIconRepository()
 
-    nonisolated static let listIconPixels = 64
+    nonisolated static let listIconPixels = 96
     nonisolated static let listIconCost = listIconPixels * listIconPixels * 4
     nonisolated static let previewIconPixels = 192
     nonisolated static let previewIconCost = previewIconPixels * previewIconPixels * 4
