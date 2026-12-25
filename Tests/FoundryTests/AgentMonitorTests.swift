@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import Foundry
 import FoundryServices
@@ -418,6 +419,131 @@ final class AgentMonitorTests: XCTestCase {
         XCTAssertEqual(reconciled.first?.title, "Generated title")
         XCTAssertEqual(reconciled.first?.needsTitleGeneration, false)
         XCTAssertEqual(reconciled.first?.isGeneratedTitle, true)
+    }
+
+    func testProcessInfoRowExecutableNameHandlesPathsTrailingSlashesAndArgs() {
+        let trailing = ProcessInfoRow(pid: "1", startedAt: nil, args: "x", executablePath: "/usr/local/bin/claude/")
+        XCTAssertEqual(trailing.executableName, "claude")
+
+        let root = ProcessInfoRow(pid: "2", startedAt: nil, args: "x", executablePath: "/")
+        XCTAssertEqual(root.executableName, "/")
+
+        let spaces = ProcessInfoRow(
+            pid: "3",
+            startedAt: nil,
+            args: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --flag",
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        )
+        XCTAssertEqual(spaces.executableName, "Google Chrome")
+
+        let empty = ProcessInfoRow(pid: "4", startedAt: nil, args: "")
+        XCTAssertEqual(empty.executableName, "")
+    }
+
+    func testClaudeHistoryHandlesTenThousandLinesEscapesAndProbes() {
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1_000)
+        let oldMs = nowMs - Int64(10 * 24 * 60 * 60 * 1_000)
+        var lines: [String] = []
+        lines.reserveCapacity(10_010)
+        for index in 0..<9_900 {
+            lines.append(#"{"display":"Old task \#(index)","timestamp":\#(oldMs + Int64(index)),"project":"/tmp/old","sessionId":"old-\#(index % 50)"}"#)
+        }
+        let probeProject = "/Users/test/Library/Application Support/CodexBar/ClaudeProbe"
+        for index in 0..<90 {
+            lines.append(#"{"display":"/usage","timestamp":\#(nowMs - Int64(index * 1_000)),"project":"\#(probeProject)","sessionId":"probe-\#(index)"}"#)
+        }
+        let escapedLine = #"{"display":"Escaped \"quoted\" line\nsecond","pastedContents":{"1":{"k":"v"}},"#
+            + #""timestamp":\#(nowMs - 500),"project":"/tmp/proj-a","sessionId":"s-escaped"}"#
+        lines.append(escapedLine)
+        lines.append(#"{"display":"Newest prompt","timestamp":\#(nowMs),"project":"/tmp/proj-b","sessionId":"s-plain"}"#)
+        lines.append(#"{"display":"Older prompt for plain","timestamp":\#(nowMs - 2_000),"project":"/tmp/proj-b","sessionId":"s-plain"}"#)
+        lines.append("{malformed")
+
+        let cards = AgentMonitorService.claudeHistorySessions(from: lines.joined(separator: "\n"), now: now)
+        XCTAssertEqual(cards.map(\.id), ["claude.s-plain", "claude.s-escaped"])
+        XCTAssertEqual(cards[0].title, "Newest prompt")
+        XCTAssertEqual(cards[1].title, #"Escaped "quoted" line second"#)
+    }
+
+    func testOpenCodeRowsReadsDirectSQLite() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("foundry-opencode-db-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let dbURL = directory.appendingPathComponent("opencode.db")
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE session (
+            id TEXT, title TEXT, directory TEXT, model TEXT, agent TEXT,
+            time_created INTEGER, time_updated INTEGER, time_archived INTEGER
+        );
+        INSERT INTO session VALUES
+            ('s1', 'Tab\ttitle', '/tmp/proj', '{"id":"gpt-5"}', 'build', 1000, 2000, NULL),
+            ('s2', 'Archived', '/tmp/proj', '', 'build', 1000, 3000, 3500);
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+
+        let rows = try XCTUnwrap(AgentMonitorService.openCodeRows(at: dbURL.path))
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0][0], "s1")
+        XCTAssertEqual(rows[0][1], "Tab\ttitle")
+        XCTAssertEqual(rows[0][6], "2000")
+        XCTAssertNil(AgentMonitorService.openCodeRows(at: directory.appendingPathComponent("missing.db").path))
+    }
+
+    func testConcurrentWorkspaceDiffEnrichmentHandlesCommittedUnbornDeletedAndPrunesCache() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("foundry-diff-multi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let committedRepo = root.appendingPathComponent("committed")
+        try FileManager.default.createDirectory(at: committedRepo, withIntermediateDirectories: true)
+        XCTAssertTrue(runGit(["init", "-q"], in: committedRepo))
+        try Data("line1\nline2\n".utf8).write(to: committedRepo.appendingPathComponent("a.txt"))
+        XCTAssertTrue(runGit(["add", "a.txt"], in: committedRepo))
+        XCTAssertTrue(runGit(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], in: committedRepo))
+        try Data("line1\nchanged\nadded\n".utf8).write(to: committedRepo.appendingPathComponent("a.txt"))
+        try Data("extra\n".utf8).write(to: committedRepo.appendingPathComponent("u.txt"))
+
+        let unbornRepo = root.appendingPathComponent("unborn")
+        try FileManager.default.createDirectory(at: unbornRepo, withIntermediateDirectories: true)
+        XCTAssertTrue(runGit(["init", "-q"], in: unbornRepo))
+        try Data("staged1\nstaged2\n".utf8).write(to: unbornRepo.appendingPathComponent("s.txt"))
+        XCTAssertTrue(runGit(["add", "s.txt"], in: unbornRepo))
+
+        let deletedPath = root.appendingPathComponent("deleted").path
+
+        var c1 = card(.claude, "c1")
+        c1.workingDirectory = committedRepo.path
+        var c2 = card(.codex, "c2")
+        c2.workingDirectory = unbornRepo.path
+        var c3 = card(.claude, "c3")
+        c3.workingDirectory = deletedPath
+        var c4 = card(.claude, "c4")
+        c4.workingDirectory = committedRepo.path
+
+        var cache = AgentMonitorCache()
+        let now = Date()
+        cache.workspaceDiffs["/tmp/expired-workspace"] = AgentMonitorCachedDiff(
+            checkedAt: now.addingTimeInterval(-120),
+            summary: "stale"
+        )
+
+        let enriched = AgentMonitorService.enrichWithWorkspaceDiffs([c1, c2, c3, c4], cache: &cache, now: now)
+        XCTAssertNil(cache.workspaceDiffs["/tmp/expired-workspace"])
+        XCTAssertTrue(enriched[0].subtitle.contains("2 files"))
+        XCTAssertTrue(enriched[0].subtitle.contains("+2"))
+        XCTAssertTrue(enriched[0].subtitle.contains("−1"))
+        XCTAssertTrue(enriched[0].subtitle.contains("1 untracked"))
+        XCTAssertEqual(enriched[3].subtitle, enriched[0].subtitle)
+        XCTAssertTrue(enriched[1].subtitle.contains("1 file"))
+        XCTAssertTrue(enriched[1].subtitle.contains("+2"))
+        XCTAssertEqual(enriched[2].subtitle, "")
     }
 
     private func runGit(_ arguments: [String], in directory: URL) -> Bool {

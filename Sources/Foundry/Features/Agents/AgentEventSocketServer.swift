@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 import FoundryServices
-import os
 
 final class AgentEventSocketServer: Sendable {
     typealias Handler = @Sendable (AgentEventEnvelope) async -> AgentEventAck
@@ -11,18 +10,22 @@ final class AgentEventSocketServer: Sendable {
             .appendingPathComponent("Library/Application Support/Foundry/agents.sock")
     }
 
-    private struct State {
-        var socketDescriptor: Int32 = -1
-        var acceptTask: Task<Void, Never>?
-        var clientTasks: [UUID: Task<Void, Never>] = [:]
-        var generation = 0
-    }
+    private static let maxConcurrentClients = 32
+    private static let maxPayloadBytes = 1_048_576
+    private static let clientTimeoutSeconds: TimeInterval = 2
 
-    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+    private let core: Core
     private let endpoint: URL
 
     init(socketURL: URL = AgentEventSocketServer.socketURL) {
         endpoint = socketURL
+        core = Core()
+    }
+
+    deinit {
+        if core.stop() {
+            Self.removeSocket(at: endpoint.path)
+        }
     }
 
     @discardableResult
@@ -41,6 +44,10 @@ final class AgentEventSocketServer: Sendable {
         Self.removeSocket(at: socketURL.path)
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { return false }
+        guard Self.configureNonBlocking(descriptor) else {
+            close(descriptor)
+            return false
+        }
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -59,132 +66,349 @@ final class AgentEventSocketServer: Sendable {
                 Darwin.bind(descriptor, sockaddrPointer, addressLength)
             }
         }
-        guard bound == 0, listen(descriptor, 16) == 0 else {
+        guard bound == 0, listen(descriptor, 64) == 0 else {
             close(descriptor)
             Self.removeSocket(at: socketURL.path)
             return false
         }
         chmod(socketURL.path, 0o600)
 
-        state.withLock { state in
-            state.generation += 1
-            state.socketDescriptor = descriptor
-            let generation = state.generation
-            state.acceptTask = Task.detached(priority: .utility) { [weak self] in
-                await self?.acceptLoop(descriptor: descriptor, generation: generation, handler: handler)
-            }
-        }
+        core.startListening(descriptor: descriptor, handler: handler)
         return true
     }
 
     func stop() {
-        let (descriptor, acceptTask, tasks) = state.withLock { state -> (Int32, Task<Void, Never>?, [Task<Void, Never>]) in
-            let current = state.socketDescriptor
-            state.socketDescriptor = -1
-            state.generation += 1
-            let tasks = Array(state.clientTasks.values)
-            state.clientTasks.removeAll()
-            let acceptTask = state.acceptTask
-            state.acceptTask = nil
-            return (current, acceptTask, tasks)
-        }
-        acceptTask?.cancel()
-        tasks.forEach { $0.cancel() }
-        if descriptor >= 0 { close(descriptor) }
+        _ = core.stop()
         Self.removeSocket(at: endpoint.path)
     }
 
-    private func acceptLoop(descriptor: Int32, generation: Int, handler: @escaping Handler) async {
-        while Task.isCancelled == false {
-            guard isCurrent(generation) else { return }
-            let client = accept(descriptor, nil, nil)
-            guard client >= 0 else {
-                if Task.isCancelled { return }
-                continue
-            }
-            let clientID = UUID()
-            let task = Task.detached(priority: .utility) { [weak self] in
-                defer { self?.removeClient(clientID) }
-                let isActive: @Sendable () -> Bool = { [weak self] in
-                    self?.isCurrent(generation) == true
-                }
-                await Self.handle(client: client, handler: handler, isActive: isActive)
-            }
-            let shouldKeep = state.withLock { state -> Bool in
-                guard state.generation == generation, state.socketDescriptor >= 0 else { return false }
-                state.clientTasks[clientID] = task
-                return true
-            }
-            if shouldKeep == false { task.cancel() }
-        }
-    }
-
-    private static func handle(client: Int32, handler: @escaping Handler, isActive: @escaping @Sendable () -> Bool) async {
-        defer { close(client) }
-        var timeout = timeval(tv_sec: 2, tv_usec: 0)
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        let data = readRequest(from: client)
-        let ack: AgentEventAck
-        if data.isEmpty {
-            ack = .rejected(error: "Empty agent event")
-        } else if data.count > 1_048_576 {
-            ack = .rejected(error: "Agent event exceeds payload limit")
-        } else {
-            do {
-                let envelope = try JSONDecoder().decode(AgentEventEnvelope.self, from: data)
-                _ = try envelope.validated()
-                guard isActive() else { return }
-                ack = await handler(envelope)
-            } catch {
-                ack = .rejected(error: "Invalid agent event: \(error.localizedDescription)")
-            }
-        }
-
-        let encoded = BestEffort.attempt("encode agent ack") {
-            try JSONEncoder().encode(ack)
-        }
-        guard let encoded else { return }
-        writeAll(encoded, to: client)
-    }
-
-    private static func readRequest(from client: Int32) -> Data {
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while data.count <= 1_048_576 {
-            let count = buffer.withUnsafeMutableBytes { bytes in
-                read(client, bytes.baseAddress, bytes.count)
-            }
-            guard count > 0 else { break }
-            data.append(buffer, count: count)
-        }
-        return data
-    }
-
-    /// `MSG_NOSIGNAL` rather than `SO_NOSIGPIPE`: macOS refuses socket options once the client has hung up.
-    private static func writeAll(_ data: Data, to client: Int32) {
-        data.withUnsafeBytes { bytes in
-            guard let baseAddress = bytes.baseAddress else { return }
-            var offset = 0
-            while offset < data.count {
-                let count = send(client, baseAddress.advanced(by: offset), data.count - offset, MSG_NOSIGNAL)
-                guard count > 0 else { return }
-                offset += count
-            }
-        }
-    }
-
-    private func isCurrent(_ expectedGeneration: Int) -> Bool {
-        state.withLock { $0.generation == expectedGeneration && $0.socketDescriptor >= 0 }
-    }
-
-    private func removeClient(_ id: UUID) {
-        _ = state.withLock { $0.clientTasks.removeValue(forKey: id) }
+    private static func configureNonBlocking(_ descriptor: Int32) -> Bool {
+        let flags = fcntl(descriptor, F_GETFL)
+        guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        return true
     }
 
     private static func removeSocket(at path: String) {
         _ = path.withCString { pointer in
             Darwin.unlink(pointer)
+        }
+    }
+
+    private final class ClientConnection {
+        enum Phase {
+            case reading
+            case handling
+            case writing
+            case closed
+        }
+
+        let id: UInt64
+        let generation: Int
+        var fd: Int32
+        var phase: Phase = .reading
+        var buffer = Data()
+        var exceededLimit = false
+        var readSource: DispatchSourceRead?
+        var readSourceActive = false
+        var timeoutItem: DispatchWorkItem?
+        var writeSource: DispatchSourceWrite?
+        var writeSourceActive = false
+        var writeTimeoutItem: DispatchWorkItem?
+        var pendingWrite = Data()
+        var writeOffset = 0
+        var handlerTask: Task<Void, Never>?
+
+        init(id: UInt64, fd: Int32, generation: Int) {
+            self.id = id
+            self.fd = fd
+            self.generation = generation
+        }
+
+        func cancelReadAndTimeout() {
+            timeoutItem?.cancel()
+            timeoutItem = nil
+            if let readSource {
+                self.readSource = nil
+                readSource.cancel()
+            }
+        }
+
+        func cancelWriteAndTimeout() {
+            writeTimeoutItem?.cancel()
+            writeTimeoutItem = nil
+            if let writeSource {
+                self.writeSource = nil
+                writeSource.cancel()
+            }
+        }
+
+        func markClosedAndCancelAll() {
+            phase = .closed
+            handlerTask?.cancel()
+            handlerTask = nil
+            cancelReadAndTimeout()
+            cancelWriteAndTimeout()
+            closeFDIfReady()
+        }
+
+        func onReadSourceCancelled() {
+            readSourceActive = false
+            closeFDIfReady()
+        }
+
+        func onWriteSourceCancelled() {
+            writeSourceActive = false
+            closeFDIfReady()
+        }
+
+        func closeFDIfReady() {
+            guard phase == .closed, !readSourceActive, !writeSourceActive, fd >= 0 else { return }
+            close(fd)
+            fd = -1
+        }
+    }
+
+    private final class Core: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "com.foundry.agent-socket", qos: .utility)
+        private var socketDescriptor: Int32 = -1
+        private var acceptSource: DispatchSourceRead?
+        private var clients: [UInt64: ClientConnection] = [:]
+        private var generation = 0
+        private var nextClientID: UInt64 = 1
+        private var scratch = [UInt8](repeating: 0, count: 16_384)
+        private let decoder = JSONDecoder()
+        private let encoder = JSONEncoder()
+
+        func startListening(descriptor: Int32, handler: @escaping Handler) {
+            queue.sync {
+                generation += 1
+                let currentGeneration = generation
+                socketDescriptor = descriptor
+
+                let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
+                source.setEventHandler { [weak self] in
+                    self?.acceptPending(descriptor: descriptor, generation: currentGeneration, handler: handler)
+                }
+                source.setCancelHandler {
+                    close(descriptor)
+                }
+                acceptSource = source
+                source.resume()
+            }
+        }
+
+        @discardableResult
+        func stop() -> Bool {
+            queue.sync {
+                let wasActive = socketDescriptor >= 0 || acceptSource != nil || clients.isEmpty == false
+                generation += 1
+                socketDescriptor = -1
+                if let acceptSource {
+                    self.acceptSource = nil
+                    acceptSource.cancel()
+                }
+                for connection in clients.values {
+                    connection.markClosedAndCancelAll()
+                }
+                clients.removeAll()
+                return wasActive
+            }
+        }
+
+        private func acceptPending(descriptor: Int32, generation expectedGeneration: Int, handler: @escaping Handler) {
+            guard generation == expectedGeneration, socketDescriptor == descriptor else { return }
+            while true {
+                let client = accept(descriptor, nil, nil)
+                if client < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                guard clients.count < AgentEventSocketServer.maxConcurrentClients,
+                      AgentEventSocketServer.configureNonBlocking(client) else {
+                    close(client)
+                    continue
+                }
+                registerClient(client, generation: expectedGeneration, handler: handler)
+            }
+        }
+
+        private func registerClient(_ client: Int32, generation expectedGeneration: Int, handler: @escaping Handler) {
+            let clientID = nextClientID
+            nextClientID += 1
+            let connection = ClientConnection(id: clientID, fd: client, generation: expectedGeneration)
+            clients[clientID] = connection
+
+            let readSource = DispatchSource.makeReadSource(fileDescriptor: client, queue: queue)
+            connection.readSource = readSource
+            connection.readSourceActive = true
+            readSource.setEventHandler { [weak self] in
+                self?.readAvailable(clientID: clientID, handler: handler)
+            }
+            readSource.setCancelHandler {
+                connection.onReadSourceCancelled()
+            }
+
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                self?.handleReadTimeout(clientID: clientID, handler: handler)
+            }
+            connection.timeoutItem = timeoutItem
+            queue.asyncAfter(deadline: .now() + AgentEventSocketServer.clientTimeoutSeconds, execute: timeoutItem)
+            readSource.resume()
+        }
+
+        private func readAvailable(clientID: UInt64, handler: @escaping Handler) {
+            guard let connection = clients[clientID], connection.phase == .reading else { return }
+            while true {
+                let count = scratch.withUnsafeMutableBytes { bytes in
+                    Darwin.read(connection.fd, bytes.baseAddress, bytes.count)
+                }
+                if count > 0 {
+                    if connection.buffer.count + count > AgentEventSocketServer.maxPayloadBytes {
+                        connection.exceededLimit = true
+                        finishReading(connection, predecoded: nil, handler: handler)
+                        return
+                    }
+                    let sawNewline = scratch.prefix(count).contains(0x0A)
+                    connection.buffer.append(scratch, count: count)
+                    if sawNewline, let envelope = try? decoder.decode(AgentEventEnvelope.self, from: connection.buffer) {
+                        finishReading(connection, predecoded: envelope, handler: handler)
+                        return
+                    }
+                } else if count == 0 {
+                    finishReading(connection, predecoded: nil, handler: handler)
+                    return
+                } else {
+                    if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                    abortClient(connection)
+                    return
+                }
+            }
+        }
+
+        private func handleReadTimeout(clientID: UInt64, handler: @escaping Handler) {
+            guard let connection = clients[clientID], connection.phase == .reading else { return }
+            finishReading(connection, predecoded: nil, handler: handler)
+        }
+
+        private func finishReading(_ connection: ClientConnection, predecoded: AgentEventEnvelope?, handler: @escaping Handler) {
+            guard connection.phase == .reading else { return }
+            connection.phase = .handling
+            connection.cancelReadAndTimeout()
+
+            guard generation == connection.generation, socketDescriptor >= 0 else {
+                abortClient(connection)
+                return
+            }
+
+            if connection.exceededLimit {
+                sendAck(.rejected(error: "Agent event exceeds payload limit"), to: connection)
+                return
+            }
+            if connection.buffer.isEmpty {
+                sendAck(.rejected(error: "Empty agent event"), to: connection)
+                return
+            }
+
+            let envelope: AgentEventEnvelope
+            do {
+                envelope = try predecoded ?? decoder.decode(AgentEventEnvelope.self, from: connection.buffer)
+                _ = try envelope.validated()
+            } catch {
+                sendAck(.rejected(error: "Invalid agent event: \(error.localizedDescription)"), to: connection)
+                return
+            }
+            connection.buffer.removeAll(keepingCapacity: false)
+
+            let clientID = connection.id
+            let expectedGeneration = connection.generation
+            connection.handlerTask = Task(priority: .utility) { [weak self] in
+                let ack = await handler(envelope)
+                guard let self else { return }
+                self.queue.async {
+                    self.completeHandling(clientID: clientID, generation: expectedGeneration, ack: ack)
+                }
+            }
+        }
+
+        private func completeHandling(clientID: UInt64, generation expectedGeneration: Int, ack: AgentEventAck) {
+            guard let connection = clients[clientID], connection.phase == .handling else { return }
+            connection.handlerTask = nil
+            guard generation == expectedGeneration, socketDescriptor >= 0 else {
+                abortClient(connection)
+                return
+            }
+            sendAck(ack, to: connection)
+        }
+
+        private func sendAck(_ ack: AgentEventAck, to connection: ClientConnection) {
+            let encoded = BestEffort.attempt("encode agent ack") {
+                try encoder.encode(ack)
+            }
+            guard let encoded, encoded.isEmpty == false else {
+                abortClient(connection)
+                return
+            }
+            connection.phase = .writing
+            connection.pendingWrite = encoded
+            connection.writeOffset = 0
+            flushWrite(for: connection)
+        }
+
+        private func flushWrite(for connection: ClientConnection) {
+            guard connection.phase == .writing else { return }
+            while connection.writeOffset < connection.pendingWrite.count {
+                let sent = connection.pendingWrite.withUnsafeBytes { bytes -> Int in
+                    guard let baseAddress = bytes.baseAddress else { return -1 }
+                    return Darwin.send(
+                        connection.fd,
+                        baseAddress.advanced(by: connection.writeOffset),
+                        connection.pendingWrite.count - connection.writeOffset,
+                        MSG_NOSIGNAL
+                    )
+                }
+                if sent > 0 {
+                    connection.writeOffset += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    scheduleWriteSource(for: connection)
+                    return
+                } else {
+                    abortClient(connection)
+                    return
+                }
+            }
+            abortClient(connection)
+        }
+
+        private func scheduleWriteSource(for connection: ClientConnection) {
+            guard connection.writeSource == nil else { return }
+            let clientID = connection.id
+            let writeSource = DispatchSource.makeWriteSource(fileDescriptor: connection.fd, queue: queue)
+            connection.writeSource = writeSource
+            connection.writeSourceActive = true
+            writeSource.setEventHandler { [weak self] in
+                guard let self, let current = self.clients[clientID] else { return }
+                self.flushWrite(for: current)
+            }
+            writeSource.setCancelHandler {
+                connection.onWriteSourceCancelled()
+            }
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                guard let self, let current = self.clients[clientID] else { return }
+                self.abortClient(current)
+            }
+            connection.writeTimeoutItem = timeoutItem
+            queue.asyncAfter(deadline: .now() + AgentEventSocketServer.clientTimeoutSeconds, execute: timeoutItem)
+            writeSource.resume()
+        }
+
+        private func abortClient(_ connection: ClientConnection) {
+            clients.removeValue(forKey: connection.id)
+            connection.markClosedAndCancelAll()
         }
     }
 }
