@@ -77,31 +77,112 @@ enum MediaDownloadStatus: String, Sendable, Equatable {
 struct MediaDownloadItem: Identifiable, Sendable, Equatable {
     let id: UUID
     let sourceURL: String
+    let sourceHost: String
+    let sourcePageURL: URL?
+    let faviconURL: URL?
     var status: MediaDownloadStatus
     var progress: MediaDownloadProgress
+    var detailText: String
     var failure: OperationFailure?
+
+    @MainActor
+    private static let fileByteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
+    @MainActor
+    static func makeDetailText(status: MediaDownloadStatus, sourceHost: String, progress: MediaDownloadProgress) -> String {
+        if status == .completed {
+            return "\(sourceHost)  ·  Saved to \(progress.outputURLs.first?.deletingLastPathComponent().lastPathComponent ?? "download folder")"
+        }
+        if status == .cancelled { return "\(sourceHost)  ·  Download cancelled" }
+        if status == .failed { return progress.message }
+
+        var parts: [String] = []
+        if progress.totalBytes != nil || progress.bytesReceived > 0 {
+            let received = formatBytes(progress.bytesReceived)
+            parts.append(progress.totalBytes.map { "\(received) of \(formatBytes($0))" } ?? received)
+        }
+        if let speed = progress.speedBytesPerSecond, speed > 0 {
+            parts.append("\(formatBytes(Int64(speed)))/s")
+        }
+        if let eta = progress.estimatedTimeRemaining, eta.isFinite {
+            parts.append("\(formatDuration(eta)) remaining")
+        }
+        return parts.isEmpty ? progress.message : parts.joined(separator: "  ·  ")
+    }
+
+    @MainActor
+    private static func formatBytes(_ bytes: Int64) -> String {
+        fileByteFormatter.string(fromByteCount: max(bytes, 0))
+    }
+
+    private static func formatDuration(_ duration: TimeInterval) -> String {
+        let seconds = max(Int(duration.rounded()), 0)
+        if seconds >= 3_600 {
+            return String(format: "%d:%02d:%02d", seconds / 3_600, (seconds / 60) % 60, seconds % 60)
+        }
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+@MainActor
+@Observable
+final class MediaDownloadEntry {
+    var item: MediaDownloadItem
+    @ObservationIgnored let sequence: Int
+
+    init(item: MediaDownloadItem, sequence: Int) {
+        self.item = item
+        self.sequence = sequence
+    }
 }
 
 @MainActor
 @Observable
 final class MediaDownloadManager {
-    private(set) var items: [MediaDownloadItem] = []
+    private(set) var activeIDs: [UUID] = []
+    private(set) var recentIDs: [UUID] = []
+    private(set) var lastCompletedID: UUID?
+    private(set) var completionSequence = 0
+    private var itemsRevision = 0
+    @ObservationIgnored private var order: [UUID] = []
+    @ObservationIgnored private var entries: [UUID: MediaDownloadEntry] = [:]
+    @ObservationIgnored private var nextSequence = 0
     private(set) var capabilities = MediaDownloadCapabilities(
         direct: .ready(label: "Direct links · ready"),
         cobalt: .unavailable(label: "Cobalt · unavailable", reason: "The hosted API requires authorization; yt-dlp is used instead"),
         youtube: .ready(label: "YouTube · yt-dlp automatic setup")
     )
-    private var itemIndices: [UUID: Int] = [:]
     var selectedID: UUID?
     var composerText = ""
     var composerMessage: String?
 
+    var hasItems: Bool {
+        activeIDs.isEmpty == false || recentIDs.isEmpty == false
+    }
+
+    var items: [MediaDownloadItem] {
+        _ = itemsRevision
+        return order.reversed().compactMap { entries[$0]?.item }
+    }
+
     var listedItems: [MediaDownloadItem] {
-        items.filter { $0.status == .active } + items.filter { $0.status != .active }
+        activeIDs.reversed().compactMap { entries[$0]?.item } + recentIDs.reversed().compactMap { entries[$0]?.item }
     }
 
     var selectedItem: MediaDownloadItem? {
-        selectedID.flatMap { id in items.first { $0.id == id } }
+        selectedID.flatMap { entries[$0]?.item }
+    }
+
+    func entry(for id: UUID) -> MediaDownloadEntry? {
+        entries[id]
+    }
+
+    func item(for id: UUID) -> MediaDownloadItem? {
+        entries[id]?.item
     }
 
     func moveSelection(offset: Int) {
@@ -121,80 +202,155 @@ final class MediaDownloadManager {
     }
 
     var activeCount: Int {
-        items.reduce(into: 0) { count, item in
-            if item.status == .active { count += 1 }
-        }
+        activeIDs.count
     }
 
     func setCapabilities(_ capabilities: MediaDownloadCapabilities) {
         self.capabilities = capabilities
     }
 
+    private static var faviconCache: [String: URL] = [:]
+
     func start(id: UUID, sourceURL: String) {
+        let parsedURL = URL(string: sourceURL)
         let title: String
-        if let candidate = URL(string: sourceURL)?.lastPathComponent, candidate.isEmpty == false {
+        if let candidate = parsedURL?.lastPathComponent, candidate.isEmpty == false {
             title = candidate
         } else {
             title = "Media download"
         }
+        let rawHost = parsedURL?.host
+        let sourceHost: String
+        let faviconURL: URL?
+        if let rawHost, rawHost.isEmpty == false {
+            sourceHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
+            if let cached = Self.faviconCache[rawHost] {
+                faviconURL = cached
+            } else if let built = URL(string: "https://icons.duckduckgo.com/ip3/\(rawHost).ico") {
+                Self.faviconCache[rawHost] = built
+                faviconURL = built
+            } else {
+                faviconURL = nil
+            }
+        } else {
+            sourceHost = "Media"
+            faviconURL = nil
+        }
+        let starting = MediaDownloadProgress.starting(title: title)
         let item = MediaDownloadItem(
             id: id,
             sourceURL: sourceURL,
+            sourceHost: sourceHost,
+            sourcePageURL: parsedURL,
+            faviconURL: faviconURL,
             status: .active,
-            progress: .starting(title: title),
+            progress: starting,
+            detailText: starting.message,
             failure: nil
         )
-        items.removeAll { $0.id == id }
-        items.insert(item, at: 0)
-        rebuildItemIndices()
+        if entries[id] != nil {
+            order.removeAll { $0 == id }
+            activeIDs.removeAll { $0 == id }
+            recentIDs.removeAll { $0 == id }
+        }
+        nextSequence += 1
+        entries[id] = MediaDownloadEntry(item: item, sequence: nextSequence)
+        order.append(id)
+        activeIDs.append(id)
+        itemsRevision &+= 1
     }
 
     func update(id: UUID, progress: MediaDownloadProgress) {
-        guard let index = itemIndices[id] else { return }
-        guard items[index].status == .active else { return }
+        guard let entry = entries[id], entry.item.status == .active else { return }
         var displayProgress = progress
         if progress.title.hasPrefix("/") {
             displayProgress.title = URL(fileURLWithPath: progress.title).lastPathComponent
         }
-        items[index].progress = displayProgress
-        items[index].failure = nil
+        var updated = entry.item
+        updated.progress = displayProgress
+        updated.detailText = MediaDownloadItem.makeDetailText(status: .active, sourceHost: updated.sourceHost, progress: displayProgress)
+        updated.failure = nil
+        entry.item = updated
+        itemsRevision &+= 1
     }
 
     func complete(id: UUID, message: String) {
-        guard let index = itemIndices[id] else { return }
-        items[index].status = .completed
-        items[index].progress.phase = .completed
-        items[index].progress.message = message
-        items[index].failure = nil
+        guard let entry = entries[id] else { return }
+        let wasActive = entry.item.status == .active
+        var updated = entry.item
+        updated.status = .completed
+        updated.progress.phase = .completed
+        updated.progress.message = message
+        updated.detailText = MediaDownloadItem.makeDetailText(status: .completed, sourceHost: updated.sourceHost, progress: updated.progress)
+        updated.failure = nil
+        entry.item = updated
+        if wasActive { moveActiveToRecent(id: id, sequence: entry.sequence) }
+        lastCompletedID = id
+        completionSequence &+= 1
+        itemsRevision &+= 1
     }
 
     func fail(id: UUID, message: String) {
-        guard let index = itemIndices[id] else { return }
-        items[index].status = .failed
-        items[index].progress.phase = .failed
-        items[index].progress.message = message
-        items[index].failure = OperationFailure(message: message)
+        guard let entry = entries[id] else { return }
+        let wasActive = entry.item.status == .active
+        var updated = entry.item
+        updated.status = .failed
+        updated.progress.phase = .failed
+        updated.progress.message = message
+        updated.detailText = MediaDownloadItem.makeDetailText(status: .failed, sourceHost: updated.sourceHost, progress: updated.progress)
+        updated.failure = OperationFailure(message: message)
+        entry.item = updated
+        if wasActive { moveActiveToRecent(id: id, sequence: entry.sequence) }
+        itemsRevision &+= 1
     }
 
     func cancel(id: UUID) {
-        guard let index = itemIndices[id] else { return }
-        items[index].status = .cancelled
-        items[index].progress.phase = .cancelled
-        items[index].progress.message = String(localized: "Download cancelled")
-        items[index].failure = OperationFailure(message: "Download cancelled")
+        guard let entry = entries[id] else { return }
+        let wasActive = entry.item.status == .active
+        var updated = entry.item
+        updated.status = .cancelled
+        updated.progress.phase = .cancelled
+        updated.progress.message = String(localized: "Download cancelled")
+        updated.detailText = MediaDownloadItem.makeDetailText(status: .cancelled, sourceHost: updated.sourceHost, progress: updated.progress)
+        updated.failure = OperationFailure(message: "Download cancelled")
+        entry.item = updated
+        if wasActive { moveActiveToRecent(id: id, sequence: entry.sequence) }
+        itemsRevision &+= 1
     }
 
     func clearFinished() {
-        items.removeAll { $0.status != .active }
-        rebuildItemIndices()
+        guard recentIDs.isEmpty == false else { return }
+        let removed = Set(recentIDs)
+        for id in recentIDs { entries.removeValue(forKey: id) }
+        recentIDs.removeAll()
+        order.removeAll { removed.contains($0) }
+        itemsRevision &+= 1
     }
 
     func remove(id: UUID) {
-        items.removeAll { $0.id == id && $0.status != .active }
-        rebuildItemIndices()
+        guard let entry = entries[id], entry.item.status != .active else { return }
+        entries.removeValue(forKey: id)
+        recentIDs.removeAll { $0 == id }
+        order.removeAll { $0 == id }
+        itemsRevision &+= 1
     }
 
-    private func rebuildItemIndices() {
-        itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) })
+    private func moveActiveToRecent(id: UUID, sequence: Int) {
+        activeIDs.removeAll { $0 == id }
+        if let lastID = recentIDs.last, let lastSeq = entries[lastID]?.sequence, lastSeq > sequence {
+            var low = 0
+            var high = recentIDs.count
+            while low < high {
+                let mid = (low + high) / 2
+                if (entries[recentIDs[mid]]?.sequence ?? 0) < sequence {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            recentIDs.insert(id, at: low)
+        } else {
+            recentIDs.append(id)
+        }
     }
 }

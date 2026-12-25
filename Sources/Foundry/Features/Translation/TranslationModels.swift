@@ -9,10 +9,56 @@ struct TranslationLanguage: Hashable, Sendable {
         "zh-Hans": "Chinese (Simplified)", "zh-Hant": "Chinese (Traditional)",
         "ru": "Russian", "ar": "Arabic", "hi": "Hindi",
     ]
+    private static let lookup: [String: TranslationLanguage] = {
+        var map: [String: TranslationLanguage] = [:]
+        map.reserveCapacity(values.count * 2)
+        for (key, name) in values {
+            let language = TranslationLanguage(identifier: key, displayName: name)
+            map[normalize(key)] = language
+            map[normalize(name)] = language
+        }
+        return map
+    }()
+
     static func parse(_ value: String) -> Self? {
-        let input = normalize(value)
-        guard let item = values.first(where: { normalize($0.key) == input || normalize($0.value) == input }) else { return nil }
-        return Self(identifier: item.key, displayName: item.value)
+        guard let normalized = normalizeFast(value) else { return nil }
+        return lookup[normalized]
+    }
+
+    private static func normalizeFast(_ value: String) -> String? {
+        var str = value
+        enum FastResult {
+            case ascii(String)
+            case tooLong
+            case nonASCII
+        }
+        let result: FastResult = str.withUTF8 { buf in
+            var out: [UInt8] = []
+            out.reserveCapacity(min(buf.count, 24))
+            var pendingSpace = false
+            for b in buf {
+                if b >= 0x80 { return .nonASCII }
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                    if out.isEmpty == false { pendingSpace = true }
+                    continue
+                }
+                if pendingSpace {
+                    if out.count >= 24 { return .tooLong }
+                    out.append(0x20)
+                    pendingSpace = false
+                }
+                if out.count >= 24 { return .tooLong }
+                out.append((b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b)
+            }
+            return .ascii(String(decoding: out, as: UTF8.self))
+        }
+        switch result {
+        case let .ascii(normalized): return normalized.isEmpty ? nil : normalized
+        case .tooLong: return nil
+        case .nonASCII:
+            let normalized = normalize(value)
+            return normalized.isEmpty ? nil : normalized
+        }
     }
 
     private static func normalize(_ value: String) -> String {

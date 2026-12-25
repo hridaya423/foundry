@@ -67,7 +67,9 @@ final class MediaDownloadProvider: CommandProvider {
     }
 
     static func mediaURLsWithStats(in value: String) -> (urls: [URL], duplicates: Int) {
+        guard mayContainMediaURL(value) else { return ([], 0) }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty == false else { return ([], 0) }
         let detector = linkDetector
         let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
         var seen = Set<String>()
@@ -80,6 +82,54 @@ final class MediaDownloadProvider: CommandProvider {
             return false
         }
         return (urls, duplicates)
+    }
+
+    private static func mayContainMediaURL(_ value: String) -> Bool {
+        var str = value
+        return str.withUTF8 { buf -> Bool in
+            let count = buf.count
+            guard count >= 4 else { return false }
+            var i = 1
+            while i < count - 2 {
+                if buf[i] == 0x2E { // '.'
+                    let prev = buf[i - 1]
+                    let prevOK = (prev >= 0x61 && prev <= 0x7A) || (prev >= 0x41 && prev <= 0x5A)
+                        || (prev >= 0x30 && prev <= 0x39) || prev == 0x2D || prev == 0x5F
+                    if prevOK {
+                        let b0 = buf[i + 1] | 0x20
+                        let b1 = buf[i + 2] | 0x20
+                        // Match .be
+                        if b0 == 0x62 && b1 == 0x65 { return true }
+                        if i + 3 < count {
+                            let b2 = buf[i + 3] | 0x20
+                            // Match .com, .net, .app, .mp3, .mp4, .m4a, .wav, .aac, .ogg, .mov, .mkv
+                            if (b0 == 0x63 && b1 == 0x6F && b2 == 0x6D)
+                                || (b0 == 0x6E && b1 == 0x65 && b2 == 0x74)
+                                || (b0 == 0x61 && b1 == 0x70 && b2 == 0x70)
+                                || (b0 == 0x6D && b1 == 0x70 && (buf[i + 3] == 0x33 || buf[i + 3] == 0x34))
+                                || (b0 == 0x6D && buf[i + 2] == 0x34 && b2 == 0x61)
+                                || (b0 == 0x77 && b1 == 0x61 && b2 == 0x76)
+                                || (b0 == 0x61 && b1 == 0x61 && b2 == 0x63)
+                                || (b0 == 0x6F && b1 == 0x67 && b2 == 0x67)
+                                || (b0 == 0x6D && b1 == 0x6F && b2 == 0x76)
+                                || (b0 == 0x6D && b1 == 0x6B && b2 == 0x76) {
+                                return true
+                            }
+                            if i + 4 < count {
+                                let b3 = buf[i + 4] | 0x20
+                                // Match .flac, .webm
+                                if (b0 == 0x66 && b1 == 0x6C && b2 == 0x61 && b3 == 0x63)
+                                    || (b0 == 0x77 && b1 == 0x65 && b2 == 0x62 && b3 == 0x6D) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            return false
+        }
     }
 
     static func remainingInput(after value: String) -> String {

@@ -55,7 +55,44 @@ enum TimeZoneResolver {
     }
 
     private static func normalize(_ value: String) -> String {
-        value
+        var str = value
+        let ascii: String? = str.withUTF8 { buf -> String? in
+            var alreadyNormalized = true
+            var prevSpace = true
+            for i in 0..<buf.count {
+                let b = buf[i]
+                if b >= 0x80 { return nil }
+                if b == 0x20 {
+                    if prevSpace || i == buf.count - 1 { alreadyNormalized = false }
+                    prevSpace = true
+                } else {
+                    if (b >= 0x41 && b <= 0x5A) || b == 0x5F || b == 0x2E || b == 0x09 {
+                        alreadyNormalized = false
+                    }
+                    prevSpace = false
+                }
+            }
+            if alreadyNormalized { return value }
+
+            var out: [UInt8] = []
+            out.reserveCapacity(buf.count)
+            var pendingSpace = false
+            for b in buf {
+                if b == 0x2E { continue } // '.'
+                if b == 0x20 || b == 0x09 || b == 0x5F { // ' ', '\t', '_'
+                    if out.isEmpty == false { pendingSpace = true }
+                    continue
+                }
+                if pendingSpace {
+                    out.append(0x20)
+                    pendingSpace = false
+                }
+                out.append((b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b)
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+        if let ascii { return ascii }
+        return value
             .lowercased()
             .replacingOccurrences(of: "_", with: " ")
             .replacingOccurrences(of: ".", with: "")
