@@ -1,4 +1,5 @@
 import XCTest
+import os
 import FoundryDomain
 @testable import Foundry
 
@@ -26,6 +27,34 @@ final class QuicklinkTests: XCTestCase {
 
     func testNonURLTemplatesAreNotEncoded() {
         XCTAssertEqual(QuicklinkTemplate.expand("~/Notes/{argument}", argument: "a b", context: context), "~/Notes/a b")
+    }
+
+    func testOnlyPlaceholdersInTheTemplateExpand() {
+        let context = SnippetRenderContext(now: .now, locale: .current, calendar: .current, clipboard: "{selection}", selection: "report")
+        let path = QuicklinkTemplate.expand("~/Notes/{argument}/{clipboard}/{selection}", argument: "{clipboard}", context: context)
+        XCTAssertEqual(path, "~/Notes/{clipboard}/{selection}/report")
+    }
+
+    func testSearchReadsContextOnlyForDynamicLinksAndOnlyOnce() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = QuicklinkStore(url: url)
+        try store.save([
+            Quicklink(name: "Docs", link: "https://docs.dev/?q={argument}", keyword: "d"),
+            Quicklink(name: "Notes", link: "~/Notes/{argument}/{clipboard}", keyword: "n")
+        ])
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let context = self.context
+        let provider = QuicklinkProvider(store: store) {
+            reads.withLock { $0 += 1 }
+            return context
+        }
+        _ = await provider.results(matching: "d swift")
+        XCTAssertEqual(reads.withLock { $0 }, 0)
+        let notes = await provider.results(matching: "n swift")
+        let result = try XCTUnwrap(notes.first { $0.id.hasPrefix("quicklink.") })
+        XCTAssertEqual(reads.withLock { $0 }, 1)
+        XCTAssertEqual(result.secondaryActions.first?.behavior as? CopyToClipboardAction, CopyToClipboardAction("~/Notes/swift/a&b"))
     }
 
     func testPathQuicklinksOpenAsFileURLs() throws {

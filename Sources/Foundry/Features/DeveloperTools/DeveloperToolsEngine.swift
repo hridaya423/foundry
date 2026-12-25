@@ -634,11 +634,11 @@ enum DeveloperToolsEngine {
     }
 
     private static let hexColor = try! NSRegularExpression(pattern: "^#([0-9a-f]{3}|[0-9a-f]{6})$", options: .caseInsensitive)
-    private static let rgbColor = try! NSRegularExpression(pattern: #"^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$"#,
+    private static let rgbColor = try! NSRegularExpression(pattern: #"^rgb\(\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})\s*\)$"#,
         options: .caseInsensitive)
 
     static func colorConversions(for value: String) -> [RadixConversion] {
-        let text = value.trimmingCharacters(in: .whitespaces)
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let whole = NSRange(text.startIndex..<text.endIndex, in: text)
         let channels: [Int]
         let isHex: Bool
@@ -649,12 +649,12 @@ enum DeveloperToolsEngine {
             isHex = true
         } else if let match = rgbColor.firstMatch(in: text, range: whole) {
             channels = (1...3).compactMap { Range(match.range(at: $0), in: text).flatMap { Int(text[$0]) } }
-            guard channels.allSatisfy({ $0 <= 255 }) else { return [] }
             isHex = false
         } else {
             return []
         }
 
+        guard channels.count == 3, channels.allSatisfy({ $0 <= 255 }) else { return [] }
         let (red, green, blue) = (Double(channels[0]) / 255, Double(channels[1]) / 255, Double(channels[2]) / 255)
         let (high, low) = (max(red, green, blue), min(red, green, blue))
         let lightness = (high + low) / 2
