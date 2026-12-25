@@ -1,3 +1,4 @@
+import Darwin
 import os
 import Foundation
 import XCTest
@@ -220,6 +221,106 @@ final class MediaDownloadTests: XCTestCase {
         let staged = fileSystem.staged
         XCTAssertEqual(staged.count, 1)
         XCTAssertEqual(staged.filter { FileManager.default.fileExists(atPath: $0.path) }, [])
+    }
+
+    func testDirectDownloadResolvesDNSOncePerHopAndReusesURLSession() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-media-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let mp4 = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 1024)
+        let server = try LocalMediaHTTPServer { path, port in
+            switch path {
+            case "/direct.mp4":
+                return .ok(contentType: "video/mp4", body: mp4)
+            case "/hop0.mp4":
+                return .redirect(to: "http://hop1.test:\(port)/hop1.mp4")
+            case "/hop1.mp4":
+                return .redirect(to: "http://hop2.test:\(port)/hop2.mp4")
+            case "/hop2.mp4":
+                return .redirect(to: "http://hop3.test:\(port)/direct.mp4")
+            default:
+                return .ok(contentType: "video/mp4", body: mp4)
+            }
+        }
+        defer { server.stop() }
+
+        let locator = CountingLoopbackLocator()
+        let service = MediaDownloadService(dependencies: .init(
+            destination: folder,
+            networkPolicy: MediaNetworkPolicy(locator: locator)
+        ))
+
+        // 0 redirects -> exactly 1 DNS lookup
+        _ = try await service.download(urlString: "http://direct.test:\(server.port)/direct.mp4")
+        XCTAssertEqual(locator.count, 1)
+        XCTAssertEqual(service.transportSessionCreationCount, 1)
+        XCTAssertEqual(service.activeTransportTaskCount, 0)
+
+        // 3 redirects -> exactly 1 + 3 = 4 additional DNS lookups
+        locator.reset()
+        _ = try await service.download(urlString: "http://hop0.test:\(server.port)/hop0.mp4")
+        XCTAssertEqual(locator.count, 4)
+        XCTAssertEqual(service.transportSessionCreationCount, 1, "shared URLSession must be reused across downloads")
+        XCTAssertEqual(service.activeTransportTaskCount, 0)
+    }
+
+    func testMidStreamResetAndCancellationLeaveReusedSessionHealthy() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-media-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let mp4 = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 1024)
+        let server = try LocalMediaHTTPServer { path, _ in
+            switch path {
+            case "/reset.mp4":
+                return .midStreamReset(declaredLength: 65_536, initialChunk: mp4)
+            case "/hang.mp4":
+                return .hangAfterHeaders(declaredLength: 65_536)
+            case "/blocked-redirect.mp4":
+                return .redirect(to: "http://127.0.0.1/secret.mp4")
+            default:
+                return .ok(contentType: "video/mp4", body: mp4)
+            }
+        }
+        defer { server.stop() }
+
+        let service = MediaDownloadService(dependencies: .init(
+            destination: folder,
+            networkPolicy: MediaNetworkPolicy(locator: CountingLoopbackLocator())
+        ))
+
+        // 1. Mid-stream TCP RST
+        do {
+            _ = try await service.download(urlString: "http://media.test:\(server.port)/reset.mp4")
+            XCTFail("Expected mid-stream reset to fail")
+        } catch {}
+        XCTAssertEqual(service.activeTransportTaskCount, 0)
+
+        // 2. Redirect to private IP is blocked cleanly
+        do {
+            _ = try await service.download(urlString: "http://media.test:\(server.port)/blocked-redirect.mp4")
+            XCTFail("Expected redirect to 127.0.0.1 to fail")
+        } catch {
+            XCTAssertEqual(error as? MediaNetworkPolicyFailure, .blockedDestination)
+        }
+        XCTAssertEqual(service.activeTransportTaskCount, 0)
+
+        // 3. Cancellation of a hung stream completes promptly
+        let task = Task {
+            try await service.download(urlString: "http://media.test:\(server.port)/hang.mp4")
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        let cancelStart = ContinuousClock.now
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertLessThan(cancelStart.duration(to: .now), .milliseconds(500))
+        XCTAssertEqual(service.activeTransportTaskCount, 0)
+
+        // 4. Subsequent download on the SAME reused URLSession still succeeds
+        _ = try await service.download(urlString: "http://media.test:\(server.port)/good.mp4")
+        XCTAssertEqual(service.transportSessionCreationCount, 1)
+        XCTAssertEqual(service.activeTransportTaskCount, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["good.mp4"])
     }
 
     private func servedService(destination: URL, fileSystem: any MediaArtifactFileSystem = FileManager.default) -> MediaDownloadService {
@@ -468,6 +569,147 @@ private struct EmptyMediaNetworkLocator: MediaNetworkAddressLocating {
 
 private struct StaticPublicMediaNetworkLocator: MediaNetworkAddressLocating {
     func addresses(for _: String) -> [String] { ["93.184.216.34"] }
+}
+
+private final class CountingLoopbackLocator: MediaNetworkAddressLocating {
+    private let calls = OSAllocatedUnfairLock(initialState: 0)
+    var count: Int { calls.withLock { $0 } }
+    func reset() { calls.withLock { $0 = 0 } }
+    func addresses(for _: String) -> [String] {
+        calls.withLock { $0 += 1 }
+        return ["localhost"]
+    }
+}
+
+private final class LocalMediaHTTPServer: Sendable {
+    enum Behavior: Sendable {
+        case ok(contentType: String, body: Data)
+        case redirect(to: String)
+        case midStreamReset(declaredLength: Int, initialChunk: Data)
+        case hangAfterHeaders(declaredLength: Int)
+    }
+
+    private let listenFD: Int32
+    let port: UInt16
+    private let handler: @Sendable (String, UInt16) -> Behavior
+    private let state = OSAllocatedUnfairLock(initialState: (stopped: false, heldFDs: [Int32]()))
+
+    init(handler: @escaping @Sendable (String, UInt16) -> Behavior) throws {
+        self.handler = handler
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, listen(fd, 64) == 0 else {
+            close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &addrLen)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    func stop() {
+        let held = state.withLock { state -> [Int32] in
+            state.stopped = true
+            let fds = state.heldFDs
+            state.heldFDs.removeAll()
+            return fds
+        }
+        shutdown(listenFD, SHUT_RDWR)
+        close(listenFD)
+        for fd in held {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+    }
+
+    private func acceptLoop() {
+        while state.withLock({ !$0.stopped }) {
+            let clientFD = accept(listenFD, nil, nil)
+            if clientFD < 0 { break }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.handle(clientFD: clientFD)
+            }
+        }
+    }
+
+    private func handle(clientFD: Int32) {
+        var noSigPipe: Int32 = 1
+        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while state.withLock({ !$0.stopped }) {
+            let count = recv(clientFD, &buffer, buffer.count, 0)
+            guard count > 0 else { break }
+            let requestText = String(decoding: buffer.prefix(count), as: UTF8.self)
+            let firstLine = requestText.split(separator: "\r\n", maxSplits: 1).first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let path = parts.count >= 2 ? String(parts[1]) : "/"
+
+            switch handler(path, port) {
+            case let .ok(contentType, body):
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n"
+                sendAll(Data(header.utf8) + body, to: clientFD)
+            case let .redirect(to):
+                let header = "HTTP/1.1 302 Found\r\nLocation: \(to)\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                sendAll(Data(header.utf8), to: clientFD)
+            case let .midStreamReset(declaredLength, initialChunk):
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: \(declaredLength)\r\nConnection: close\r\n\r\n"
+                sendAll(Data(header.utf8) + initialChunk, to: clientFD)
+                var lg = linger(l_onoff: 1, l_linger: 0)
+                setsockopt(clientFD, SOL_SOCKET, SO_LINGER, &lg, socklen_t(MemoryLayout<linger>.size))
+                close(clientFD)
+                return
+            case let .hangAfterHeaders(declaredLength):
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: \(declaredLength)\r\n\r\n"
+                sendAll(Data(header.utf8), to: clientFD)
+                let shouldClose = state.withLock { state -> Bool in
+                    if state.stopped { return true }
+                    state.heldFDs.append(clientFD)
+                    return false
+                }
+                if shouldClose { close(clientFD) }
+                return
+            }
+        }
+        close(clientFD)
+    }
+
+    private func sendAll(_ data: Data, to fd: Int32) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let sent = send(fd, base.advanced(by: written), raw.count - written, 0)
+                if sent <= 0 { break }
+                written += sent
+            }
+        }
+    }
 }
 
 private final class ServedMediaURLProtocol: URLProtocol {

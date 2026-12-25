@@ -94,6 +94,7 @@ enum MediaNetworkPolicyFailure: Error, Equatable, LocalizedError {
 
 struct MediaNetworkPolicy: Sendable {
     private static let reservations = DestinationReservations()
+    private static let dnsQueue = DispatchQueue(label: "app.foundry.media.dns", qos: .utility, attributes: .concurrent)
 
     let locator: any MediaNetworkAddressLocating
     let maxRedirects: Int
@@ -106,13 +107,18 @@ struct MediaNetworkPolicy: Sendable {
     }
 
     func validate(_ url: URL) throws {
-        guard ["http", "https"].contains(url.scheme?.lowercased()) else { throw MediaNetworkPolicyFailure.blockedDestination }
-        guard let host = url.host, host.isEmpty == false, isPublic(host: host) else { throw MediaNetworkPolicyFailure.blockedDestination }
+        _ = try resolvePublicAddresses(for: url)
+    }
+
+    func validateAsync(_ url: URL) async throws {
+        try await runDNS {
+            try self.validate(url)
+        }
     }
 
     func pinnedURL(for url: URL) throws -> (url: URL, host: String) {
-        try validate(url)
-        guard let host = url.host, let address = locator.addresses(for: host).first(where: { !Self.isBlockedIP($0) }) else {
+        let (host, addresses) = try resolvePublicAddresses(for: url)
+        guard let address = addresses.first else {
             throw MediaNetworkPolicyFailure.blockedDestination
         }
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -121,12 +127,83 @@ struct MediaNetworkPolicy: Sendable {
         return (pinned, host)
     }
 
+    func pinnedURLAsync(for url: URL) async throws -> (url: URL, host: String) {
+        try await runDNS {
+            try self.pinnedURL(for: url)
+        }
+    }
+
     func validateRedirect(from sourceURL: URL? = nil, to url: URL, count: Int) throws {
+        try validateRedirectRules(from: sourceURL, to: url, count: count)
+        try validate(url)
+    }
+
+    func pinnedRedirectURL(from sourceURL: URL? = nil, to url: URL, count: Int) throws -> (url: URL, host: String) {
+        try validateRedirectRules(from: sourceURL, to: url, count: count)
+        return try pinnedURL(for: url)
+    }
+
+    func validateRedirectOffQueue(
+        from sourceURL: URL? = nil,
+        to url: URL,
+        count: Int,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        Self.dnsQueue.async {
+            do {
+                try self.validateRedirect(from: sourceURL, to: url, count: count)
+                completion(.success(()))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    func pinnedRedirectURLOffQueue(
+        from sourceURL: URL? = nil,
+        to url: URL,
+        count: Int,
+        completion: @escaping @Sendable (Result<(url: URL, host: String), Error>) -> Void
+    ) {
+        Self.dnsQueue.async {
+            do {
+                completion(.success(try self.pinnedRedirectURL(from: sourceURL, to: url, count: count)))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    private func validateRedirectRules(from sourceURL: URL?, to url: URL, count: Int) throws {
         guard count < maxRedirects else { throw MediaNetworkPolicyFailure.tooManyRedirects }
         if sourceURL?.scheme?.lowercased() == "https", url.scheme?.lowercased() == "http" {
             throw MediaNetworkPolicyFailure.blockedDestination
         }
-        try validate(url)
+    }
+
+    private func resolvePublicAddresses(for url: URL) throws -> (host: String, addresses: [String]) {
+        guard ["http", "https"].contains(url.scheme?.lowercased()) else { throw MediaNetworkPolicyFailure.blockedDestination }
+        guard let host = url.host, host.isEmpty == false else { throw MediaNetworkPolicyFailure.blockedDestination }
+        let lowerHost = host.lowercased()
+        if lowerHost == "localhost" || lowerHost.hasSuffix(".localhost") { throw MediaNetworkPolicyFailure.blockedDestination }
+        if Self.isBlockedIP(host) { throw MediaNetworkPolicyFailure.blockedDestination }
+        let addresses = locator.addresses(for: host)
+        guard addresses.isEmpty == false, addresses.allSatisfy({ !Self.isBlockedIP($0) }) else {
+            throw MediaNetworkPolicyFailure.blockedDestination
+        }
+        return (host, addresses)
+    }
+
+    private func runDNS<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.dnsQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     func validate(response: HTTPURLResponse, prefix: Data, receivedBytes: Int64) throws {
@@ -185,14 +262,6 @@ struct MediaNetworkPolicy: Sendable {
 
     func releaseDestination(_ destination: URL) {
         Self.reservations.release(destination.standardizedFileURL.path)
-    }
-
-    private func isPublic(host: String) -> Bool {
-        if host.lowercased() == "localhost" || host.hasSuffix(".localhost") { return false }
-        if Self.isBlockedIP(host) { return false }
-        let addresses = locator.addresses(for: host)
-        guard addresses.isEmpty == false else { return false }
-        return addresses.allSatisfy { !Self.isBlockedIP($0) }
     }
 
     private static func isBlockedIP(_ value: String) -> Bool {
