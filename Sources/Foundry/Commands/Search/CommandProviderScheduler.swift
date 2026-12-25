@@ -266,12 +266,8 @@ private actor ProviderExecutionGate {
     }
 
     private var current: ActiveOperation?
-    private var orphaned: [UInt64: Task<ProviderOperationResult<[CommandResult]>, Never>] = [:]
     private var latestGeneration: UInt64 = 0
     private var nextOperationID: UInt64 = 0
-
-    private static let cancelGracePeriod: Duration = .milliseconds(25)
-    private static let maxOrphanedTasks = 2
 
     func task(
         for key: String,
@@ -287,40 +283,19 @@ private actor ProviderExecutionGate {
         latestGeneration &+= 1
         let generation = latestGeneration
 
-        if let existing = current {
-            existing.task.cancel()
-            let graceDeadline = min(deadline, ContinuousClock().now.advanced(by: Self.cancelGracePeriod))
-            _ = await waitForCompletion(of: existing.task, until: graceDeadline)
-            guard Task.isCancelled == false, generation == latestGeneration else { return nil }
-            if let stillCurrent = current, stillCurrent.id == existing.id {
-                while orphaned.count >= Self.maxOrphanedTasks {
-                    guard let oldest = oldestRunningTask() else { break }
-                    let completed = await waitForCompletion(of: oldest, until: deadline)
-                    guard Task.isCancelled == false, generation == latestGeneration else { return nil }
-                    if completed == false && orphaned.count >= Self.maxOrphanedTasks {
-                        return nil
-                    }
-                }
-                if let stillActive = current, stillActive.id == existing.id {
-                    orphaned[stillActive.id] = stillActive.task
-                    current = nil
-                }
+        while let existing = current {
+            if existing.key == key {
+                return existing.task
             }
-        }
-
-        while orphaned.count >= Self.maxOrphanedTasks {
-            guard let oldest = oldestRunningTask() else { break }
-            let completed = await waitForCompletion(of: oldest, until: deadline)
+            existing.task.cancel()
+            let completed = await waitForCompletion(of: existing.task, until: deadline)
             guard Task.isCancelled == false, generation == latestGeneration else { return nil }
-            if completed == false && orphaned.count >= Self.maxOrphanedTasks {
+            if completed == false, current?.id == existing.id {
                 return nil
             }
         }
 
         guard Task.isCancelled == false, generation == latestGeneration else { return nil }
-        if let current, current.key == key {
-            return current.task
-        }
 
         nextOperationID &+= 1
         let operationID = nextOperationID
@@ -331,13 +306,6 @@ private actor ProviderExecutionGate {
         }
         current = ActiveOperation(id: operationID, key: key, task: task)
         return task
-    }
-
-    private func oldestRunningTask() -> Task<ProviderOperationResult<[CommandResult]>, Never>? {
-        if let oldestOrphan = orphaned.min(by: { $0.key < $1.key })?.value {
-            return oldestOrphan
-        }
-        return current?.task
     }
 
     private func waitForCompletion(
@@ -368,6 +336,5 @@ private actor ProviderExecutionGate {
         if current?.id == id {
             current = nil
         }
-        orphaned.removeValue(forKey: id)
     }
 }
