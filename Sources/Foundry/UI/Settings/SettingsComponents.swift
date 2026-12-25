@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import os
 import SwiftUI
 import FoundryDomain
 
@@ -615,20 +616,81 @@ struct CommandSettingsIcon: View {
     }
 }
 
+/// Fast cached app and folder display names that avoid LaunchServices
+/// probing (`FileManager.displayName(atPath:)`) during SwiftUI body passes.
+enum AppDisplayNameCache {
+    private static let appNames = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    private static let folderNames = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+
+    static func appName(for bundleID: String) -> String {
+        if let cached = appNames.withLock({ $0[bundleID] }) {
+            return cached
+        }
+        let resolved = resolveAppName(for: bundleID)
+        appNames.withLock { $0[bundleID] = resolved }
+        return resolved
+    }
+
+    static func resolveAppName(for bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return bundleID
+        }
+        return appBundleDisplayName(at: url)
+    }
+
+    static func appBundleDisplayName(at url: URL) -> String {
+        if let bundle = Bundle(url: url) {
+            if let display = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, display.isEmpty == false {
+                return display
+            }
+            if let name = bundle.object(forInfoDictionaryKey: "CFBundleName") as? String, name.isEmpty == false {
+                return name
+            }
+        }
+        return url.deletingPathExtension().lastPathComponent
+    }
+
+    static func folderDisplayName(for path: String) -> String {
+        if let cached = folderNames.withLock({ $0[path] }) {
+            return cached
+        }
+        let expanded = (path as NSString).expandingTildeInPath
+        let resolved = resolveFolderDisplayName(atExpandedPath: expanded)
+        folderNames.withLock { $0[path] = resolved }
+        return resolved
+    }
+
+    static func resolveFolderDisplayName(atExpandedPath expanded: String) -> String {
+        if expanded == "/" { return "/" }
+        let trimmed = expanded.hasSuffix("/") ? String(expanded.dropLast()) : expanded
+        let last = (trimmed as NSString).lastPathComponent
+        if last.hasSuffix(".app") {
+            return appBundleDisplayName(at: URL(fileURLWithPath: trimmed))
+        }
+        return last.isEmpty ? expanded : last
+    }
+
+    static func clearForTesting() {
+        appNames.withLock { $0.removeAll() }
+        folderNames.withLock { $0.removeAll() }
+    }
+}
+
 /// Excluded-apps editor: removable chips for current bundle IDs plus a
 /// running-app picker, with a manual bundle-ID field as the escape hatch.
 struct ExcludedAppsRow: View {
+    struct RunningApp: Identifiable, Equatable {
+        let id: String
+        let name: String
+    }
+
     let title: String
     let bundleIDs: [String]
     let commit: ([String]) -> Void
 
     @State private var manualID = ""
-
-    private var runningApps: [NSRunningApplication] {
-        NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
-            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
-    }
+    @State private var runningApps: [RunningApp] = []
+    @State private var resolvedNames: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -639,10 +701,8 @@ struct ExcludedAppsRow: View {
                     .frame(width: 112, alignment: .leading)
 
                 Menu {
-                    ForEach(runningApps, id: \.bundleIdentifier) { app in
-                        if let bundleID = app.bundleIdentifier {
-                            Button(app.localizedName ?? bundleID) { add(bundleID) }
-                        }
+                    ForEach(runningApps) { app in
+                        Button(app.name) { add(app.id) }
                     }
                     if runningApps.isEmpty {
                         Text("No running apps")
@@ -652,6 +712,7 @@ struct ExcludedAppsRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .onHover { hovering in if hovering { refreshRunningApps() } }
                 .accessibilityLabel("Add a running app to the exclusion list")
 
                 Spacer()
@@ -660,15 +721,16 @@ struct ExcludedAppsRow: View {
             if bundleIDs.isEmpty == false {
                 FlowLayout(spacing: 6) {
                     ForEach(bundleIDs, id: \.self) { bundleID in
+                        let name = resolvedNames[bundleID] ?? Self.appName(for: bundleID)
                         HStack(spacing: 5) {
-                            Text(appName(for: bundleID))
+                            Text(name)
                                 .lineLimit(1)
                             Button { remove(bundleID) } label: {
                                 Image(systemName: "xmark")
                                     .font(FoundryTheme.Glyph.xs)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Remove \(appName(for: bundleID))")
+                            .accessibilityLabel("Remove \(name)")
                         }
                         .font(FoundryTheme.caption)
                         .foregroundStyle(FoundryTheme.textSecondary)
@@ -698,11 +760,35 @@ struct ExcludedAppsRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 12)
+        .onAppear {
+            refreshRunningApps()
+            populateNames(for: bundleIDs)
+        }
+        .onChange(of: bundleIDs) { _, updated in
+            populateNames(for: updated)
+        }
     }
 
-    private func appName(for bundleID: String) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return bundleID }
-        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    static func appName(for bundleID: String) -> String {
+        AppDisplayNameCache.appName(for: bundleID)
+    }
+
+    private func populateNames(for ids: [String]) {
+        for bundleID in ids where resolvedNames[bundleID] == nil {
+            resolvedNames[bundleID] = Self.appName(for: bundleID)
+        }
+    }
+
+    private func refreshRunningApps() {
+        var seen = Set<String>()
+        runningApps = NSWorkspace.shared.runningApplications
+            .compactMap { app -> RunningApp? in
+                guard app.activationPolicy == .regular,
+                      let bundleID = app.bundleIdentifier,
+                      seen.insert(bundleID).inserted else { return nil }
+                return RunningApp(id: bundleID, name: app.localizedName ?? bundleID)
+            }
+            .sorted { $0.name < $1.name }
     }
 
     private func add(_ bundleID: String) {

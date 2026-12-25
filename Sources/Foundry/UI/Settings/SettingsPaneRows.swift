@@ -297,5 +297,6 @@ struct AISettingsSection: View {
                 }
             }
         }
+        .onAppear { state.refreshCredentialStatus() }
     }
 }

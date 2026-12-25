@@ -30,7 +30,10 @@ final class SettingsStore {
     var quicklinkSiteIcons = true
     var checkForUpdates = true
     var commandSettingsQuery = "" {
-        didSet { rebuildCommandRows() }
+        didSet {
+            guard oldValue != commandSettingsQuery else { return }
+            refilterVisibleCommandRows()
+        }
     }
     var commandDescriptors: [CommandDescriptor] = []
     var commandPreferences: [String: CommandPreference] = [:]
@@ -42,6 +45,11 @@ final class SettingsStore {
     var configLoadError: String? = nil
     var expandedCommandID: String?
     private var commandCatalogTask: Task<Void, Never>?
+    private var sortedCommandRows: [CommandSettingsRowModel] = []
+    private var descriptorByID: [String: CommandDescriptor] = [:]
+    private var sortedCommandRowsVersion = 0
+    private var lastFilteredQuery = ""
+    private var lastFilteredVersion = -1
 
     let configService: ConfigService
     let diagnostics: DiagnosticsService
@@ -263,6 +271,23 @@ final class SettingsStore {
         }
     }
 
+    func loadBackupAsync(from url: URL) async -> FoundryBackup? {
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<FoundryBackup, Error> in
+            do {
+                return .success(try FoundryBackup.decode(Data(contentsOf: url)))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case let .success(backup):
+            return backup
+        case let .failure(error):
+            settingsPersistenceError = (error as? LocalizedError)?.errorDescription ?? "Could not read the backup."
+            return nil
+        }
+    }
+
     func sensitiveChanges(in backup: FoundryBackup) -> [String] {
         backup.sensitiveChanges(from: configService.current, scriptDirectories: ScriptDirectoryStore.shared.directories)
     }
@@ -272,7 +297,8 @@ final class SettingsStore {
             // The restore replaces config.json wholesale — a debounced write
             // of the pre-restore snapshot must not land on top of it.
             configService.discardPending()
-            try backup.restore()
+            let localTrust = configService.current.localState.trustedScriptDirectories
+            try backup.restore(currentTrustedScriptDirectories: localTrust)
             try configService.reload()
             // restore() wrote script dirs into the pre-reload snapshot;
             // re-apply them onto the restored config.
@@ -293,10 +319,80 @@ final class SettingsStore {
         let catalog = CommandSettingsCatalog.build(
             descriptors: commandDescriptors,
             preferences: commandPreferences,
-            query: commandSettingsQuery
+            query: ""
         )
         commandRows = catalog.rows
-        visibleCommandRows = catalog.visibleRows
+        sortedCommandRows = catalog.visibleRows
+        descriptorByID = Dictionary(
+            commandDescriptors
+                .filter { CommandSettingsCatalog.isSystemSettingsPane($0.id) == false }
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        sortedCommandRowsVersion &+= 1
+        refilterVisibleCommandRows(forceFullScan: true)
+    }
+
+    private func refilterVisibleCommandRows(forceFullScan: Bool = false) {
+        if sortedCommandRows.isEmpty, commandDescriptors.isEmpty == false {
+            rebuildCommandRows()
+            return
+        }
+        let normalizedQuery = commandSettingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedQuery.isEmpty {
+            visibleCommandRows = sortedCommandRows
+            lastFilteredQuery = ""
+            lastFilteredVersion = sortedCommandRowsVersion
+            return
+        }
+        let source: [CommandSettingsRowModel]
+        if forceFullScan == false,
+           lastFilteredVersion == sortedCommandRowsVersion,
+           lastFilteredQuery.isEmpty == false,
+           normalizedQuery.contains(lastFilteredQuery) {
+            source = visibleCommandRows
+        } else {
+            source = sortedCommandRows
+        }
+        visibleCommandRows = source.filter { $0.searchText.contains(normalizedQuery) }
+        lastFilteredQuery = normalizedQuery
+        lastFilteredVersion = sortedCommandRowsVersion
+    }
+
+    private func updateSingleCommandRow(for commandID: String, preference: CommandPreference) {
+        guard let descriptor = descriptorByID[commandID],
+              let sortedIndex = sortedCommandRows.firstIndex(where: { $0.id == commandID }) else {
+            rebuildCommandRows()
+            return
+        }
+        let previousRank = sortedCommandRows[sortedIndex].preference.favoriteRank
+        let updated = CommandSettingsRowModel(descriptor: descriptor, preference: preference)
+        if let rowIndex = commandRows.firstIndex(where: { $0.id == commandID }) {
+            commandRows[rowIndex] = updated
+        }
+        if previousRank == preference.favoriteRank {
+            sortedCommandRows[sortedIndex] = updated
+        } else {
+            sortedCommandRows.remove(at: sortedIndex)
+            let insertIndex = sortedCommandRows.firstIndex { Self.isCommandRowOrderedBefore(updated, $0) } ?? sortedCommandRows.endIndex
+            sortedCommandRows.insert(updated, at: insertIndex)
+        }
+        sortedCommandRowsVersion &+= 1
+        refilterVisibleCommandRows(forceFullScan: true)
+    }
+
+    private static func isCommandRowOrderedBefore(_ lhs: CommandSettingsRowModel, _ rhs: CommandSettingsRowModel) -> Bool {
+        switch (lhs.preference.favoriteRank, rhs.preference.favoriteRank) {
+        case let (lhsRank?, rhsRank?):
+            if lhsRank != rhsRank { return lhsRank < rhsRank }
+        case (_?, nil):
+            return true
+        case (nil, _?):
+            return false
+        default:
+            break
+        }
+        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
     }
 
     func commandPreference(for commandID: String) -> CommandPreference {
@@ -540,7 +636,7 @@ final class SettingsStore {
     func updateCommandPreference(_ preference: CommandPreference, for commandID: String) {
         let previous = commandPreferences[commandID]
         commandPreferences[commandID] = preference
-        rebuildCommandRows()
+        updateSingleCommandRow(for: commandID, preference: preference)
         do {
             try configService.updateCommandPreference(preference, for: commandID)
             settingsPersistenceError = nil
@@ -551,7 +647,7 @@ final class SettingsStore {
             } else {
                 commandPreferences.removeValue(forKey: commandID)
             }
-            rebuildCommandRows()
+            updateSingleCommandRow(for: commandID, preference: previous ?? CommandPreference())
             showSettingsPersistenceError(error)
         }
         panel?.session.refreshFavorites()
