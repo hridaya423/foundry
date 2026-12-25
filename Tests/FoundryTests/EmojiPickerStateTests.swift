@@ -129,6 +129,38 @@ final class EmojiPickerStateTests: XCTestCase {
         XCTAssertTrue(state.visibleEmoji.contains { $0.value == "👋🏼" })
     }
 
+    func testEmojiCatalogHasNoRedundantNameOrDuplicateKeywords() throws {
+        let url = try XCTUnwrap(Bundle.packagedResources?.url(forResource: "emoji", withExtension: "tsv"))
+        let content = try String(contentsOf: url, encoding: .utf8)
+        let lines = content.split(separator: "\n")
+        XCTAssertEqual(lines.count, 3_944)
+
+        for line in lines {
+            let parts = line.split(separator: "\t", maxSplits: 2)
+            XCTAssertGreaterThanOrEqual(parts.count, 2)
+            guard parts.count == 3 else { continue }
+            let name = parts[1].lowercased()
+            let nameTokens = Set(name.split(separator: " ").map(String.init))
+            var seen = Set<String>()
+            for rawKeyword in parts[2].split(separator: "|") {
+                let keyword = rawKeyword.lowercased()
+                XCTAssertNotEqual(keyword, name, "redundant full name in keywords for \(parts[0])")
+                XCTAssertFalse(nameTokens.contains(keyword), "redundant name token '\(keyword)' for \(parts[0])")
+                XCTAssertTrue(seen.insert(keyword).inserted, "duplicate keyword '\(keyword)' for \(parts[0])")
+            }
+        }
+
+        let state = EmojiPickerState(localState: LocalStateStore())
+        for (query, expected) in [
+            ("smile", "😀"), ("wave", "👋"), ("thumbs", "👍"), ("heart", "❤️"), ("fire", "🔥"),
+            ("flag", "🏁"), ("cat", "🐱"), ("food", "😋"), ("arrow", "→"), ("check", "✅"),
+            ("face in clouds", "😶‍🌫️"), ("clown face", "🤡"),
+        ] {
+            state.query = query
+            XCTAssertTrue(state.visibleEmoji.contains { $0.value == expected }, "query '\(query)' should match \(expected)")
+        }
+    }
+
     func testASCIIAndNonASCIIQueriesMatchExpectedItemsAndSelectionTracksCache() {
         let state = EmojiPickerState(localState: LocalStateStore())
         state.query = "PIZZA"
