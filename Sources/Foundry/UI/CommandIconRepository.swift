@@ -246,7 +246,15 @@ final class CommandIconRepository {
         )
         NSGraphicsContext.restoreGraphicsState()
         guard let cgImage = context.makeImage() else { return nil }
-        return NSImage(cgImage: cgImage, size: pointSize)
+        return makeSingleRepImage(cgImage: cgImage, pointSize: pointSize)
+    }
+
+    private nonisolated static func makeSingleRepImage(cgImage: CGImage, pointSize: NSSize) -> NSImage {
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        rep.size = pointSize
+        let image = NSImage(size: pointSize)
+        image.addRepresentation(rep)
+        return image
     }
 
     private nonisolated static func rasterizeRemoteIcon(
@@ -270,7 +278,10 @@ final class CommandIconRepository {
                             width: max(CGFloat(cgImage.width) / 2, 1),
                             height: max(CGFloat(cgImage.height) / 2, 1)
                         )
-                        return (NSImage(cgImage: cgImage, size: pointSize), max(cgImage.width * cgImage.height * 4, 1))
+                        return (
+                            makeSingleRepImage(cgImage: cgImage, pointSize: pointSize),
+                            max(cgImage.width * cgImage.height * 4, 1)
+                        )
                     }
                 }
             }
