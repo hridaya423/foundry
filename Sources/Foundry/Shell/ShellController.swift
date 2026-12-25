@@ -254,6 +254,10 @@ extension ShellController: ShellPort {
         panelState.settings.setLauncherHotkeyFailed(false)
     }
 
+    func unregisterCommandHotkeys() {
+        hotkeyController.unregisterCommandHotkeys()
+    }
+
     func commandPreferencesChanged() {
         registerCommandHotkeys()
     }

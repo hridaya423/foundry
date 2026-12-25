@@ -9,6 +9,7 @@ import FoundryServices
 @MainActor
 protocol ShellPort: AnyObject {
     func hotkeyChanged(_ hotkey: FoundryHotkey) throws
+    func unregisterCommandHotkeys()
     func commandPreferencesChanged()
     func menuBarIconVisibilityChanged(_ visible: Bool)
     func panelHeightChanged(_ height: CGFloat)

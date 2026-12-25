@@ -585,12 +585,13 @@ final class SettingsStore {
             commandHotkeyIssues[commandID] = String(localized: "\(hotkey.displayName) is already used by \(name).")
             return
         }
+        let retry = commandHotkeyIssues[commandID] != nil
         commandHotkeyIssues[commandID] = nil
         var preference = commandPreference(for: commandID)
         preference.globalHotkey = hotkey.map {
             CommandHotkey(keyCode: $0.keyCode, modifiers: $0.modifiers, displayName: $0.displayName)
         }
-        updateCommandPreference(preference, for: commandID)
+        updateCommandPreference(preference, for: commandID, retryHotkey: retry)
     }
 
     @discardableResult
@@ -633,14 +634,18 @@ final class SettingsStore {
         (commandPreferences.values.compactMap(\.favoriteRank).max() ?? -1) + 1
     }
 
-    func updateCommandPreference(_ preference: CommandPreference, for commandID: String) {
+    func updateCommandPreference(_ preference: CommandPreference, for commandID: String, retryHotkey: Bool = false) {
         let previous = commandPreferences[commandID]
         commandPreferences[commandID] = preference
         updateSingleCommandRow(for: commandID, preference: preference)
         do {
             try configService.updateCommandPreference(preference, for: commandID)
             settingsPersistenceError = nil
-            shell?.commandPreferencesChanged()
+            let oldHotkey = previous?.isEnabled == true ? previous?.globalHotkey : nil
+            let newHotkey = preference.isEnabled ? preference.globalHotkey : nil
+            if oldHotkey != newHotkey || (retryHotkey && newHotkey != nil) {
+                shell?.commandPreferencesChanged()
+            }
         } catch {
             if let previous {
                 commandPreferences[commandID] = previous

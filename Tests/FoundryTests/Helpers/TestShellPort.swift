@@ -7,6 +7,7 @@ import FoundryDomain
 @MainActor
 final class RecordingShellPort: ShellPort {
     var onHotkeyChanged: ((FoundryHotkey) throws -> Void)?
+    var onUnregisterCommandHotkeys: (() -> Void)?
     var onCommandPreferencesChanged: (() -> Void)?
     var onMenuBarIconVisibilityChanged: ((Bool) -> Void)?
     var onPanelHeightChanged: ((CGFloat) -> Void)?
@@ -25,6 +26,7 @@ final class RecordingShellPort: ShellPort {
     var onCloseQuickLook: (() -> Void)?
 
     func hotkeyChanged(_ hotkey: FoundryHotkey) throws { try onHotkeyChanged?(hotkey) }
+    func unregisterCommandHotkeys() { onUnregisterCommandHotkeys?() }
     func commandPreferencesChanged() { onCommandPreferencesChanged?() }
     func menuBarIconVisibilityChanged(_ visible: Bool) { onMenuBarIconVisibilityChanged?(visible) }
     func panelHeightChanged(_ height: CGFloat) { onPanelHeightChanged?(height) }

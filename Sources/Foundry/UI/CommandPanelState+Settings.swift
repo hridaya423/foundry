@@ -21,14 +21,16 @@ extension CommandPanelState {
         settings.rebuildCommandRows()
         session.refreshFavorites()
         session.refreshResults()
-        shell?.commandPreferencesChanged()
         shell?.snippetExpansionChanged()
         shell?.menuBarIconVisibilityChanged(config.showMenuBarIcon)
+        // The restored launcher may take a chord previously held by a command.
+        shell?.unregisterCommandHotkeys()
         do {
             try shell?.hotkeyChanged(config.hotkey)
         } catch {
             diagnostics.log("Failed to register restored hotkey: \(error.localizedDescription)")
             settings.setLauncherHotkeyFailed(true)
         }
+        shell?.commandPreferencesChanged()
     }
 }
