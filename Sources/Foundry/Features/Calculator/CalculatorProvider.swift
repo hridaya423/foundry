@@ -504,12 +504,12 @@ final class CalculatorProvider: CommandProvider {
     private static func findRoot(_ function: (Double) -> Double?) -> Double? {
         let directCandidates: [Double] = [0, 1, -1, 2, -2, 10, -10, 100, -100]
         for candidate in directCandidates {
-            if let value = function(candidate), abs(value) < 0.000000001 {
+            if let value = function(candidate), value == 0 {
                 return candidate
             }
         }
 
-        let scanPoints = rootScanPoints()
+        let scanPoints = rootScanPoints
         var previousX: Double?
         var previousY: Double?
 
@@ -520,9 +520,10 @@ final class CalculatorProvider: CommandProvider {
                 continue
             }
 
-            if abs(y) < 0.000000001 { return x }
-            if let lastX = previousX, let lastY = previousY, lastY.sign != y.sign {
-                return bisectRoot(function, lower: lastX, upper: x)
+            if y == 0 { return x }
+            if let lastX = previousX, let lastY = previousY, lastY.sign != y.sign,
+               let root = bisectRoot(function, lower: lastX, upper: x) {
+                return root
             }
 
             previousX = x
@@ -538,7 +539,7 @@ final class CalculatorProvider: CommandProvider {
         return nil
     }
 
-    private static func rootScanPoints() -> [Double] {
+    private static let rootScanPoints: [Double] = {
         var points = Set<Double>()
         for value in stride(from: -200.0, through: 200.0, by: 1.0) {
             points.insert(value)
@@ -549,17 +550,19 @@ final class CalculatorProvider: CommandProvider {
             points.insert(-value)
         }
         return points.sorted()
-    }
+    }()
 
     private static func bisectRoot(_ function: (Double) -> Double?, lower: Double, upper: Double) -> Double? {
         var low = lower
         var high = upper
         guard var lowValue = function(low), let highValue = function(high), lowValue.sign != highValue.sign else { return nil }
 
+        let tolerance = 1e-9 * min(1, max(abs(lowValue), abs(highValue)))
         for _ in 0..<80 {
             let middle = (low + high) / 2
             guard let middleValue = function(middle), middleValue.isFinite else { return nil }
-            if abs(middleValue) < 0.000000001 { return middle }
+            if middleValue == 0 || abs(middleValue) < tolerance { return middle }
+            if middle == low || middle == high { return nil }
             if lowValue.sign == middleValue.sign {
                 low = middle
                 lowValue = middleValue
@@ -568,14 +571,16 @@ final class CalculatorProvider: CommandProvider {
             }
         }
 
-        return (low + high) / 2
+        return nil
     }
 
     private static func newtonRoot(_ function: (Double) -> Double?, seed: Double) -> Double? {
         var x = seed
-        for _ in 0..<40 {
+        var tolerance = 1e-9
+        for iteration in 0..<40 {
             guard let y = function(x), y.isFinite else { return nil }
-            if abs(y) < 0.000000001 { return x }
+            if iteration == 0 { tolerance *= min(1, abs(y)) }
+            if y == 0 || abs(y) < tolerance { return x }
 
             let step = max(0.000001, abs(x) * 0.000001)
             guard let y1 = function(x + step), let y0 = function(x - step) else { return nil }
@@ -584,7 +589,7 @@ final class CalculatorProvider: CommandProvider {
 
             let next = x - y / derivative
             guard next.isFinite, abs(next) < 1_000_000_000 else { return nil }
-            if abs(next - x) < 0.000000001 { return next }
+            if next == x { return nil }
             x = next
         }
         return nil
@@ -596,6 +601,7 @@ final class CalculatorProvider: CommandProvider {
     }
 
     static func formatConversion(_ value: Double) -> String {
+        if value != 0, abs(value) < 1e-10 { return String(format: "%.3g", value) }
         if let integer = integerText(value) { return integer }
         let magnitude = abs(value)
         let digits = magnitude >= 1 ? 2 : min(12, 2 - Int(log10(magnitude).rounded(.down)))

@@ -4,6 +4,24 @@ import XCTest
 import FoundryDomain
 
 final class CalculatorTests: XCTestCase {
+    func testMalformedDecimalsAreNotImplicitProducts() {
+        for query in ["1.2.3", "1e2.3"] {
+            var parser = CalculatorParser(expression: query)
+            XCTAssertThrowsError(try parser.parse(), query)
+        }
+    }
+
+    func testNumericEdgeCases() async {
+        for (query, expected) in [
+            ("1 nm to km", ["1e-12 km"]), ("1 bit to TB", ["1.25e-13 TB"]),
+            ("1/(x-3.5)=1", ["x = 4.5"]), ("x/10000000000=0.0000000005", ["x = 5"]),
+            ("1/(x-3.5)=0", []), ("1/(x-3.1)=0", []), (".5(2)", ["1"])
+        ] {
+            let actual = await titles(for: query)
+            XCTAssertEqual(actual, expected, query)
+        }
+    }
+
     private let rateRequests = OSAllocatedUnfairLock(initialState: 0)
     private lazy var provider = CalculatorProvider(
         rateSource: { [rateRequests] _ in

@@ -4,6 +4,19 @@ import FoundryServices
 @testable import Foundry
 
 final class DateMathTests: XCTestCase {
+    func testLeapAndDigits() {
+        var utc = calendar
+        utc.timeZone = .gmt
+        let start = ISO8601DateFormatter().date(from: "2026-12-25T00:00:00Z")!
+        func result(_ query: String) -> String? {
+            DateMath.answer(for: query, now: start, calendar: utc)?.to.value
+        }
+        XCTAssertEqual(result("days until feb 29"), "431 days")
+        XCTAssertEqual(result("days since feb 29"), "1030 days")
+        XCTAssertNil(result("days until feb 29 2027"))
+        XCTAssertEqual(result("in ٣ days"), result("in 3 days"))
+    }
+
     // Friday 2026-09-11, 10:00 in New York
     private let now = ISO8601DateFormatter().date(from: "2026-09-11T14:00:00Z")!
     private var calendar: Calendar {
