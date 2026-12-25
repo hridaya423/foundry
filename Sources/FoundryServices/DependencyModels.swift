@@ -109,20 +109,24 @@ public struct CapabilityRequirement: Equatable, Sendable {
         self.versionArguments = versionArguments
         self.minimumVersion = minimumVersion
     }
+    private static let dateLikeRegex = try! NSRegularExpression(pattern: #"\b\d{4}-\d{1,2}-\d{1,2}\b"#)
+    private static let minimumVersionRegex = try! NSRegularExpression(pattern: #"^v?\d+(?:\.\d+){0,2}$"#)
+    private static let embeddedVersionRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9.])v?\d+(?:\.\d+){0,2}(?![A-Za-z0-9.])"#)
+
     static func parseVersion(_ text: String, minimum: Bool = false) -> [Int]? {
-        if text.range(of: #"\b\d{4}-\d{1,2}-\d{1,2}\b"#, options: .regularExpression) != nil { return nil }
-        let pattern = minimum
-            ? #"^v?\d+(?:\.\d+){0,2}$"#
-            : #"(?<![A-Za-z0-9.])v?\d+(?:\.\d+){0,2}(?![A-Za-z0-9.])"#
-        let regex = try! NSRegularExpression(pattern: pattern)
-        guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
-        let token: Substring
-        if let range = Range(match.range, in: text) {
-            token = text[range].drop(while: { $0 == "v" })
-        } else {
-            return nil
+        let fullRange = NSRange(text.startIndex..., in: text)
+        if dateLikeRegex.firstMatch(in: text, range: fullRange) != nil { return nil }
+        let regex = minimum ? minimumVersionRegex : embeddedVersionRegex
+        guard let match = regex.firstMatch(in: text, range: fullRange),
+              let range = Range(match.range, in: text) else { return nil }
+        let token = text[range].drop(while: { $0 == "v" })
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        var values: [Int] = []
+        values.reserveCapacity(parts.count)
+        for part in parts {
+            guard let number = Int(part) else { return nil }
+            values.append(number)
         }
-        let values = token.split(separator: ".").compactMap { Int($0) }
-        return values.count == token.filter({ $0 == "." }).count + 1 ? values : nil
+        return values.isEmpty ? nil : values
     }
 }
