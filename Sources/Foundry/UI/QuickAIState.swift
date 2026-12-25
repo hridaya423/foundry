@@ -216,6 +216,7 @@ final class QuickAIState {
     private func performQuickAI(prompt: String, persistUserMessage: Bool = true, threadID: UUID, requestID: UUID) async {
         guard isCurrentQuickAIRequest(requestID, threadID: threadID) else { return }
         isQuickAILoading = true
+        quickAILastFailedPrompt = nil
         quickAIError = nil
         quickAIStatus = String(localized: "Thinking")
         quickAIResponse = ""
@@ -223,10 +224,8 @@ final class QuickAIState {
         var response = ""
         let clock = ContinuousClock()
         var lastResponsePublication = clock.now
-        let priorMessages = quickAIThreads.first(where: { $0.id == threadID })
-            .map { Array($0.messages.filter { $0.role == .user || $0.role == .assistant }.suffix(10)) } ?? []
-        let conversationContext = AIConversationContext.build(from: priorMessages)
-        let profileID = quickAIThreads.first(where: { $0.id == threadID })?.providerProfileID
+        let conversationContext = AIConversationContext.build(from: activeThread?.messages ?? [], retrying: !persistUserMessage)
+        let profileID = activeProfileID
         if persistUserMessage, let index = quickAIThreads.firstIndex(where: { $0.id == threadID }) {
             quickAIThreads[index].messages.append(AIChatMessage(role: .user, content: prompt))
             quickAIThreads[index].updatedAt = .now
@@ -292,6 +291,7 @@ final class QuickAIState {
     func finishCancelled(prompt: String, partial: String, threadID: UUID) {
         isQuickAILoading = false
         quickAIResponse = partial
+        quickAILastFailedPrompt = nil
         guard partial.isEmpty == false, let index = quickAIThreads.firstIndex(where: { $0.id == threadID }) else {
             quickAIStatus = String(localized: "Stopped")
             quickAILastFailedPrompt = prompt
