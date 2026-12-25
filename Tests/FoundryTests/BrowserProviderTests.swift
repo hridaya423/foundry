@@ -557,4 +557,49 @@ final class FirefoxNativeHostLaunchTests: XCTestCase {
         XCTAssertTrue(FirefoxNativeHost.isLaunch(firefoxLaunch))
         XCTAssertFalse(FirefoxNativeHost.isLaunch(["/Applications/Foundry.app/Contents/MacOS/Foundry"]))
     }
+
+    func testFirefoxNativeHostWritesRawValidObjectAndSkipsInvalidPayloads() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fx-host-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outputURL = root.appendingPathComponent("nested/firefox-tabs.json")
+
+        let firstPayload = Data(#"{"tabs":[{"title":"Café 🚀","url":"https://example.com/1"}]}"#.utf8)
+        let invalidArray = Data(#"[1, 2, 3]"#.utf8)
+        let invalidJSON = Data(#"{"tabs": [broken"#.utf8)
+        let secondPayload = Data(#"{"tabs":[{"title":"Second","url":"https://example.com/2","pinned":true,"count":42}]}"#.utf8)
+
+        var stream = Data()
+        for payload in [firstPayload, invalidArray, invalidJSON, secondPayload] {
+            var length = UInt32(payload.count).littleEndian
+            withUnsafeBytes(of: &length) { stream.append(contentsOf: $0) }
+            stream.append(payload)
+        }
+
+        let pipe = Pipe()
+        pipe.fileHandleForWriting.write(stream)
+        try pipe.fileHandleForWriting.close()
+
+        FirefoxNativeHost.run(input: pipe.fileHandleForReading, outputURL: outputURL)
+
+        let written = try Data(contentsOf: outputURL)
+        XCTAssertEqual(written, secondPayload)
+    }
+
+    func testFirefoxNativeHostEnforcesMaxMessageLengthCap() throws {
+        let pipe = Pipe()
+        var oversize = UInt32(FirefoxNativeHost.maxMessageLength + 1).littleEndian
+        var header = Data()
+        withUnsafeBytes(of: &oversize) { header.append(contentsOf: $0) }
+        pipe.fileHandleForWriting.write(header)
+        try pipe.fileHandleForWriting.close()
+
+        XCTAssertNil(FirefoxNativeHost.readMessageData(from: pipe.fileHandleForReading))
+    }
+
+    func testFirefoxJSONObjectValidatorRejectsMalformedUTF8AndSyntax() {
+        XCTAssertTrue(FirefoxNativeHost.isValidJSONObjectPayload(Data(#"{"a":1,"b":[true,false,null,-3.14e+2],"c":"hi\n\u0041"}"#.utf8)))
+        XCTAssertFalse(FirefoxNativeHost.isValidJSONObjectPayload(Data(#"[]"#.utf8)))
+        XCTAssertFalse(FirefoxNativeHost.isValidJSONObjectPayload(Data(#"{"a":1} trailing"#.utf8)))
+        XCTAssertFalse(FirefoxNativeHost.isValidJSONObjectPayload(Data([0x7B, 0x22, 0xFF, 0x22, 0x3A, 0x31, 0x7D])))
+    }
 }

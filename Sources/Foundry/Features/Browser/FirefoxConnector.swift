@@ -112,6 +112,8 @@ enum FirefoxNativeTabsStore {
 }
 
 enum FirefoxNativeHost {
+    static let maxMessageLength = 16 * 1024 * 1024
+
     /// Firefox starts a host with the manifest path and the extension ID; it has no field for extra arguments.
     static func isLaunch(_ arguments: [String]) -> Bool {
         arguments.contains("--firefox-native-host") || arguments.contains(FirefoxConnectorInstaller.extensionID)
@@ -119,38 +121,46 @@ enum FirefoxNativeHost {
 
     static func run() {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        while let message = readMessage() {
-            let data = BestEffort.attempt("encode firefox message") {
-                try JSONSerialization.data(withJSONObject: message, options: [])
-            }
-            guard let data else { continue }
-            let url = FirefoxNativeTabsStore.url(home: home)
-            BestEffort.attempt("prepare firefox tabs store") {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        run(input: .standardInput, outputURL: FirefoxNativeTabsStore.url(home: home))
+    }
+
+    static func run(input: FileHandle, outputURL: URL) {
+        let directory = outputURL.deletingLastPathComponent()
+        var preparedDirectory = false
+
+        while let payload = readMessageData(from: input) {
+            guard isValidJSONObjectPayload(payload) else { continue }
+            if preparedDirectory == false {
+                BestEffort.attempt("prepare firefox tabs store") {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                }
+                preparedDirectory = true
             }
             BestEffort.attempt("write firefox tabs") {
-                try data.write(to: url, options: .atomic)
+                try payload.write(to: outputURL, options: .atomic)
             }
         }
     }
 
-    private static func readMessage() -> [String: Any]? {
-        guard let header = readExactly(4) else { return nil }
-        let length = header.enumerated().reduce(UInt32(0)) { result, item in
-            result | UInt32(item.element) << UInt32(item.offset * 8)
-        }
-        guard length > 0, let payload = readExactly(Int(length)) else { return nil }
-        let raw = BestEffort.attempt("parse firefox message") {
-            try JSONSerialization.jsonObject(with: payload)
-        }
-        guard let object = raw as? [String: Any] else { return nil }
-        return object
+    static func readMessageData(from input: FileHandle) -> Data? {
+        guard let header = readExactly(4, from: input) else { return nil }
+        let length = UInt32(header[0])
+            | (UInt32(header[1]) << 8)
+            | (UInt32(header[2]) << 16)
+            | (UInt32(header[3]) << 24)
+        guard length > 0, length <= UInt32(maxMessageLength) else { return nil }
+        return readExactly(Int(length), from: input)
     }
 
-    private static func readExactly(_ count: Int) -> Data? {
+    static func isValidJSONObjectPayload(_ data: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: data)) is [String: Any]
+    }
+
+    private static func readExactly(_ count: Int, from input: FileHandle) -> Data? {
         var data = Data()
+        data.reserveCapacity(count)
         while data.count < count {
-            let chunk = FileHandle.standardInput.readData(ofLength: count - data.count)
+            let chunk = input.readData(ofLength: count - data.count)
             guard chunk.isEmpty == false else { return nil }
             data.append(chunk)
         }

@@ -17,8 +17,28 @@ final class AgentMonitorState {
     var selectedSessionID: String?
 
     var shelfSessions: [AgentSessionCard] {
-        let filtered = AgentShelfView.sessions(for: selectedProvider, in: sessions)
-        return filtered.filter(\.status.isActive) + filtered.filter { $0.status.isActive == false }
+        var active: [AgentSessionCard] = []
+        var inactive: [AgentSessionCard] = []
+        if let selectedProvider {
+            for session in sessions where session.provider == selectedProvider {
+                if session.status.isActive {
+                    active.append(session)
+                } else {
+                    inactive.append(session)
+                }
+            }
+        } else {
+            active.reserveCapacity(sessions.count)
+            for session in sessions {
+                if session.status.isActive {
+                    active.append(session)
+                } else {
+                    inactive.append(session)
+                }
+            }
+        }
+        active.append(contentsOf: inactive)
+        return active
     }
 
     var selectedSession: AgentSessionCard? {
@@ -66,8 +86,8 @@ final class AgentMonitorState {
     }
 
     var hiddenCount: Int {
-        let active = sessions.filter { $0.status.isActive }
-        return max(0, active.count - min(active.count, 1))
+        let activeCount = sessions.reduce(0) { $0 + ($1.status.isActive ? 1 : 0) }
+        return max(0, activeCount - min(activeCount, 1))
     }
 
     func start() {

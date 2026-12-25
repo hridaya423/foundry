@@ -421,6 +421,147 @@ final class AgentMonitorTests: XCTestCase {
         XCTAssertEqual(reconciled.first?.isGeneratedTitle, true)
     }
 
+    func testAgentTitleFallbackMatchesReferenceOnShortEdgeCasesAnd16KBPrompt() {
+        func referenceFallbackTitle(_ prompt: String) -> String? {
+            let normalized = prompt
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard normalized.isEmpty == false else { return nil }
+            let firstSentence = normalized.split(whereSeparator: { ".!?".contains($0) }).first.map(String.init) ?? normalized
+            var title = firstSentence
+                .replacingOccurrences(of: #"^(please|can you|could you|i want to|i need to|help me)\s+"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.count > 52 {
+                title = String(title.prefix(52)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+            }
+            let cleaned = title
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`")))
+            return cleaned.isEmpty ? String(title.prefix(52)) : String(cleaned.prefix(64))
+        }
+
+        let longTail = String(repeating: " extra context words here", count: 700)
+        let prompts = [
+            "   \n\t  ",
+            "please   fix the login race. And then clean up tests",
+            "can you refactor the parser?\nMore details here",
+            "could you optimize\n\tthe search index" + longTail,
+            "i want to add dark mode",
+            "i need to fix crash",
+            "help me debug memory leak",
+            "Please keep capital P intact",
+            "...  leading ellipsis sentence. second sentence",
+            "...",
+            "\"quoted title\"",
+            "\"\"\"",
+            "please   ",
+            String(repeating: "longword ", count: 2_000),
+        ]
+
+        for prompt in prompts {
+            XCTAssertEqual(AgentTitleService.fallbackTitle(for: prompt), referenceFallbackTitle(prompt), "Mismatch for prompt prefix: \(prompt.prefix(40))")
+        }
+    }
+
+    func testRFC3339ParserMatchesFoundationISO8601DateFormatter() {
+        let formatter = ISO8601DateFormatter()
+        let samples = [
+            "2026-04-01T12:34:56Z",
+            "2026-04-01T12:34:56z",
+            "2026-04-01T12:34:56+05:30",
+            "2026-04-01T12:34:56-07:00",
+            "2026-04-01T12:34:56+0200",
+            "2024-02-29T23:59:59Z",
+            "2025-02-29T00:00:00Z",
+            "1970-01-01T00:00:00Z",
+            "2026-04-01T12:34:56.123Z",
+            "not-a-timestamp",
+            "",
+        ]
+        for sample in samples {
+            XCTAssertEqual(AgentTimestampParser.parseISO8601(sample), formatter.date(from: sample), "Mismatch for: \(sample)")
+        }
+    }
+
+    func testSessionStoreForgetsOldestEventAfterReplayLimit() async {
+        let store = AgentSessionStore()
+        let base = Date()
+        let first = AgentEventEnvelope(
+            requestID: "req-0",
+            provider: .claude,
+            sessionID: "s-ring",
+            eventID: "evt-0",
+            timestamp: base,
+            origin: .hook,
+            event: .sessionStart(metadata: nil)
+        )
+        let firstUpdate = await store.apply(first)
+        XCTAssertTrue(firstUpdate.accepted)
+
+        let dupUpdate = await store.apply(first)
+        XCTAssertFalse(dupUpdate.accepted)
+        XCTAssertEqual(dupUpdate.cards.count, 1)
+
+        // Fill remaining 2,047 replay slots
+        for i in 1..<2_048 {
+            let env = AgentEventEnvelope(
+                requestID: "req-\(i)",
+                provider: .claude,
+                sessionID: "s-ring",
+                eventID: "evt-\(i)",
+                timestamp: base.addingTimeInterval(Double(i) * 0.001),
+                origin: .hook,
+                event: .status(.working)
+            )
+            let upd = await store.apply(env)
+            XCTAssertTrue(upd.accepted)
+        }
+
+        // Still in window -> rejected
+        let stillDup = await store.apply(first)
+        XCTAssertFalse(stillDup.accepted)
+
+        // 2,049th unique event evicts evt-0
+        let evictor = AgentEventEnvelope(
+            requestID: "req-2048",
+            provider: .claude,
+            sessionID: "s-ring",
+            eventID: "evt-2048",
+            timestamp: base.addingTimeInterval(3.0),
+            origin: .hook,
+            event: .status(.working)
+        )
+        let evictUpdate = await store.apply(evictor)
+        XCTAssertTrue(evictUpdate.accepted)
+
+        // Now evt-0 with a newer timestamp is accepted again
+        let replayedAfterEviction = AgentEventEnvelope(
+            requestID: "req-0-again",
+            provider: .claude,
+            sessionID: "s-ring",
+            eventID: "evt-0",
+            timestamp: base.addingTimeInterval(4.0),
+            origin: .hook,
+            event: .status(.working)
+        )
+        let acceptedAgain = await store.apply(replayedAfterEviction)
+        XCTAssertTrue(acceptedAgain.accepted)
+    }
+
+    func testSessionEndRemovesDeepTreeAndKeepsUnrelatedSessions() async {
+        let store = AgentSessionStore()
+        let now = Date()
+        _ = await store.apply(AgentEventEnvelope(requestID: "r0", provider: .claude, sessionID: "root", timestamp: now, event: .sessionStart(metadata: nil)))
+        _ = await store.apply(AgentEventEnvelope(requestID: "r1", provider: .claude, sessionID: "c1", parentSessionID: "root", timestamp: now, event: .sessionStart(metadata: nil)))
+        _ = await store.apply(AgentEventEnvelope(requestID: "r2", provider: .claude, sessionID: "gc1", parentSessionID: "c1", timestamp: now, event: .sessionStart(metadata: nil)))
+        _ = await store.apply(AgentEventEnvelope(requestID: "r3", provider: .claude, sessionID: "other", timestamp: now, event: .sessionStart(metadata: nil)))
+        _ = await store.apply(AgentEventEnvelope(requestID: "r4", provider: .codex, sessionID: "c1", parentSessionID: "root", timestamp: now, event: .sessionStart(metadata: nil)))
+
+        let end = await store.apply(AgentEventEnvelope(requestID: "r5", provider: .claude, sessionID: "root", timestamp: now.addingTimeInterval(1), event: .sessionEnd))
+        XCTAssertTrue(end.accepted)
+        XCTAssertEqual(Set(end.cards.map(\.id)), ["claude.other", "codex.c1"])
+    }
+
     func testProcessInfoRowExecutableNameHandlesPathsTrailingSlashesAndArgs() {
         let trailing = ProcessInfoRow(pid: "1", startedAt: nil, args: "x", executablePath: "/usr/local/bin/claude/")
         XCTAssertEqual(trailing.executableName, "claude")

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import FoundryDomain
 import FoundryServices
@@ -100,9 +101,53 @@ final class ScriptDirectoryStore: Sendable {
 }
 
 final class ScriptCommandProvider: CommandProvider, Sendable {
+    private static let normalizedScriptKeywords = ["script"]
+
+    private struct DirectoryStat: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        static func read(path: String) -> DirectoryStat? {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            return DirectoryStat(
+                device: info.st_dev,
+                inode: info.st_ino,
+                mtimeSec: info.st_mtimespec.tv_sec,
+                mtimeNsec: info.st_mtimespec.tv_nsec
+            )
+        }
+    }
+
+    private struct IndexedScript: Sendable {
+        let script: ScriptCommand
+        let commandID: String
+        let normalizedTitle: String
+        let normalizedPackageName: String?
+        let titleLowerPrefix: String
+        let hasArguments: Bool
+
+        init(_ script: ScriptCommand) {
+            self.script = script
+            self.commandID = "script.\(script.path)"
+            self.normalizedTitle = SearchScoring.normalize(script.title)
+            self.normalizedPackageName = script.packageName.map(SearchScoring.normalize)
+            self.titleLowerPrefix = script.title.lowercased() + " "
+            self.hasArguments = script.arguments.isEmpty == false
+        }
+    }
+
+    private struct CachedDirectory: Sendable {
+        let modified: DirectoryStat?
+        let scripts: [ScriptCommand]
+        let entries: [IndexedScript]
+    }
+
     let id = "foundry.scripts"
     private let store: ScriptDirectoryStore
-    private let cache = OSAllocatedUnfairLock<[String: (modified: Date?, scripts: [ScriptCommand])]>(initialState: [:])
+    private let cache = OSAllocatedUnfairLock<[String: CachedDirectory]>(initialState: [:])
 
     init(store: ScriptDirectoryStore = .shared) {
         self.store = store
@@ -112,16 +157,26 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
         let query = request.query.trimmingCharacters(in: .whitespaces)
         guard query.isEmpty == false else { return [] }
         let prepared = SearchScoring.PreparedQuery(query: query)
-        return scripts().compactMap { script in
-            let id = "script.\(script.path)"
-            let aliases = request.customAliases[id] ?? []
-            if script.arguments.isEmpty == false, query.lowercased().hasPrefix(script.title.lowercased() + " ") {
+        let queryLower = query.lowercased()
+        let customAliases = request.customAliases
+
+        return indexedScripts().compactMap { entry in
+            let script = entry.script
+            let aliases = customAliases[entry.commandID] ?? []
+            if entry.hasArguments, queryLower.hasPrefix(entry.titleLowerPrefix) {
                 let argument = query.dropFirst(script.title.count).trimmingCharacters(in: .whitespaces)
-                return result(script, id: id, aliases: aliases, argument: argument)
+                return result(script, id: entry.commandID, aliases: aliases, argument: argument)
             }
-            guard SearchScoring.match(query: prepared, title: script.title, subtitle: script.packageName, keywords: ["script"], aliases: aliases,
-                sensitivity: request.sensitivity) != nil else { return nil }
-            return result(script, id: id, aliases: aliases, argument: nil)
+            let normalizedAliases = aliases.isEmpty ? [] : aliases.map(SearchScoring.normalize)
+            guard SearchScoring.matchPrepared(
+                query: prepared,
+                normalizedTitle: entry.normalizedTitle,
+                normalizedSubtitle: entry.normalizedPackageName,
+                normalizedKeywords: Self.normalizedScriptKeywords,
+                normalizedAliases: normalizedAliases,
+                sensitivity: request.sensitivity
+            ) != nil else { return nil }
+            return result(script, id: entry.commandID, aliases: aliases, argument: nil)
         }
     }
 
@@ -129,8 +184,11 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
         let needsArgument = script.arguments.contains { $0.optional == false } && (argument ?? "").isEmpty
         let primary = needsArgument
             ? CommandAction(id: "\(id).fill", title: "Enter \(script.arguments[0].placeholder)", behavior: FillQueryAction("\(script.title) "))
-            : CommandAction(id: "\(id).run", title: "Run Script", behavior: RunScriptAction(path: script.path,
-                arguments: argument.map { [$0] } ?? [], mode: script.mode))
+            : CommandAction(
+                id: "\(id).run",
+                title: "Run Script",
+                behavior: RunScriptAction(path: script.path, arguments: argument.map { [$0] } ?? [], mode: script.mode)
+            )
         let subtitle = needsArgument ? "Type \(script.arguments.map(\.placeholder).joined(separator: ", "))" : (script.packageName ?? "Script Command")
         return CommandResult(
             id: id,
@@ -149,13 +207,30 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
     }
 
     func scripts() -> [ScriptCommand] {
-        store.directories.flatMap { directory -> [ScriptCommand] in
-            let modified = FileManager.default.attributesIfPresent(atPath: directory)?[.modificationDate] as? Date
-            if let cached = cache.withLock({ $0[directory] }), cached.modified == modified { return cached.scripts }
-            let scripts = Self.scan(directory)
-            cache.withLock { $0[directory] = (modified, scripts) }
-            return scripts
+        let directories = store.directories
+        if directories.count == 1, let directory = directories.first {
+            return cachedDirectory(for: directory).scripts
         }
+        return directories.flatMap { cachedDirectory(for: $0).scripts }
+    }
+
+    private func indexedScripts() -> [IndexedScript] {
+        let directories = store.directories
+        if directories.count == 1, let directory = directories.first {
+            return cachedDirectory(for: directory).entries
+        }
+        return directories.flatMap { cachedDirectory(for: $0).entries }
+    }
+
+    private func cachedDirectory(for directory: String) -> CachedDirectory {
+        let modified = DirectoryStat.read(path: directory)
+        if let cached = cache.withLock({ $0[directory] }), cached.modified == modified {
+            return cached
+        }
+        let scripts = Self.scan(directory)
+        let entry = CachedDirectory(modified: modified, scripts: scripts, entries: scripts.map(IndexedScript.init))
+        cache.withLock { $0[directory] = entry }
+        return entry
     }
 
     static func scan(_ directory: String) -> [ScriptCommand] {

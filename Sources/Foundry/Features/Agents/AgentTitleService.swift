@@ -5,6 +5,10 @@ import FoundationModels
 #endif
 
 actor AgentTitleService {
+    private static let politePrefixes = [
+        "please ", "can you ", "could you ", "i want to ", "i need to ", "help me "
+    ]
+
     private var cache: [String: String] = [:]
     private var inFlight: Set<String> = []
 
@@ -40,26 +44,100 @@ actor AgentTitleService {
         #endif
     }
 
-    private static func fallbackTitle(for prompt: String) -> String? {
-        let normalized = prompt
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalized.isEmpty == false else { return nil }
-        let firstSentence = normalized.split(whereSeparator: { ".!?".contains($0) }).first.map(String.init) ?? normalized
-        var title = firstSentence
-            .replacingOccurrences(of: #"^(please|can you|could you|i want to|i need to|help me)\s+"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    static func fallbackTitle(for prompt: String) -> String? {
+        let collapsed = collapseWhitespacePrefix(prompt, maxSentenceChars: 256)
+        guard collapsed.isEmpty == false else { return nil }
+
+        let firstSentence = collapsed.split(whereSeparator: { $0 == "." || $0 == "!" || $0 == "?" }).first ?? collapsed[...]
+        var trimmed = stripPolitePrefix(from: firstSentence)
+        trimmed = trimWhitespace(trimmed)
+        var title = String(trimmed)
         if title.count > 52 {
-            title = String(title.prefix(52)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+            title = String(trimWhitespace(title.prefix(52))) + "…"
         }
         return normalizedTitle(title) ?? String(title.prefix(52))
     }
 
-    private static func normalizedTitle(_ value: String) -> String? {
-        let title = value
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`")))
+    static func normalizedTitle(_ value: String) -> String? {
+        let collapsed = collapseWhitespacePrefix(value, maxSentenceChars: 256, stopAtSentenceTerminator: false)
+        var start = collapsed.startIndex
+        var end = collapsed.endIndex
+        while start < end, isTitleTrimmed(collapsed[start]) {
+            start = collapsed.index(after: start)
+        }
+        while end > start {
+            let previous = collapsed.index(before: end)
+            guard isTitleTrimmed(collapsed[previous]) else { break }
+            end = previous
+        }
+        let title = collapsed[start..<end]
         guard title.isEmpty == false else { return nil }
         return String(title.prefix(64))
+    }
+
+    private static func collapseWhitespacePrefix(
+        _ input: String,
+        maxSentenceChars: Int,
+        stopAtSentenceTerminator: Bool = true
+    ) -> String {
+        var result = String()
+        result.reserveCapacity(min(input.utf8.count, maxSentenceChars))
+        var pendingSpace = false
+        var hasNonTerminator = false
+        var sentenceChars = 0
+        let maxLeadingTerminators = maxSentenceChars * 2
+
+        for character in input {
+            if character.isWhitespace || character.isNewline {
+                if result.isEmpty == false { pendingSpace = true }
+                continue
+            }
+            let isTerminator = stopAtSentenceTerminator && (character == "." || character == "!" || character == "?")
+            if isTerminator && hasNonTerminator {
+                break
+            }
+            if pendingSpace {
+                result.append(" ")
+                pendingSpace = false
+                if hasNonTerminator {
+                    sentenceChars += 1
+                    if sentenceChars >= maxSentenceChars { break }
+                }
+            }
+            result.append(character)
+            if isTerminator {
+                if result.count >= maxLeadingTerminators { break }
+            } else {
+                hasNonTerminator = true
+                sentenceChars += 1
+                if sentenceChars >= maxSentenceChars { break }
+            }
+        }
+        return result
+    }
+
+    private static func stripPolitePrefix(from value: Substring) -> Substring {
+        for prefix in politePrefixes where value.hasPrefix(prefix) {
+            return value.dropFirst(prefix.count)
+        }
+        return value
+    }
+
+    private static func trimWhitespace(_ value: Substring) -> Substring {
+        var start = value.startIndex
+        var end = value.endIndex
+        while start < end, value[start].isWhitespace || value[start].isNewline {
+            start = value.index(after: start)
+        }
+        while end > start {
+            let previous = value.index(before: end)
+            guard value[previous].isWhitespace || value[previous].isNewline else { break }
+            end = previous
+        }
+        return value[start..<end]
+    }
+
+    private static func isTitleTrimmed(_ character: Character) -> Bool {
+        character.isWhitespace || character.isNewline || character == "\"" || character == "'" || character == "`"
     }
 }

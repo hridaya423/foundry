@@ -1,7 +1,7 @@
+import Darwin
 import Foundation
 import FoundryDomain
 import FoundryServices
-import os
 
 final class AppleNotesProvider: CommandProvider {
     let id = "foundry.apple-notes"
@@ -25,17 +25,14 @@ final class AppleNotesProvider: CommandProvider {
         let search = normalizedSearch(from: request.query)
         guard search.count >= 2 else { return [] }
 
-        let notes: [AppleNoteResult]
-        switch notesCache.fetch(refresh: fetchAllNotes) {
-        case let .notes(fetched): notes = fetched
+        let index: NotesIndex
+        switch await notesCache.fetch(refresh: { self.fetchAllNotes() }) {
+        case let .notes(fetched): index = fetched
         case .denied: return [deniedResult]
         case .failed: return [failedResult]
         }
-        let needle = search.lowercased()
-        return notes
-            .filter { $0.title.lowercased().contains(needle) || $0.preview.lowercased().contains(needle) }
-            .prefix(8)
-            .map { note in
+
+        return index.search(search, limit: 8).map { note in
             CommandResult(
                 id: "apple-note.\(note.id)",
                 title: note.title,
@@ -43,8 +40,11 @@ final class AppleNotesProvider: CommandProvider {
                 icon: CommandIcon(fallback: "AN", systemName: "note.text"),
                 route: .notesSearch,
                 payload: .note(id: note.id),
-                primaryAction: CommandAction(id: "apple-note.open.\(note.id)", title: "Open in Apple Notes",
-                    behavior: RunProcessAction(path: "/usr/bin/osascript", arguments: openScriptArguments(noteID: note.id))),
+                primaryAction: CommandAction(
+                    id: "apple-note.open.\(note.id)",
+                    title: "Open in Apple Notes",
+                    behavior: RunProcessAction(path: "/usr/bin/osascript", arguments: openScriptArguments(noteID: note.id))
+                ),
                 secondaryActions: [
                     CommandAction(id: "apple-note.copy.\(note.id)", title: "Copy Preview", behavior: CopyToClipboardAction(note.preview))
                 ]
@@ -60,8 +60,11 @@ final class AppleNotesProvider: CommandProvider {
                 subtitle: "Search with: notes <text>",
                 icon: CommandIcon(fallback: "AN", systemName: "note.text"),
                 payload: .command,
-                primaryAction: CommandAction(id: "foundry.apple-notes.launch", title: "Open", behavior: RunProcessAction(path: "/usr/bin/open",
-                    arguments: ["-a", "Notes"])),
+                primaryAction: CommandAction(
+                    id: "foundry.apple-notes.launch",
+                    title: "Open",
+                    behavior: RunProcessAction(path: "/usr/bin/open", arguments: ["-a", "Notes"])
+                ),
                 secondaryActions: []
             )
         ]
@@ -76,30 +79,146 @@ final class AppleNotesProvider: CommandProvider {
         return ""
     }
 
+    struct NotesIndex: Sendable {
+        struct Entry: Sendable {
+            let offset: UInt32
+            let length: UInt32
+            let isASCII: Bool
+        }
+
+        let notes: [AppleNoteResult]
+        let arena: [UInt8]
+        let entries: [Entry]
+
+        init(notes: [AppleNoteResult]) {
+            self.notes = notes
+            var estimatedBytes = 0
+            for note in notes {
+                estimatedBytes += note.title.utf8.count + note.preview.utf8.count + 1
+            }
+            var arena: [UInt8] = []
+            arena.reserveCapacity(estimatedBytes)
+            var entries: [Entry] = []
+            entries.reserveCapacity(notes.count)
+
+            for note in notes {
+                let start = arena.count
+                let titleASCII = Self.appendNormalizedUTF8(of: note.title, into: &arena)
+                arena.append(0)
+                let previewASCII = Self.appendNormalizedUTF8(of: note.preview, into: &arena)
+                entries.append(Entry(
+                    offset: UInt32(start),
+                    length: UInt32(arena.count - start),
+                    isASCII: titleASCII && previewASCII
+                ))
+            }
+            self.arena = arena
+            self.entries = entries
+        }
+
+        func search(_ query: String, limit: Int) -> [AppleNoteResult] {
+            guard notes.isEmpty == false, limit > 0 else { return [] }
+            var needleBytes: [UInt8] = []
+            needleBytes.reserveCapacity(query.utf8.count)
+            let needleASCII = Self.appendNormalizedUTF8(of: query, into: &needleBytes)
+            guard needleBytes.isEmpty == false else { return [] }
+
+            if needleBytes.contains(0) {
+                let needle = query.lowercased()
+                return Array(notes.lazy.filter {
+                    $0.title.lowercased().contains(needle) || $0.preview.lowercased().contains(needle)
+                }.prefix(limit))
+            }
+
+            var matches: [AppleNoteResult] = []
+            matches.reserveCapacity(limit)
+            var fallbackNeedle: String?
+
+            arena.withUnsafeBytes { arenaBuffer in
+                guard let arenaBase = arenaBuffer.baseAddress else { return }
+                needleBytes.withUnsafeBytes { needleBuffer in
+                    guard let needleBase = needleBuffer.baseAddress else { return }
+                    let needleLength = needleBytes.count
+                    for index in 0..<entries.count {
+                        let entry = entries[index]
+                        let entryLength = Int(entry.length)
+                        guard entryLength >= needleLength else { continue }
+                        let found = memmem(arenaBase.advanced(by: Int(entry.offset)), entryLength, needleBase, needleLength) != nil
+                        guard found else { continue }
+                        let note = notes[index]
+                        if !entry.isASCII || !needleASCII {
+                            let needle = fallbackNeedle ?? {
+                                let lowered = query.lowercased()
+                                fallbackNeedle = lowered
+                                return lowered
+                            }()
+                            guard note.title.lowercased().contains(needle) || note.preview.lowercased().contains(needle) else { continue }
+                        }
+                        matches.append(note)
+                        if matches.count == limit { break }
+                    }
+                }
+            }
+            return matches
+        }
+
+        private static func appendNormalizedUTF8(of string: String, into arena: inout [UInt8]) -> Bool {
+            var allASCII = true
+            for byte in string.utf8 where byte >= 0x80 {
+                allASCII = false
+                break
+            }
+            if allASCII {
+                for byte in string.utf8 {
+                    if byte >= 0x41 && byte <= 0x5A {
+                        arena.append(byte &+ 0x20)
+                    } else {
+                        arena.append(byte)
+                    }
+                }
+                return true
+            }
+            let normalized = string.lowercased().precomposedStringWithCanonicalMapping
+            arena.append(contentsOf: normalized.utf8)
+            return false
+        }
+    }
+
     enum Fetch: Sendable {
-        case notes([AppleNoteResult])
+        case notes(NotesIndex)
         case denied
         case failed
     }
 
-    /// Keeps a failure for a short while too, so a slow or refused Notes is not asked again on every keystroke.
-    private final class NotesCacheBox: Sendable {
-        private let cached = OSAllocatedUnfairLock<(at: Date, fetch: Fetch)?>(initialState: nil)
+    /// Coalesces concurrent cold fetches onto one off-pool subprocess without pinning cooperative threads.
+    private actor NotesCacheCoordinator {
+        private var cached: (at: Date, fetch: Fetch)?
+        private var inFlight: Task<Fetch, Never>?
 
-        func fetch(refresh: () -> Fetch) -> Fetch {
-            cached.withLockUnchecked { cached in
-                if let cached {
-                    let ttl: TimeInterval = if case .notes = cached.fetch { 60 } else { 15 }
-                    if Date().timeIntervalSince(cached.at) < ttl { return cached.fetch }
-                }
-                let fetch = refresh()
-                cached = (Date(), fetch)
-                return fetch
+        func fetch(refresh: @escaping @Sendable () -> Fetch) async -> Fetch {
+            if let cached {
+                let ttl: TimeInterval = if case .notes = cached.fetch { 60 } else { 15 }
+                if Date().timeIntervalSince(cached.at) < ttl { return cached.fetch }
             }
+            if let inFlight {
+                return await inFlight.value
+            }
+            let task = Task<Fetch, Never> {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        continuation.resume(returning: refresh())
+                    }
+                }
+            }
+            inFlight = task
+            let result = await task.value
+            cached = (Date(), result)
+            inFlight = nil
+            return result
         }
     }
 
-    private let notesCache = NotesCacheBox()
+    private let notesCache = NotesCacheCoordinator()
 
     private func fetchAllNotes() -> Fetch {
         guard let result = runScript(listScriptArguments()) else { return .failed }
@@ -109,7 +228,7 @@ final class AppleNotesProvider: CommandProvider {
         let notes = BestEffort.attempt("decode notes results") {
             try JSONDecoder().decode([AppleNoteResult].self, from: Data(result.stdout.utf8))
         }
-        return notes.map(Fetch.notes) ?? .failed
+        return notes.map { .notes(NotesIndex(notes: $0)) } ?? .failed
     }
 
     private let deniedResult = CommandResult(
@@ -132,18 +251,21 @@ final class AppleNotesProvider: CommandProvider {
         subtitle: "Try again in a moment",
         icon: CommandIcon(fallback: "AN", systemName: "exclamationmark.triangle"),
         payload: .command,
-        primaryAction: CommandAction(id: "apple-note.failed.open", title: "Open Apple Notes",
-            behavior: RunProcessAction(path: "/usr/bin/open", arguments: ["-a", "Notes"])),
+        primaryAction: CommandAction(
+            id: "apple-note.failed.open",
+            title: "Open Apple Notes",
+            behavior: RunProcessAction(path: "/usr/bin/open", arguments: ["-a", "Notes"])
+        ),
         secondaryActions: []
     )
 
-    private func listScriptArguments() -> [String] {
+    func listScriptArguments() -> [String] {
         [
             "-l", "JavaScript",
             "-e", """
             function run(argv) {
                 const Notes = Application('Notes');
-                const strip = s => String(s || '').replace(/\\s+/g, ' ').trim();
+                const strip = s => String(s || '').slice(0, 600).replace(/\\s+/g, ' ').trim();
                 const notes = Notes.notes;
                 const ids = notes.id(), titles = notes.name(), texts = notes.plaintext();
                 return JSON.stringify(ids.slice(0, 4000).map((id, i) => ({
@@ -156,12 +278,22 @@ final class AppleNotesProvider: CommandProvider {
         ]
     }
 
-    private func openScriptArguments(noteID: String) -> [String] {
+    func openScriptArguments(noteID: String) -> [String] {
         [
             "-l", "JavaScript",
-            "-e",
-                "function run(argv) { const target = String(argv[0] || ''); const Notes = Application('Notes'); const note = Notes.notes().find(n " +
-                    "=> n.id() === target); if (note) { Notes.show(note); Notes.activate(); } }",
+            "-e", """
+            function run(argv) {
+                const target = String(argv[0] || '');
+                const Notes = Application('Notes');
+                let note = null;
+                try {
+                    const candidate = Notes.notes.byId(target);
+                    if (candidate && candidate.id() === target) { note = candidate; }
+                } catch (e) {}
+                if (!note) { note = Notes.notes().find(n => n.id() === target); }
+                if (note) { Notes.show(note); Notes.activate(); }
+            }
+            """,
             noteID
         ]
     }

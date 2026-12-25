@@ -1,6 +1,7 @@
 import os
 import Foundation
 import FoundryDomain
+import FoundryServices
 import XCTest
 @testable import Foundry
 
@@ -120,6 +121,49 @@ final class LibraryPersistenceTests: XCTestCase {
     func testSnippetExpansionConfigDefaultsDelimitersWhenAbsent() throws {
         let decoded = try JSONDecoder().decode(SnippetExpansionConfig.self, from: Data("{\"isEnabled\":true}".utf8))
         XCTAssertEqual(decoded.delimiters, SnippetExpansionConfig.defaultDelimiters)
+    }
+
+    func testImportSnippetsActionMergeDeduplicates2000ItemsInExactOrder() throws {
+        let existing = (0..<500).map { i in StoredSnippet(id: "ex-\(i)", title: "Title \(i)", content: "Body \(i)") }
+        var rawItems: [[String: String]] = []
+        rawItems.reserveCapacity(2_000)
+        for i in 0..<2_000 {
+            if i % 5 == 0 {
+                // Duplicate of existing
+                rawItems.append(["name": "Title \(i % 500)", "text": "Body \(i % 500)"])
+            } else if i % 7 == 0 {
+                // Duplicate within incoming batch
+                rawItems.append(["name": "New 1", "text": "Content 1"])
+            } else if i == 3 {
+                rawItems.append(["name": "   ", "text": "blank title"])
+            } else {
+                rawItems.append(["name": "New \(i)", "text": "Content \(i)", "keyword": "kw\(i)"])
+            }
+        }
+        let data = try JSONSerialization.data(withJSONObject: rawItems)
+
+        let merged = try ImportSnippetsAction.merge(importedData: data, into: existing)
+
+        // Compare against reference O(N*M) behavior
+        var refSnippets = existing
+        var refAdded = 0
+        var refSkipped = 0
+        for item in rawItems {
+            let title = (item["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let content = (item["text"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !content.isEmpty else { refSkipped += 1; continue }
+            if refSnippets.contains(where: { $0.title == title && $0.content == content }) {
+                refSkipped += 1
+                continue
+            }
+            refSnippets.insert(StoredSnippet(title: title, content: content, keyword: item["keyword"] ?? ""), at: 0)
+            refAdded += 1
+        }
+
+        XCTAssertEqual(merged.added, refAdded)
+        XCTAssertEqual(merged.skipped, refSkipped)
+        XCTAssertEqual(merged.snippets.map(\.title), refSnippets.map(\.title))
+        XCTAssertEqual(merged.snippets.map(\.content), refSnippets.map(\.content))
     }
 
     func testLibraryProviderDetectsAtomicSnippetFileReplacement() async throws {

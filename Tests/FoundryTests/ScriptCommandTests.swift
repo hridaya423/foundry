@@ -119,6 +119,20 @@ final class ScriptCommandTests: XCTestCase {
         XCTAssertEqual(outcome, .open(route: .scriptOutput(title: "report.sh", text: "one\ntwo\n")))
     }
 
+    func testProviderInvalidatesImmediatelyWhenDirectoryChanges() async throws {
+        try writeScript("first.sh", body: "echo one", title: "First Command", extra: "# @raycast.packageName Tools")
+        let store = ScriptDirectoryStore(localState: localState)
+        store.directories = [directory.path]
+        let provider = ScriptCommandProvider(store: store)
+
+        let before = await provider.results(matching: "second")
+        XCTAssertTrue(before.isEmpty)
+
+        try writeScript("second.sh", body: "echo two", title: "Second Command", extra: "# @raycast.packageName Tools")
+        let after = await provider.results(matching: "second")
+        XCTAssertEqual(after.map(\.title), ["Second Command"])
+    }
+
     private func runner(store: ScriptDirectoryStore, timeout: TimeInterval = 5, outputLimit: Int = 256 * 1024, confirm: @escaping @MainActor (String) -> Bool = { _ in true }) -> ActionRunner {
         ActionRunner.isolated(diagnostics: DiagnosticsService(), openURL: { _ in true }, scriptDirectories: store, confirmScriptDirectory: confirm, scriptTimeout: timeout, scriptOutputLimit: outputLimit)
     }
