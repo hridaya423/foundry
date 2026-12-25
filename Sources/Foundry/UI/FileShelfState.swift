@@ -180,8 +180,7 @@ final class FileShelfState {
 
     @discardableResult
     func add(urls: [URL]) -> FileShelfAddResult {
-        let existing = Set(files.map(\.url))
-        var seen = existing
+        var seen = Set(files.map(\.id))
         var newFiles: [ShelfFile] = []
         var duplicateCount = 0
         var rejectedCount = 0
@@ -191,7 +190,7 @@ final class FileShelfState {
                 rejectedCount += 1
                 continue
             }
-            guard seen.insert(url).inserted else {
+            guard seen.insert(url.path).inserted else {
                 duplicateCount += 1
                 continue
             }
@@ -218,10 +217,13 @@ final class FileShelfState {
     }
 
     func removeSelected() {
-        let selectedIDs = selectedFiles.map(\.id)
-        for id in selectedIDs {
-            remove(id: id)
+        let ids = Set(selectedFiles.map(\.id))
+        guard !ids.isEmpty else { return }
+        if let backgroundRemovalFileID, ids.contains(backgroundRemovalFileID) {
+            cancelBackgroundRemoval()
         }
+        files.removeAll { ids.contains($0.id) }
+        selectFirst()
     }
 
     func remove(id: String) {
