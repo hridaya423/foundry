@@ -120,6 +120,33 @@ final class DependencyProvisioningTests: XCTestCase {
         let progress = events.compactMap { event -> OperationProgress? in if case let .progress(value) = event { return value }; return nil }
         XCTAssertEqual(progress, [.items(completed: 0, total: 2), .items(completed: 1, total: 2), .items(completed: 2, total: 2)])
     }
+
+    func testExecutableLocatorCachesAndInvalidatesOnProvision() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Foundry-LocCache-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            ExecutableLocator.invalidateCache()
+        }
+        let tool = root.appendingPathComponent("demo-tool")
+        let env = ["PATH": root.path]
+        let locator = ExecutableLocator()
+
+        XCTAssertNil(try locator.locate(name: "demo-tool", candidates: [], environment: env))
+        try Data("#!/bin/sh\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        // Still negative-cached until invalidated.
+        XCTAssertNil(try locator.locate(name: "demo-tool", candidates: [], environment: env))
+
+        // Provisioning invalidates the cache automatically.
+        let plan = SetupPlan(commands: [ExactCommand(executable: "install", arguments: [])], artifacts: [], mutationScope: "u", cleanupOwnership: "c", disclosure: "d")
+        _ = try await DependencyProvisioner(executor: RecordingExecutor()).provision(plan: plan, approvedFingerprint: plan.fingerprint)
+        XCTAssertEqual(try locator.locate(name: "demo-tool", candidates: [], environment: env)?.path, tool.path)
+
+        // Deleting a cached executable is detected immediately via access check.
+        try FileManager.default.removeItem(at: tool)
+        XCTAssertNil(try locator.locate(name: "demo-tool", candidates: [], environment: env))
+    }
 }
 
 private final class RecordingExecutor: Sendable, ProvisioningExecutor {

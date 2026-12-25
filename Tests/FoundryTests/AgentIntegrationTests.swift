@@ -321,4 +321,108 @@ final class AgentIntegrationTests: XCTestCase {
             event: .sessionStart(metadata: nil))
         XCTAssertTrue(AgentHookBridge.send(next, socketURL: socketURL))
     }
+
+    func testIdleClientsDoNotStarveCooperativePoolAndStopIsPrompt() async throws {
+        let socketDirectory = URL(fileURLWithPath: "/tmp/foundry-agent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: socketDirectory, withIntermediateDirectories: true)
+        let socketURL = socketDirectory.appendingPathComponent("agents.sock")
+        let server = AgentEventSocketServer(socketURL: socketURL)
+        var idleClients: [Int32] = []
+        defer {
+            for fd in idleClients { close(fd) }
+            server.stop()
+            try? FileManager.default.removeItem(at: socketDirectory)
+        }
+        XCTAssertTrue(server.start { envelope in
+            .accepted(requestID: envelope.requestID)
+        })
+
+        for _ in 0..<16 {
+            let client = socket(AF_UNIX, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(client, 0)
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(socketURL.path.utf8) + [0]) }
+            let connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            XCTAssertEqual(connected, 0)
+            idleClients.append(client)
+        }
+
+        // Give the accept loop a brief moment to register all 16 idle clients.
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let poolStart = ContinuousClock.now
+        let value = await Task.detached(priority: .utility) { 42 }.value
+        let poolElapsed = poolStart.duration(to: .now)
+        XCTAssertEqual(value, 42)
+        XCTAssertLessThan(poolElapsed, .milliseconds(250))
+
+        // A legitimate 17th client still succeeds promptly while 16 idle clients sit open.
+        let envelope = AgentEventEnvelope(
+            requestID: "req-17",
+            provider: .claude,
+            sessionID: "session-17",
+            origin: .hook,
+            event: .sessionStart(metadata: nil)
+        )
+        XCTAssertTrue(AgentHookBridge.send(envelope, socketURL: socketURL))
+
+        // Stopping while idle clients are connected must return promptly without blocking.
+        let stopStart = ContinuousClock.now
+        server.stop()
+        let stopElapsed = stopStart.duration(to: .now)
+        XCTAssertLessThan(stopElapsed, .milliseconds(100))
+    }
+
+    func testNewlineDelimitedClientWithoutShutdownWriteReceivesImmediateAck() throws {
+        let socketDirectory = URL(fileURLWithPath: "/tmp/foundry-agent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: socketDirectory, withIntermediateDirectories: true)
+        let socketURL = socketDirectory.appendingPathComponent("agents.sock")
+        let server = AgentEventSocketServer(socketURL: socketURL)
+        defer {
+            server.stop()
+            try? FileManager.default.removeItem(at: socketDirectory)
+        }
+        XCTAssertTrue(server.start { envelope in
+            .accepted(requestID: envelope.requestID)
+        })
+
+        let client = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(client, 0)
+        defer { close(client) }
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(socketURL.path.utf8) + [0]) }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        XCTAssertEqual(connected, 0)
+
+        var payload = try JSONEncoder().encode(AgentEventEnvelope(
+            requestID: "newline-1",
+            provider: .claude,
+            sessionID: "session-nl",
+            origin: .hook,
+            event: .sessionStart(metadata: nil)
+        ))
+        payload.append(0x0A)
+
+        let start = ContinuousClock.now
+        _ = payload.withUnsafeBytes { write(client, $0.baseAddress, payload.count) }
+        // Intentionally do NOT call shutdown(client, SHUT_WR).
+        var ackBuffer = [UInt8](repeating: 0, count: 4_096)
+        let count = ackBuffer.withUnsafeMutableBytes { read(client, $0.baseAddress, $0.count) }
+        let elapsed = start.duration(to: .now)
+
+        XCTAssertGreaterThan(count, 0)
+        XCTAssertLessThan(elapsed, .milliseconds(500))
+        let ack = try JSONDecoder().decode(AgentEventAck.self, from: Data(ackBuffer.prefix(count)))
+        XCTAssertTrue(ack.accepted)
+        XCTAssertEqual(ack.requestID, "newline-1")
+    }
 }

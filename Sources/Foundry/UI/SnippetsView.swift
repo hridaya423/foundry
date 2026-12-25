@@ -20,9 +20,12 @@ struct SnippetsView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let visible = state.visibleItems
+        let tags = state.allTags
+        let activeID = state.selectedID ?? visible.first?.id
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                FoundrySectionHeader(title: String(localized: "Snippets"), count: state.visibleItems.count.formatted())
+                FoundrySectionHeader(title: String(localized: "Snippets"), count: visible.count.formatted())
                     .padding(.leading, 11)
                 Menu {
                     Picker("Sort by", selection: Binding(
@@ -51,13 +54,13 @@ struct SnippetsView: View {
             }
             .frame(height: FoundryTheme.Control.compact)
 
-            if state.allTags.isEmpty == false {
+            if tags.isEmpty == false {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         tagChip(label: "All", selected: state.selectedTag == nil) {
                             state.selectedTag = nil
                         }
-                        ForEach(state.allTags, id: \.self) { tag in
+                        ForEach(tags, id: \.self) { tag in
                             tagChip(label: "#\(tag)", selected: state.selectedTag == tag) {
                                 state.selectedTag = state.selectedTag == tag ? nil : tag
                             }
@@ -70,17 +73,17 @@ struct SnippetsView: View {
 
             if state.items.isEmpty {
                 sidebarEmptyState
-            } else if state.visibleItems.isEmpty {
+            } else if visible.isEmpty {
                 noMatchesState
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 3) {
-                            ForEach(state.visibleItems) { snippet in
+                            ForEach(visible) { snippet in
                                 SnippetRow(
                                     snippet: snippet,
                                     subtitle: Self.firstLine(of: snippet.content),
-                                    isSelected: state.selectedItem?.id == snippet.id,
+                                    isSelected: activeID == snippet.id,
                                     select: { state.select(id: snippet.id) }
                                 )
                             }
@@ -218,9 +221,52 @@ struct SnippetsView: View {
     }
 
     static func firstLine(of content: String) -> String {
-        content.split(whereSeparator: \.isNewline).lazy
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { $0.isEmpty == false } ?? ""
+        let utf8 = content.utf8
+        var index = utf8.startIndex
+        let end = utf8.endIndex
+        while index < end {
+            let byte = utf8[index]
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0B || byte == 0x0C || byte == 0x0D {
+                utf8.formIndex(after: &index)
+                continue
+            }
+            let lineStart: String.Index
+            var lineEnd: String.Index
+            var scan: String.Index
+            if byte < 0x80 {
+                lineStart = index
+                lineEnd = utf8.index(after: index)
+                scan = lineEnd
+            } else {
+                let char = content[index]
+                if char.isNewline || char.isWhitespace {
+                    index = content.index(after: index)
+                    continue
+                }
+                lineStart = index
+                lineEnd = content.index(after: index)
+                scan = lineEnd
+            }
+            while scan < end {
+                let b = utf8[scan]
+                if b == 0x0A || b == 0x0B || b == 0x0C || b == 0x0D { break }
+                if b < 0x80 {
+                    let next = utf8.index(after: scan)
+                    if b != 0x20 && b != 0x09 {
+                        lineEnd = next
+                    }
+                    scan = next
+                } else {
+                    let c = content[scan]
+                    if c.isNewline { break }
+                    let next = content.index(after: scan)
+                    if !c.isWhitespace { lineEnd = next }
+                    scan = next
+                }
+            }
+            return String(content[lineStart..<lineEnd])
+        }
+        return ""
     }
 }
 

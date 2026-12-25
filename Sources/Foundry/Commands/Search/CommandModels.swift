@@ -125,6 +125,38 @@ struct CommandResult: Identifiable, Hashable, Sendable {
         self.primaryAction = primaryAction
         self.secondaryActions = secondaryActions
     }
+
+    init(
+        id: String,
+        title: String,
+        subtitle: String?,
+        icon: CommandIcon,
+        searchAliases: [String] = [],
+        searchKeywords: [String] = [],
+        normalizedSearchTitle: String,
+        normalizedSearchSubtitle: String?,
+        normalizedSearchAliases: [String],
+        normalizedSearchKeywords: [String],
+        route: SearchRoute? = nil,
+        payload: ResultPayload,
+        primaryAction: CommandAction,
+        secondaryActions: [CommandAction]
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.icon = icon
+        self.searchAliases = searchAliases
+        self.searchKeywords = searchKeywords
+        self.normalizedSearchTitle = normalizedSearchTitle
+        self.normalizedSearchSubtitle = normalizedSearchSubtitle
+        self.normalizedSearchAliases = normalizedSearchAliases
+        self.normalizedSearchKeywords = normalizedSearchKeywords
+        self.route = route
+        self.payload = payload
+        self.primaryAction = primaryAction
+        self.secondaryActions = secondaryActions
+    }
 }
 
 struct CommandAction: Hashable, Sendable {

@@ -298,12 +298,14 @@ private actor BEN2Runtime {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(at: runtime, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: []) else { return [] }
         var files = [RuntimeFile]()
-        for case let url as URL in enumerator {
-            if url.lastPathComponent == "runtime-manifest.json" { continue }
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard values.isRegularFile == true else { continue }
-            let relative = String(url.path.dropFirst(runtime.path.count + 1))
-            files.append(RuntimeFile(path: relative, size: Int64(values.fileSize ?? 0), sha256: try FileDigest.sha256(at: url)))
+        while let url = autoreleasepool(invoking: { enumerator.nextObject() as? URL }) {
+            try autoreleasepool {
+                if url.lastPathComponent == "runtime-manifest.json" { return }
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile == true else { return }
+                let relative = String(url.path.dropFirst(runtime.path.count + 1))
+                files.append(RuntimeFile(path: relative, size: Int64(values.fileSize ?? 0), sha256: try FileDigest.sha256(at: url)))
+            }
         }
         return files.sorted { $0.path < $1.path }
     }
@@ -387,21 +389,67 @@ private enum BEN2Artifact {
 /// SHA-256 of a file, remembered until the file's inode, size or change times move.
 enum FileDigest {
     private static let remembered = OSAllocatedUnfairLock(initialState: [String: (stamp: [Int], digest: String)]())
+    private static let chunkSize = 256 * 1024
+    private static let hexDigits = Array("0123456789abcdef".utf8)
 
     static func sha256(at url: URL) throws -> String {
         var info = stat()
-        guard stat(url.path, &info) == 0 else { throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: url.path]) }
+        guard stat(url.path, &info) == 0 else {
+            throw posixReadError(code: errno, path: url.path)
+        }
         let stamp = [Int(info.st_ino), Int(info.st_size), info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
             info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
         if let known = remembered.withLock({ $0[url.path] }), known.stamp == stamp { return known.digest }
-        var digest = SHA256()
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        while let chunk = try handle.read(upToCount: 4 * 1024 * 1024), chunk.isEmpty == false {
-            digest.update(data: chunk)
+
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else {
+            throw posixReadError(code: errno, path: url.path)
         }
-        let hex = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        defer { close(fd) }
+
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: chunkSize, alignment: MemoryLayout<UInt8>.alignment)
+        defer { buffer.deallocate() }
+        guard let base = buffer.baseAddress else {
+            throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path])
+        }
+
+        var digest = SHA256()
+        while true {
+            let bytesRead = read(fd, base, chunkSize)
+            if bytesRead > 0 {
+                digest.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: bytesRead))
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw posixReadError(code: errno, path: url.path)
+            }
+        }
+
+        let hex = hexString(digest.finalize())
         remembered.withLock { $0[url.path] = (stamp, hex) }
         return hex
+    }
+
+    private static func hexString(_ digest: SHA256Digest) -> String {
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(SHA256.byteCount * 2)
+        for byte in digest {
+            bytes.append(hexDigits[Int(byte >> 4)])
+            bytes.append(hexDigits[Int(byte & 0x0f)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func posixReadError(code: Int32, path: String) -> Error {
+        switch code {
+        case ENOENT, ENOTDIR:
+            return CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: path])
+        case EACCES, EPERM:
+            return CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: path])
+        default:
+            return NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: path])
+        }
     }
 }

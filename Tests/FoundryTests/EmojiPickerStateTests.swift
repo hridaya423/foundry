@@ -129,4 +129,22 @@ final class EmojiPickerStateTests: XCTestCase {
         XCTAssertTrue(state.visibleEmoji.contains { $0.value == "👋🏼" })
     }
 
+    func testASCIIAndNonASCIIQueriesMatchExpectedItemsAndSelectionTracksCache() {
+        let state = EmojiPickerState(localState: LocalStateStore())
+        state.query = "PIZZA"
+        XCTAssertTrue(state.visibleEmoji.contains { $0.value == "🍕" })
+        XCTAssertEqual(state.resultCells.count, state.visibleEmoji.count)
+        XCTAssertEqual(state.selectedEmoji?.value, state.resultCells.first?.item.value)
+
+        state.query = "🔥"
+        XCTAssertTrue(state.visibleEmoji.contains { $0.value == "🔥" })
+        XCTAssertEqual(state.selectedEmoji?.value, "🔥")
+
+        state.query = "ma’am"
+        XCTAssertTrue(state.visibleEmoji.contains { $0.value == "🫡" })
+
+        state.query = "command"
+        XCTAssertTrue(state.visibleEmoji.contains { $0.value == "⌘" })
+    }
+
 }

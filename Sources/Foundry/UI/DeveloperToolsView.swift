@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct DeveloperToolsView: View {
@@ -239,17 +240,88 @@ struct DeveloperToolsView: View {
                 .accessibilityLabel("Copy \(title)")
                 .help("Copy \(title)")
             }
-            ScrollView {
-                Text(value)
-                    .font(FoundryTheme.mono)
-                    .foregroundStyle(FoundryTheme.textPrimary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(10)
-            .frame(height: FoundryTheme.Control.preview)
-            .background(FoundryTheme.fillSubtle)
-            .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.row, style: .continuous))
+            DeveloperToolsTextView(text: .constant(value), isEditable: false, accessibilityTitle: title, inset: NSSize(width: 10, height: 10))
+                .frame(height: FoundryTheme.Control.preview)
+                .background(FoundryTheme.fillSubtle)
+                .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.row, style: .continuous))
+        }
+    }
+}
+
+private struct DeveloperToolsTextView: NSViewRepresentable {
+    @Binding var text: String
+    let isEditable: Bool
+    let accessibilityTitle: String
+    let inset: NSSize
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+
+        if let textView = scrollView.documentView as? NSTextView {
+            textView.isEditable = isEditable
+            textView.isSelectable = true
+            textView.allowsUndo = isEditable
+            textView.drawsBackground = false
+            textView.isRichText = false
+            textView.importsGraphics = false
+            textView.isAutomaticQuoteSubstitutionEnabled = false
+            textView.isAutomaticDashSubstitutionEnabled = false
+            textView.isAutomaticTextReplacementEnabled = false
+            textView.isAutomaticSpellingCorrectionEnabled = false
+            textView.isContinuousSpellCheckingEnabled = false
+            textView.isGrammarCheckingEnabled = false
+            textView.isAutomaticLinkDetectionEnabled = false
+            textView.isAutomaticDataDetectionEnabled = false
+            textView.font = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize + 1, weight: .regular)
+            textView.textColor = .labelColor
+            textView.insertionPointColor = .labelColor
+            textView.textContainerInset = inset
+            textView.textContainer?.lineFragmentPadding = 0
+            textView.textContainer?.widthTracksTextView = true
+            textView.textContainer?.heightTracksTextView = false
+            textView.isVerticallyResizable = true
+            textView.isHorizontallyResizable = false
+            textView.autoresizingMask = [.width]
+            textView.setAccessibilityLabel(accessibilityTitle)
+            if isEditable { textView.delegate = context.coordinator }
+            textView.string = text
+            context.coordinator.lastText = text
+        }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        if context.coordinator.lastText != text {
+            context.coordinator.lastText = text
+            textView.string = text
+        }
+        if textView.accessibilityLabel() != accessibilityTitle {
+            textView.setAccessibilityLabel(accessibilityTitle)
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: DeveloperToolsTextView
+        var lastText = ""
+
+        init(parent: DeveloperToolsTextView) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            let updated = textView.string
+            lastText = updated
+            parent.text = updated
         }
     }
 }
@@ -326,11 +398,7 @@ private struct DeveloperTextEditor: View {
             Text(title)
                 .font(FoundryTheme.micro)
                 .foregroundStyle(FoundryTheme.textQuaternary)
-            TextEditor(text: $text)
-                .font(FoundryTheme.mono)
-                .foregroundStyle(FoundryTheme.textPrimary)
-                .scrollContentBackground(.hidden)
-                .padding(8)
+            DeveloperToolsTextView(text: $text, isEditable: true, accessibilityTitle: title, inset: NSSize(width: 10, height: 10))
                 .frame(height: FoundryTheme.Control.editor)
                 .background(
                     RoundedRectangle(cornerRadius: FoundryTheme.Radius.row, style: .continuous)
@@ -345,8 +413,8 @@ private struct DeveloperTextEditor: View {
                         Text(placeholder)
                             .font(FoundryTheme.mono)
                             .foregroundStyle(FoundryTheme.textQuaternary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 14)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 10)
                             .allowsHitTesting(false)
                     }
                 }

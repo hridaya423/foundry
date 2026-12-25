@@ -5,6 +5,13 @@ import FoundryServices
 
 private let snippetLimit = 65_536
 
+private func recordSnippetUse(id: String, in ctx: ActionContext) {
+    var snippets = ctx.snippetStore.load()
+    guard let index = snippets.firstIndex(where: { $0.id == id }) else { return }
+    snippets[index].recordUse()
+    _ = ctx.snippetStore.save(snippets)
+}
+
 private func snippetTitle(from content: String) -> String {
     let firstLine = content.split(separator: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return firstLine.isEmpty ? "Clipboard Snippet" : String(firstLine.prefix(60))
@@ -40,7 +47,7 @@ struct CopySnippetAction: ResultAction, Equatable {
         if SnippetRenderer.argumentNames(in: snippet.content).isEmpty == false { return .open(route: .snippet(id: id, then: .copy)) }
         let rendered = SnippetRenderer.render(snippet.content, context: ctx.snippetContext())
         ctx.pasteboard.copy(rendered.text)
-        _ = ctx.snippetStore.recordUse(snippetID: id)
+        recordSnippetUse(id: id, in: ctx)
         return ctx.finish(.copied(content: rendered.text), feedback: .success(String(localized: "Copied to clipboard")))
     }
 }
@@ -59,7 +66,7 @@ struct PasteSnippetAction: ResultAction, Equatable {
         let rendered = SnippetRenderer.render(snippet.content, context: ctx.snippetContext())
         do {
             try ctx.directPasteService.stage(.text(rendered.text), cursorOffset: rendered.cursorOffsetFromEnd)
-            _ = ctx.snippetStore.recordUse(snippetID: id)
+            recordSnippetUse(id: id, in: ctx)
             return ctx.finish(.pasted(content: rendered.text), feedback: .success(String(localized: "Inserted snippet")))
         } catch DirectPasteError.missingTarget {
             return ctx.finish(

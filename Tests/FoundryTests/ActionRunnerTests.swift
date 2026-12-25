@@ -60,6 +60,11 @@ final class ActionRunnerTests: XCTestCase {
         })
         XCTAssertEqual(CopyToClipboardAction.copiedMessage(for: String(repeating: "x", count: 40)), "Copied to clipboard")
         XCTAssertEqual(CopyToClipboardAction.copiedMessage(for: "a\nb"), "Copied to clipboard")
+        XCTAssertEqual(CopyToClipboardAction.copiedMessage(for: String(repeating: "a", count: 32)), "Copied " + String(repeating: "a", count: 32))
+        XCTAssertEqual(CopyToClipboardAction.copiedMessage(for: String(repeating: "a", count: 33)), "Copied to clipboard")
+        XCTAssertEqual(CopyToClipboardAction.copiedMessage(for: "   hello" + String(repeating: " ", count: 50)), "Copied hello")
+        XCTAssertEqual(CopyToClipboardAction.copiedMessage(for: "   \n\t  "), "Copied to clipboard")
+        XCTAssertEqual(CopyToClipboardAction.copiedMessage(for: String(repeating: "x", count: 5_000_000)), "Copied to clipboard")
     }
 
     func testCopySnippetRendersAtExecutionUsingInjectedContext() async {

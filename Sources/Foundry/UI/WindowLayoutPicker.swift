@@ -107,14 +107,16 @@ struct WindowLayoutManager: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let byPlacement = resultByPlacement
+        let selected = selectedPlacement
+        return VStack(spacing: 0) {
             managerHeader
 
             if results.isEmpty {
                 emptyState
             } else {
                 HStack(spacing: 0) {
-                    spatialWorkspace
+                    spatialWorkspace(byPlacement: byPlacement)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     Rectangle()
@@ -122,7 +124,7 @@ struct WindowLayoutManager: View {
                         .frame(width: 1)
                         .padding(.vertical, 14)
 
-                    utilityRail
+                    utilityRail(byPlacement: byPlacement, selected: selected)
                         .frame(width: 218)
                 }
                 .padding(.horizontal, 16)
@@ -130,7 +132,7 @@ struct WindowLayoutManager: View {
             }
         }
         .onAppear { ensureVisibleSelection() }
-        .onChange(of: results.map(\.id)) { _, _ in
+        .onChange(of: results.count) { _, _ in
             ensureVisibleSelection()
         }
         .onChange(of: selectedResultID) { _, _ in
@@ -168,7 +170,7 @@ struct WindowLayoutManager: View {
         }
     }
 
-    private var spatialWorkspace: some View {
+    private func spatialWorkspace(byPlacement: [FoundryDomain.WindowPlacement: CommandResult]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 4) {
                 ForEach(SpatialLayoutFamily.allCases, id: \.self) { option in
@@ -181,7 +183,7 @@ struct WindowLayoutManager: View {
             .frame(height: FoundryTheme.Control.compact)
 
             SpatialLayoutGrid(
-                results: family.placements.compactMap { resultByPlacement[$0] },
+                results: family.placements.compactMap { byPlacement[$0] },
                 selectedResultID: selectedResultID,
                 onSelect: onSelect,
                 onHover: onHover
@@ -192,31 +194,34 @@ struct WindowLayoutManager: View {
         .padding(.trailing, 14)
     }
 
-    private var utilityRail: some View {
+    private func utilityRail(
+        byPlacement: [FoundryDomain.WindowPlacement: CommandResult],
+        selected: FoundryDomain.WindowPlacement?
+    ) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             UtilitySection(title: "Window") {
                 VStack(spacing: 3) {
                     UtilityActionButton(
-                        result: resultByPlacement[.maximize],
+                        result: byPlacement[.maximize],
                         title: "Maximize",
                         systemName: "arrow.up.left.and.arrow.down.right",
-                        isSelected: selectedPlacement == .maximize,
+                        isSelected: selected == .maximize,
                         onSelect: onSelect,
                         onHover: onHover
                     )
                     UtilityActionButton(
-                        result: resultByPlacement[.center],
+                        result: byPlacement[.center],
                         title: "Center",
                         systemName: "rectangle.center.inset.filled",
-                        isSelected: selectedPlacement == .center,
+                        isSelected: selected == .center,
                         onSelect: onSelect,
                         onHover: onHover
                     )
                     UtilityActionButton(
-                        result: resultByPlacement[.restore],
+                        result: byPlacement[.restore],
                         title: "Restore previous frame",
                         systemName: "arrow.uturn.backward",
-                        isSelected: selectedPlacement == .restore,
+                        isSelected: selected == .restore,
                         onSelect: onSelect,
                         onHover: onHover
                     )
@@ -226,18 +231,18 @@ struct WindowLayoutManager: View {
             UtilitySection(title: "Resize") {
                 HStack(spacing: 5) {
                     UtilityIconButton(
-                        result: resultByPlacement[.decreaseSize],
+                        result: byPlacement[.decreaseSize],
                         systemName: "minus",
                         label: "Shrink window",
-                        isSelected: selectedPlacement == .decreaseSize,
+                        isSelected: selected == .decreaseSize,
                         onSelect: onSelect,
                         onHover: onHover
                     )
                     UtilityIconButton(
-                        result: resultByPlacement[.increaseSize],
+                        result: byPlacement[.increaseSize],
                         systemName: "plus",
                         label: "Grow window",
-                        isSelected: selectedPlacement == .increaseSize,
+                        isSelected: selected == .increaseSize,
                         onSelect: onSelect,
                         onHover: onHover
                     )
@@ -246,28 +251,28 @@ struct WindowLayoutManager: View {
 
             UtilitySection(title: "Nudge") {
                 HStack(spacing: 5) {
-                    utilityIcon(.nudgeLeft, "arrow.left", "Nudge left")
-                    utilityIcon(.nudgeUp, "arrow.up", "Nudge up")
-                    utilityIcon(.nudgeDown, "arrow.down", "Nudge down")
-                    utilityIcon(.nudgeRight, "arrow.right", "Nudge right")
+                    utilityIcon(.nudgeLeft, "arrow.left", "Nudge left", byPlacement: byPlacement, selected: selected)
+                    utilityIcon(.nudgeUp, "arrow.up", "Nudge up", byPlacement: byPlacement, selected: selected)
+                    utilityIcon(.nudgeDown, "arrow.down", "Nudge down", byPlacement: byPlacement, selected: selected)
+                    utilityIcon(.nudgeRight, "arrow.right", "Nudge right", byPlacement: byPlacement, selected: selected)
                 }
             }
 
             UtilitySection(title: "Display") {
                 HStack(spacing: 5) {
                     UtilityIconButton(
-                        result: resultByPlacement[.previousDisplay],
+                        result: byPlacement[.previousDisplay],
                         systemName: "chevron.left",
                         label: "Previous display",
-                        isSelected: selectedPlacement == .previousDisplay,
+                        isSelected: selected == .previousDisplay,
                         onSelect: onSelect,
                         onHover: onHover
                     )
                     UtilityIconButton(
-                        result: resultByPlacement[.nextDisplay],
+                        result: byPlacement[.nextDisplay],
                         systemName: "chevron.right",
                         label: "Next display",
-                        isSelected: selectedPlacement == .nextDisplay,
+                        isSelected: selected == .nextDisplay,
                         onSelect: onSelect,
                         onHover: onHover
                     )
@@ -280,12 +285,18 @@ struct WindowLayoutManager: View {
         .padding(.top, 13)
     }
 
-    private func utilityIcon(_ placement: FoundryDomain.WindowPlacement, _ systemName: String, _ label: String) -> some View {
+    private func utilityIcon(
+        _ placement: FoundryDomain.WindowPlacement,
+        _ systemName: String,
+        _ label: String,
+        byPlacement: [FoundryDomain.WindowPlacement: CommandResult],
+        selected: FoundryDomain.WindowPlacement?
+    ) -> some View {
         UtilityIconButton(
-            result: resultByPlacement[placement],
+            result: byPlacement[placement],
             systemName: systemName,
             label: label,
-            isSelected: selectedPlacement == placement,
+            isSelected: selected == placement,
             onSelect: onSelect,
             onHover: onHover
         )
@@ -389,25 +400,50 @@ private struct SpatialLayoutGrid: View {
     let onSelect: (CommandResult) -> Void
     let onHover: (CommandResult) -> Void
 
-    private var columns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 7), count: 2)
+    var body: some View {
+        SpatialGridLayout(columns: 2, spacing: 7, minRowHeight: FoundryTheme.Control.editor) {
+            ForEach(0..<results.count, id: \.self) { index in
+                let result = results[index]
+                SpatialLayoutButton(
+                    result: result,
+                    isSelected: selectedResultID == result.id,
+                    onSelect: { onSelect(result) },
+                    onHover: { onHover(result) }
+                )
+            }
+        }
+    }
+}
+
+private struct SpatialGridLayout: Layout {
+    let columns: Int
+    let spacing: CGFloat
+    let minRowHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 0
+        let rows = max((subviews.count + columns - 1) / columns, 1)
+        let rowHeight: CGFloat
+        if let proposedHeight = proposal.height, proposedHeight.isFinite {
+            rowHeight = max((proposedHeight - spacing * CGFloat(rows - 1)) / CGFloat(rows), minRowHeight)
+        } else {
+            rowHeight = minRowHeight
+        }
+        return CGSize(width: width, height: rowHeight * CGFloat(rows) + spacing * CGFloat(rows - 1))
     }
 
-    var body: some View {
-        GeometryReader { proxy in
-            let rows = max((results.count + columns.count - 1) / columns.count, 1)
-            let rowHeight = max((proxy.size.height - 7 * CGFloat(rows - 1)) / CGFloat(rows), 88)
-            LazyVGrid(columns: columns, spacing: 7) {
-                ForEach(results, id: \.id) { result in
-                    SpatialLayoutButton(
-                        result: result,
-                        isSelected: selectedResultID == result.id,
-                        height: rowHeight,
-                        onSelect: { onSelect(result) },
-                        onHover: { onHover(result) }
-                    )
-                }
-            }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.isEmpty == false else { return }
+        let rows = max((subviews.count + columns - 1) / columns, 1)
+        let colWidth = max((bounds.width - spacing * CGFloat(columns - 1)) / CGFloat(columns), 0)
+        let rowHeight = max((bounds.height - spacing * CGFloat(rows - 1)) / CGFloat(rows), minRowHeight)
+        let tileProposal = ProposedViewSize(width: colWidth, height: rowHeight)
+        for (index, subview) in subviews.enumerated() {
+            let row = index / columns
+            let col = index % columns
+            let x = bounds.minX + CGFloat(col) * (colWidth + spacing)
+            let y = bounds.minY + CGFloat(row) * (rowHeight + spacing)
+            subview.place(at: CGPoint(x: x, y: y), proposal: tileProposal)
         }
     }
 }
@@ -415,7 +451,6 @@ private struct SpatialLayoutGrid: View {
 private struct SpatialLayoutButton: View {
     let result: CommandResult
     let isSelected: Bool
-    let height: CGFloat
     let onSelect: () -> Void
     let onHover: () -> Void
 
@@ -434,8 +469,7 @@ private struct SpatialLayoutButton: View {
                 titleRow
             }
             .padding(10)
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(tileBackground)
             .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.row, style: .continuous))
             .overlay {
@@ -609,27 +643,41 @@ private struct LayoutDiagram: View {
     let isSelected: Bool
 
     var body: some View {
-        GeometryReader { proxy in
-            let bounds = CGRect(origin: .zero, size: proxy.size).insetBy(dx: 1, dy: 1)
-            let inset = max(min(bounds.width, bounds.height) * 0.08, 2)
-            let content = bounds.insetBy(dx: inset, dy: inset)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: FoundryTheme.Radius.badge, style: .continuous)
-                    .fill(FoundryTheme.fillHover)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: FoundryTheme.Radius.badge, style: .continuous)
-                            .stroke(isSelected ? FoundryTheme.stroke : FoundryTheme.selectionBorder, lineWidth: 1)
-                    }
-
-                ForEach(Array((placement?.previewWindows(in: content) ?? []).enumerated()), id: \.offset) { _, window in
-                    RoundedRectangle(cornerRadius: FoundryTheme.Radius.tile, style: .continuous)
-                        .fill(window.isActive ? (isSelected ? FoundryTheme.accent : FoundryTheme.accentStrong) : FoundryTheme.separator)
-                        .frame(width: window.frame.width, height: window.frame.height)
-                        .position(x: window.frame.midX, y: window.frame.midY)
+        ZStack {
+            RoundedRectangle(cornerRadius: FoundryTheme.Radius.badge, style: .continuous)
+                .fill(FoundryTheme.fillHover)
+                .overlay {
+                    RoundedRectangle(cornerRadius: FoundryTheme.Radius.badge, style: .continuous)
+                        .stroke(isSelected ? FoundryTheme.stroke : FoundryTheme.selectionBorder, lineWidth: 1)
                 }
+
+            if let placement {
+                LayoutPreviewWindowsShape(placement: placement, activeOnly: false)
+                    .fill(FoundryTheme.separator)
+                LayoutPreviewWindowsShape(placement: placement, activeOnly: true)
+                    .fill(isSelected ? FoundryTheme.accent : FoundryTheme.accentStrong)
             }
         }
+    }
+}
+
+private struct LayoutPreviewWindowsShape: Shape {
+    let placement: FoundryDomain.WindowPlacement
+    let activeOnly: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let bounds = rect.insetBy(dx: 1, dy: 1)
+        let inset = max(min(bounds.width, bounds.height) * 0.08, 2)
+        let content = bounds.insetBy(dx: inset, dy: inset)
+        var path = Path()
+        for window in placement.previewWindows(in: content) where window.isActive == activeOnly {
+            path.addRoundedRect(
+                in: window.frame,
+                cornerSize: CGSize(width: FoundryTheme.Radius.tile, height: FoundryTheme.Radius.tile),
+                style: .continuous
+            )
+        }
+        return path
     }
 }
 

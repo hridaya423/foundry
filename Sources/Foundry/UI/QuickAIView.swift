@@ -25,7 +25,10 @@ struct QuickAIHeaderControlsView: View {
                 .help("Stop (⌘.)")
             }
 
-            Button { isShowingThreads = true } label: {
+            Button {
+                quickAI.loadIfNeeded()
+                isShowingThreads = true
+            } label: {
                  Image(systemName: "text.bubble")
                      .font(FoundryTheme.Glyph.sm)
                      .foregroundStyle(FoundryTheme.textSecondary)
@@ -50,9 +53,11 @@ struct QuickAISurfaceView: View {
     var onOpenAISettings: () -> Void
 
     var body: some View {
+        let streamingBlocks = shouldShowStreamingResponse ? AIMarkdownBlocks.split(quickAI.quickAIResponse) : []
+        let lastStreamingBlock = streamingBlocks.count - 1
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: FoundryTheme.Spacing.xs) {
                     if let active = quickAI.activeThread, active.messages.isEmpty, quickAI.isQuickAILoading == false {
                         QuickAIEmptyState { prompt in
                             quickAI.quickAIQuery = prompt
@@ -61,6 +66,7 @@ struct QuickAISurfaceView: View {
                     } else if let active = quickAI.activeThread {
                         ForEach(active.messages) { message in
                             quickAIMessageRow(message)
+                                .padding(.bottom, FoundryTheme.Spacing.xs)
                         }
                     }
 
@@ -68,20 +74,26 @@ struct QuickAISurfaceView: View {
                        quickAI.quickAIStatus.hasPrefix("Using ") == false,
                        quickAI.quickAIStatus.hasPrefix("Finished ") == false {
                         QuickAIActivityRow(status: quickAI.quickAIStatus)
+                            .padding(.bottom, FoundryTheme.Spacing.xs)
                     }
 
-                    if quickAI.quickAIResponse.isEmpty == false,
-                       quickAI.isQuickAILoading || quickAI.quickAIThreads.first(where: { $0.id
-                           == quickAI.activeQuickAIThreadID })?.messages.last?.content != quickAI.quickAIResponse {
-                        AIFormattedText(content: quickAI.quickAIResponse)
+                    if streamingBlocks.isEmpty == false {
+                        ForEach(0..<streamingBlocks.count, id: \.self) { index in
+                            AIMarkdownBlockView(
+                                text: streamingBlocks[index],
+                                shouldCache: quickAI.isQuickAILoading == false || index < lastStreamingBlock
+                            )
+                            .equatable()
                             .font(FoundryTheme.bodySecondary)
                             .foregroundStyle(FoundryTheme.textPrimary)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
 
                     if let error = quickAI.quickAIError, quickAI.isQuickAILoading == false {
                         InlineNotice(level: .error, text: "\(error)")
+                            .padding(.top, FoundryTheme.Spacing.xs)
                     }
 
                     if quickAI.quickAILastFailedPrompt != nil, quickAI.isQuickAILoading == false {
@@ -100,7 +112,10 @@ struct QuickAISurfaceView: View {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 24)
             }
-            .onChange(of: quickAI.quickAIResponse) {
+            .onAppear {
+                quickAI.loadIfNeeded()
+            }
+            .onChange(of: streamingBlocks.count) {
                 guard quickAI.isQuickAILoading else { return }
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
             }
@@ -111,6 +126,12 @@ struct QuickAISurfaceView: View {
     }
 
     private static let bottomID = "quickAI.bottom"
+
+    private var shouldShowStreamingResponse: Bool {
+        guard quickAI.quickAIResponse.isEmpty == false else { return false }
+        return quickAI.isQuickAILoading || quickAI.quickAIThreads.first(where: { $0.id
+            == quickAI.activeQuickAIThreadID })?.messages.last?.content != quickAI.quickAIResponse
+    }
 
     @ViewBuilder
     private func quickAIMessageRow(_ message: AIChatMessage) -> some View {
@@ -271,8 +292,116 @@ private enum QuickAIToolPresentation {
     }
 }
 
+enum AIMarkdownBlocks {
+    static func split(_ content: String) -> [String] {
+        guard content.isEmpty == false else { return [] }
+        let utf8 = content.utf8
+        var blocks: [String] = []
+        var blockStart: String.UTF8View.Index?
+        var blockEnd = utf8.startIndex
+        var fenceChar: UInt8 = 0
+        var fenceLength = 0
+        var lineStart = utf8.startIndex
+
+        while lineStart < utf8.endIndex {
+            var lineEnd = lineStart
+            while lineEnd < utf8.endIndex, utf8[lineEnd] != 0x0A {
+                utf8.formIndex(after: &lineEnd)
+            }
+            var contentEnd = lineEnd
+            if contentEnd > lineStart {
+                let before = utf8.index(before: contentEnd)
+                if utf8[before] == 0x0D { contentEnd = before }
+            }
+            let nextLineStart = lineEnd < utf8.endIndex ? utf8.index(after: lineEnd) : utf8.endIndex
+            let lineSlice = utf8[lineStart..<contentEnd]
+
+            if fenceLength > 0 {
+                if blockStart == nil { blockStart = lineStart }
+                blockEnd = contentEnd
+                if isClosingFence(lineSlice, char: fenceChar, minLength: fenceLength) {
+                    fenceChar = 0
+                    fenceLength = 0
+                }
+            } else if isBlankLine(lineSlice) {
+                if let start = blockStart {
+                    blocks.append(String(content[start..<blockEnd]))
+                    blockStart = nil
+                }
+            } else {
+                if blockStart == nil { blockStart = lineStart }
+                blockEnd = contentEnd
+                if let opening = openingFence(lineSlice) {
+                    fenceChar = opening.char
+                    fenceLength = opening.length
+                }
+            }
+            lineStart = nextLineStart
+        }
+
+        if let start = blockStart {
+            blocks.append(String(content[start..<blockEnd]))
+        }
+        return blocks.isEmpty ? [content] : blocks
+    }
+
+    private static func isBlankLine(_ line: Substring.UTF8View) -> Bool {
+        for byte in line where byte != 0x20 && byte != 0x09 && byte != 0x0D {
+            return false
+        }
+        return true
+    }
+
+    private static func openingFence(_ line: Substring.UTF8View) -> (char: UInt8, length: Int)? {
+        var index = line.startIndex
+        var leadingSpaces = 0
+        while index < line.endIndex, line[index] == 0x20, leadingSpaces < 3 {
+            leadingSpaces += 1
+            line.formIndex(after: &index)
+        }
+        guard index < line.endIndex else { return nil }
+        let marker = line[index]
+        guard marker == 0x60 || marker == 0x7E else { return nil }
+        var count = 0
+        while index < line.endIndex, line[index] == marker {
+            count += 1
+            line.formIndex(after: &index)
+        }
+        guard count >= 3 else { return nil }
+        if marker == 0x60 {
+            while index < line.endIndex {
+                if line[index] == 0x60 { return nil }
+                line.formIndex(after: &index)
+            }
+        }
+        return (marker, count)
+    }
+
+    private static func isClosingFence(_ line: Substring.UTF8View, char: UInt8, minLength: Int) -> Bool {
+        var index = line.startIndex
+        var leadingSpaces = 0
+        while index < line.endIndex, line[index] == 0x20, leadingSpaces < 3 {
+            leadingSpaces += 1
+            line.formIndex(after: &index)
+        }
+        var count = 0
+        while index < line.endIndex, line[index] == char {
+            count += 1
+            line.formIndex(after: &index)
+        }
+        guard count >= minLength else { return false }
+        while index < line.endIndex {
+            let byte = line[index]
+            guard byte == 0x20 || byte == 0x09 || byte == 0x0D else { return false }
+            line.formIndex(after: &index)
+        }
+        return true
+    }
+}
+
 struct AIFormattedText: View {
     let content: String
+    var isStreaming: Bool = false
 
     final class ParsedBox: NSObject {
         let value: AttributedString
@@ -281,7 +410,7 @@ struct AIFormattedText: View {
 
     static let parsedCache: NSCache<NSString, ParsedBox> = {
         let cache = NSCache<NSString, ParsedBox>()
-        cache.countLimit = 50
+        cache.countLimit = 256
         return cache
     }()
 
@@ -290,22 +419,52 @@ struct AIFormattedText: View {
     }
 
     var body: some View {
-        if let attributed = Self.attributed(content) {
-            Text(attributed)
+        let blocks = AIMarkdownBlocks.split(content)
+        if blocks.count <= 1 {
+            AIMarkdownBlockView(text: blocks.first ?? content, shouldCache: isStreaming == false)
+                .equatable()
         } else {
-            Text(content)
+            let lastIndex = blocks.count - 1
+            LazyVStack(alignment: .leading, spacing: FoundryTheme.Spacing.xs) {
+                ForEach(0..<blocks.count, id: \.self) { index in
+                    AIMarkdownBlockView(
+                        text: blocks[index],
+                        shouldCache: isStreaming == false || index < lastIndex
+                    )
+                    .equatable()
+                }
+            }
         }
     }
 
-    private static func attributed(_ content: String) -> AttributedString? {
+    static func attributed(_ content: String, cache: Bool = true) -> AttributedString? {
         let key = content as NSString
-        if let cached = parsedCache.object(forKey: key) { return cached.value }
+        if cache, let cached = parsedCache.object(forKey: key) { return cached.value }
         guard let parsed = try? AttributedString(
             markdown: content,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) else { return nil }
-        parsedCache.setObject(ParsedBox(parsed), forKey: key)
+        if cache {
+            parsedCache.setObject(ParsedBox(parsed), forKey: key)
+        }
         return parsed
+    }
+}
+
+private struct AIMarkdownBlockView: View, Equatable {
+    let text: String
+    let shouldCache: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.shouldCache == rhs.shouldCache
+    }
+
+    var body: some View {
+        if let attributed = AIFormattedText.attributed(text, cache: shouldCache) {
+            Text(attributed)
+        } else {
+            Text(text)
+        }
     }
 }
 

@@ -368,14 +368,6 @@ struct AgentStoreUpdate: Sendable {
     let cards: [AgentSessionCard]
     let accepted: Bool
     let error: String?
-    let revision: UInt64
-
-    init(cards: [AgentSessionCard], accepted: Bool, error: String?, revision: UInt64 = 0) {
-        self.cards = cards
-        self.accepted = accepted
-        self.error = error
-        self.revision = revision
-    }
 }
 
 actor AgentSessionStore {
@@ -388,7 +380,6 @@ actor AgentSessionStore {
     private var recentEventHead = 0
     private var cachedSortedCards: [AgentSessionCard] = []
     private var cardsDirty = false
-    private var revision: UInt64 = 0
 
     func reconcileObserved(_ cards: [AgentSessionCard]) -> [AgentSessionCard] {
         let nextObservedKeys = Set(cards.map { key(for: $0) })
@@ -418,7 +409,7 @@ actor AgentSessionStore {
         }
 
         observedKeys = nextObservedKeys
-        markMutated()
+        cardsDirty = true
         return currentSortedCards()
     }
 
@@ -426,12 +417,12 @@ actor AgentSessionStore {
         do {
             _ = try envelope.validated()
         } catch {
-            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: error.localizedDescription, revision: revision)
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: error.localizedDescription)
         }
 
         let replayID = "\(envelope.provider.rawValue):\(envelope.sessionID):\(envelope.eventID ?? envelope.requestID)"
         guard recentEventIDs.insert(replayID).inserted else {
-            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: "Duplicate agent event", revision: revision)
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: "Duplicate agent event")
         }
         if let evicted = recentEventRing[recentEventHead] {
             recentEventIDs.remove(evicted)
@@ -445,7 +436,7 @@ actor AgentSessionStore {
            let timestamp = envelope.timestamp,
            let updatedAt = existing.updatedAt,
            timestamp < updatedAt {
-            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: "Out-of-order agent event", revision: revision)
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: "Out-of-order agent event")
         }
 
         var card = sessions[key] ?? makeCard(for: envelope, key: key)
@@ -464,13 +455,13 @@ actor AgentSessionStore {
         if case .sessionEnd = envelope.event {
             removeSessionTree(key)
             observedKeys.remove(key)
-            markMutated()
-            return AgentStoreUpdate(cards: currentSortedCards(), accepted: true, error: nil, revision: revision)
+            cardsDirty = true
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: true, error: nil)
         }
         sessions[key] = card
         observedKeys.remove(key)
-        markMutated()
-        return AgentStoreUpdate(cards: currentSortedCards(), accepted: true, error: nil, revision: revision)
+        cardsDirty = true
+        return AgentStoreUpdate(cards: currentSortedCards(), accepted: true, error: nil)
     }
 
     func snapshot() -> [AgentSessionCard] {
@@ -483,12 +474,7 @@ actor AgentSessionStore {
         card.needsTitleGeneration = false
         card.isGeneratedTitle = true
         sessions[key] = card
-        markMutated()
-    }
-
-    private func markMutated() {
         cardsDirty = true
-        revision &+= 1
     }
 
     private func currentSortedCards() -> [AgentSessionCard] {

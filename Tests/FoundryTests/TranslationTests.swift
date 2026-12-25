@@ -20,9 +20,10 @@ final class TranslationTests: XCTestCase {
     }
 
     @MainActor
-    func testResetForgetsTheDetectedLanguage() {
-        let state = TranslatorState(localState: LocalStateStore(), availability: .translationFramework, translator: { _ in .success("") })
+    func testResetForgetsTheDetectedLanguage() async {
+        let state = TranslatorState(localState: LocalStateStore(), availability: .translationFramework, debounce: .zero, translator: { _ in .success("") })
         state.sourceText = "Bonjour tout le monde, comment allez-vous aujourd’hui ?"
+        await waitUntil { state.detectedLanguage == "French" }
         XCTAssertEqual(state.detectedLanguage, "French")
         state.reset()
         XCTAssertNil(state.detectedLanguage)
@@ -209,9 +210,10 @@ final class TranslationTests: XCTestCase {
     }
 
     @MainActor
-    func testFrameworkSessionHandoffKeepsRequestPendingForSwiftUIAdapter() throws {
-        let state = TranslatorState(localState: LocalStateStore(), availability: .translationFramework, translator: { _ in .sessionRequired })
+    func testFrameworkSessionHandoffKeepsRequestPendingForSwiftUIAdapter() async throws {
+        let state = TranslatorState(localState: LocalStateStore(), availability: .translationFramework, debounce: .zero, translator: { _ in .sessionRequired })
         state.sourceText = "hello"
+        await waitUntil { state.activeRequest != nil }
 
         let request = try XCTUnwrap(state.activeRequest)
         state.finish(.sessionRequired, for: request)
@@ -220,5 +222,24 @@ final class TranslationTests: XCTestCase {
         XCTAssertNil(state.translationError)
         XCTAssertTrue(state.isTranslating)
         XCTAssertFalse(state.needsAppleTranslationFallback)
+    }
+
+    @MainActor
+    func testDetectionDefersUntilDebounceAndCapsLargeInputs() async {
+        let state = TranslatorState(localState: LocalStateStore(), availability: .translationFramework,
+            debounce: .milliseconds(150), translator: { .success($0.text) })
+        let longFrench = String(repeating: "Bonjour tout le monde, comment allez-vous aujourd'hui ? ", count: 200)
+        state.sourceText = longFrench
+        XCTAssertNil(state.detectedLanguage, "detection must not block MainActor before debounce")
+        await waitUntil(timeout: .seconds(2)) { state.detectedLanguage == "French" }
+        XCTAssertEqual(state.detectedLanguage, "French")
+    }
+
+    func testLanguageParseHandlesPaddedLongAndMultiWordInputs() {
+        XCTAssertEqual(TranslationLanguage.parse("   Chinese   (Simplified)   ")?.identifier, "zh-Hans")
+        XCTAssertEqual(TranslationLanguage.parse("Chinese (Traditional)")?.identifier, "zh-Hant")
+        XCTAssertEqual(TranslationLanguage.parse("      english      ")?.identifier, "en")
+        XCTAssertNil(TranslationLanguage.parse("this is a normal sentence to ignore"))
+        XCTAssertNil(TranslationLanguage.parse("   "))
     }
 }

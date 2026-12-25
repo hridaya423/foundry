@@ -53,8 +53,9 @@ final class TranslatorState {
     static let detectLanguage = "Detect Language"
 
     nonisolated static func detect(_ text: String) -> String? {
+        let sample = text.utf8.count > 512 ? String(text.prefix(512)) : text
         let recognizer = NLLanguageRecognizer()
-        recognizer.processString(text)
+        recognizer.processString(sample)
         guard let code = recognizer.dominantLanguage?.rawValue else { return nil }
         return (TranslationLanguage.parse(code) ?? TranslationLanguage.parse(String(code.prefix(2))))?.displayName
     }
@@ -132,26 +133,87 @@ final class TranslatorState {
         guard !resetting else { return }
         task?.cancel()
         offersAppleIntelligence = false
-        guard let request = makeRequest() else {
-            result = ""; isTranslating = false; activeRequest = nil
-            let undetected = sourceLanguage == Self.detectLanguage && sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            translationError = undetected ? String(localized: "Foundry can’t tell which language this is. Choose it from the menu.") : nil
+        let hasContent = sourceText.contains { !$0.isWhitespace && !$0.isNewline }
+        guard hasContent else {
+            detectedLanguage = nil
+            result = ""
+            translationError = nil
+            isTranslating = false
+            activeRequest = nil
             return
         }
         guard availability == .translationFramework else {
-            result = ""; translationError = TranslationFailure.unavailable.message; isTranslating = false; activeRequest = nil
+            result = ""
+            translationError = TranslationFailure.unavailable.message
+            isTranslating = false
+            activeRequest = nil
             return
         }
-        activeRequest = request
-        if request.source == request.target { finish(.success(request.text), for: request); return }
-        requestVersion += 1
+
+        if sourceLanguage != Self.detectLanguage {
+            detectedLanguage = nil
+            guard let request = TranslationRequest(text: sourceText, source: sourceLanguage, target: targetLanguage) else {
+                result = ""
+                translationError = nil
+                isTranslating = false
+                activeRequest = nil
+                return
+            }
+            activeRequest = request
+            if request.source == request.target { finish(.success(request.text), for: request); return }
+            requestVersion += 1
+            let debounce = self.debounce
+            let translator = self.translator
+            task = Task { [weak self] in
+                if debounce > .zero {
+                    do { try await Task.sleep(for: debounce) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                self?.isTranslating = true
+                let outcome = await translator(request)
+                guard !Task.isCancelled else { return }
+                self?.finish(outcome, for: request)
+            }
+            return
+        }
+
+        activeRequest = nil
+        isTranslating = false
+        let textSnapshot = sourceText
+        let targetSnapshot = targetLanguage
+        let debounce = self.debounce
+        let translator = self.translator
         task = Task { [weak self] in
-            do { try await Task.sleep(for: self?.debounce ?? .zero) } catch { return }
+            if debounce > .zero {
+                do { try await Task.sleep(for: debounce) } catch { return }
+            }
             guard !Task.isCancelled else { return }
-            self?.isTranslating = true
-            let outcome = await self?.translator(request) ?? .failure(.cancelled)
+            let detected = await Task.detached(priority: .userInitiated) {
+                Self.detect(textSnapshot)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            guard self.sourceText == textSnapshot,
+                  self.sourceLanguage == Self.detectLanguage,
+                  self.targetLanguage == targetSnapshot else { return }
+            self.detectedLanguage = detected
+            guard let detected,
+                  let request = TranslationRequest(text: textSnapshot, source: detected, target: targetSnapshot) else {
+                self.result = ""
+                self.isTranslating = false
+                self.activeRequest = nil
+                self.translationError = String(localized: "Foundry can’t tell which language this is. Choose it from the menu.")
+                return
+            }
+            self.activeRequest = request
+            if request.source == request.target {
+                self.finish(.success(request.text), for: request)
+                return
+            }
+            self.requestVersion += 1
+            self.isTranslating = true
+            let outcome = await translator(request)
             guard !Task.isCancelled else { return }
-            await MainActor.run { self?.finish(outcome, for: request) }
+            self.finish(outcome, for: request)
         }
     }
 
@@ -160,7 +222,8 @@ final class TranslatorState {
             detectedLanguage = nil
             return TranslationRequest(text: sourceText, source: sourceLanguage, target: targetLanguage)
         }
-        detectedLanguage = Self.detect(sourceText)
-        return detectedLanguage.flatMap { TranslationRequest(text: sourceText, source: $0, target: targetLanguage) }
+        let detected = detectedLanguage ?? Self.detect(sourceText)
+        detectedLanguage = detected
+        return detected.flatMap { TranslationRequest(text: sourceText, source: $0, target: targetLanguage) }
     }
 }

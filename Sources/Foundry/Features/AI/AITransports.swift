@@ -22,26 +22,53 @@ enum AITransportRouter {
         messages: [[String: Any]],
         tools: [AgentTool],
         sessionID: String?,
-        continuation: AsyncStream<AIStreamEvent>.Continuation
+        continuation: AsyncStream<AIStreamEvent>.Continuation,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
     ) async -> AgentModelResponse {
         switch profile.kind {
         case .appleFoundationModels:
-            return await AppleAgentClient.respond(request: prompt, context: context, continuation: continuation)
+            return await AppleAgentClient.respond(request: prompt, context: context, continuation: continuation, onTextDelta: onTextDelta)
         case .ollama:
             return await OllamaAgentClient.respond(
                 host: profile.endpoint ?? "http://127.0.0.1:11434",
                 model: profile.model,
                 messages: messages,
-                tools: tools
+                tools: tools,
+                timeoutSeconds: profile.requestOptions.timeoutSeconds,
+                onTextDelta: onTextDelta
             )
         case .openAI, .openAICompatible:
-            return await OpenAICompatibleTransport.respond(profile: profile, messages: messages, tools: tools, credentials: credentials)
+            return await OpenAICompatibleTransport.respond(
+                profile: profile,
+                messages: messages,
+                tools: tools,
+                credentials: credentials,
+                onTextDelta: onTextDelta
+            )
         case .anthropic:
-            return await AnthropicTransport.respond(profile: profile, messages: messages, tools: tools, credentials: credentials)
+            return await AnthropicTransport.respond(
+                profile: profile,
+                messages: messages,
+                tools: tools,
+                credentials: credentials,
+                onTextDelta: onTextDelta
+            )
         case .gemini:
-            return await GeminiTransport.respond(profile: profile, messages: messages, tools: tools, credentials: credentials)
+            return await GeminiTransport.respond(
+                profile: profile,
+                messages: messages,
+                tools: tools,
+                credentials: credentials,
+                onTextDelta: onTextDelta
+            )
         case .openAISubscription:
-            return await OpenAICodexTransport.respond(profile: profile, messages: messages, tools: tools, sessionID: sessionID)
+            return await OpenAICodexTransport.respond(
+                profile: profile,
+                messages: messages,
+                tools: tools,
+                sessionID: sessionID,
+                onTextDelta: onTextDelta
+            )
         }
     }
 

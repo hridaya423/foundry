@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import Foundry
 import FoundryServices
@@ -147,5 +148,54 @@ final class ProcessRunnerTests: XCTestCase {
         } catch {
             XCTFail("unexpected error: \(error)")
         }
+    }
+
+    func testStreamingOnOutputMatchesBufferedOutputAcrossStreams() async throws {
+        let collected = OSAllocatedUnfairLock(initialState: [ProcessOutputLine]())
+        let script = "printf 'alpha\\r\\nbeta\\n'; printf 'err-one\\nerr-two' >&2; printf 'gamma'"
+        let streamed = try await ProcessRunner.run(
+            path: "/bin/sh",
+            arguments: ["-c", script],
+            timeout: 5,
+            onOutput: { line in collected.withLock { $0.append(line) } }
+        )
+        let buffered = try await ProcessRunner.run(
+            path: "/bin/sh",
+            arguments: ["-c", script],
+            timeout: 5
+        )
+
+        XCTAssertEqual(streamed.exitCode, 0)
+        XCTAssertEqual(streamed.stdout, buffered.stdout)
+        XCTAssertEqual(streamed.stderr, buffered.stderr)
+        let lines = collected.withLock { $0 }
+        XCTAssertEqual(lines.filter { $0.stream == .stdout }.map(\.line), ["alpha", "beta", "gamma"])
+        XCTAssertEqual(lines.filter { $0.stream == .stderr }.map(\.line), ["err-one", "err-two"])
+    }
+
+    func testStreamingAndDrainRespectOutputLimitOnHighVolumeOutput() async throws {
+        let limit = 4096
+        let buffered = try await ProcessRunner.run(
+            path: "/bin/sh",
+            arguments: ["-c", "seq 1 50000"],
+            timeout: 5,
+            outputLimit: limit
+        )
+        XCTAssertEqual(buffered.exitCode, 0)
+        XCTAssertEqual(buffered.stdout.utf8.count, limit)
+
+        let lineCount = OSAllocatedUnfairLock(initialState: 0)
+        let streamed = try await ProcessRunner.run(
+            path: "/bin/sh",
+            arguments: ["-c", "seq 1 5000"],
+            timeout: 5,
+            outputLimit: limit,
+            onOutput: { line in
+                if line.stream == .stdout { lineCount.withLock { $0 += 1 } }
+            }
+        )
+        XCTAssertEqual(streamed.exitCode, 0)
+        XCTAssertEqual(streamed.stdout.utf8.count, limit)
+        XCTAssertGreaterThan(lineCount.withLock { $0 }, 0)
     }
 }

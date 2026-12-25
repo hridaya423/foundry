@@ -5,11 +5,35 @@ struct ProcessInfoRow: Equatable, Sendable {
     let pid: String
     let startedAt: Date?
     let args: String
-    var executablePath: String?
+    let executablePath: String?
+    let executableName: String
 
-    var executableName: String {
-        if let executablePath { return URL(fileURLWithPath: executablePath).lastPathComponent }
-        return args.split(separator: " ").first.map { URL(fileURLWithPath: String($0)).lastPathComponent } ?? ""
+    init(pid: String, startedAt: Date?, args: String, executablePath: String? = nil) {
+        self.pid = pid
+        self.startedAt = startedAt
+        self.args = args
+        self.executablePath = executablePath
+        if let executablePath {
+            self.executableName = Self.lastPathComponent(of: executablePath)
+        } else if let firstArgument = args.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true).first {
+            self.executableName = Self.lastPathComponent(of: firstArgument)
+        } else {
+            self.executableName = ""
+        }
+    }
+
+    static func lastPathComponent<S: StringProtocol>(of path: S) -> String {
+        guard path.isEmpty == false else { return "" }
+        var end = path.endIndex
+        while end > path.startIndex && path[path.index(before: end)] == "/" {
+            end = path.index(before: end)
+        }
+        guard end > path.startIndex else { return "/" }
+        let trimmed = path[..<end]
+        if let slash = trimmed.lastIndex(of: "/") {
+            return String(trimmed[trimmed.index(after: slash)...])
+        }
+        return String(trimmed)
     }
 }
 
@@ -103,11 +127,11 @@ final class NativeProcessSnapshotProvider: Sendable, ProcessSnapshotProviding {
         let result = proc_name(pid, &buffer, UInt32(buffer.count))
         if result > 0 {
             return buffer.withUnsafeBufferPointer { pointer in
-                guard let baseAddress = pointer.baseAddress else { return URL(fileURLWithPath: path).lastPathComponent }
+                guard let baseAddress = pointer.baseAddress else { return ProcessInfoRow.lastPathComponent(of: path) }
                 return String(cString: baseAddress)
             }
         }
-        return URL(fileURLWithPath: path).lastPathComponent
+        return ProcessInfoRow.lastPathComponent(of: path)
     }
 
     private func arguments(for pid: Int32) -> String? {

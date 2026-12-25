@@ -220,10 +220,10 @@ final class AgentMonitorState {
 
     private func ingest(_ envelope: AgentEventEnvelope) async -> AgentEventAck {
         let update = await sessionStore.apply(envelope)
+        if sessions != update.cards { sessions = update.cards }
         guard update.accepted else {
             return .rejected(requestID: envelope.requestID, error: update.error ?? "Agent event rejected")
         }
-        sessions = update.cards
         return .accepted(requestID: envelope.requestID)
     }
 

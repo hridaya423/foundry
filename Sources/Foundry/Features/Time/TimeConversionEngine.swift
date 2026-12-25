@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Parses natural-language time queries into absolute instants and renders
 /// zone conversions. Everything takes `now` and the user's `local` zone so
@@ -99,10 +100,26 @@ enum TimeConversionEngine {
         return (0..<match.numberOfRanges).map { Range(match.range(at: $0), in: text).map { String(text[$0]) } }
     }
 
+    private static let parseCache = OSAllocatedUnfairLock<(raw: String, parsed: ParsedQuery?)?>(initialState: nil)
+
     private static func parse(_ raw: String) -> ParsedQuery? {
+        if let cached = parseCache.withLock({ $0 }), cached.raw == raw {
+            return cached.parsed
+        }
+        let parsed = computeParse(raw)
+        parseCache.withLock { $0 = (raw, parsed) }
+        return parsed
+    }
+
+    private static func computeParse(_ raw: String) -> ParsedQuery? {
         var text = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        text = text.replacingOccurrences(of: "a.m.", with: "am").replacingOccurrences(of: "p.m.", with: "pm")
-        text = text.components(separatedBy: .whitespaces).filter { $0.isEmpty == false }.joined(separator: " ")
+        guard text.isEmpty == false else { return nil }
+        if text.utf8.contains(46) { // '.'
+            text = text.replacingOccurrences(of: "a.m.", with: "am").replacingOccurrences(of: "p.m.", with: "pm")
+        }
+        if text.contains("  ") || text.contains("\t") || text.contains("\n") {
+            text = text.components(separatedBy: .whitespaces).filter { $0.isEmpty == false }.joined(separator: " ")
+        }
         guard text.isEmpty == false else { return nil }
 
         var saidNow = false
@@ -117,23 +134,28 @@ enum TimeConversionEngine {
             text = String(text.dropFirst(filler.count))
         }
 
-        if let zone = groups(nowInRegex, in: text)?[1] {
-            return .now(sourceToken: nil, targetTokens: [zone])
-        }
-        if text.hasPrefix("time "), isZone(String(text.dropFirst(5))) {
-            return .now(sourceToken: nil, targetTokens: [String(text.dropFirst(5))])
+        if text.hasPrefix("now ") || text.hasPrefix("time") {
+            if let zone = groups(nowInRegex, in: text)?[1] {
+                return .now(sourceToken: nil, targetTokens: [zone])
+            }
+            if text.hasPrefix("time "), isZone(String(text.dropFirst(5))) {
+                return .now(sourceToken: nil, targetTokens: [String(text.dropFirst(5))])
+            }
         }
         if text.hasSuffix(" time") || saidNow, isZone(text) {
             return .now(sourceToken: nil, targetTokens: [text])
         }
 
-        if let parts = groups(timeFirstRegex, in: text), let clock = parts[1].flatMap(clockTime), let rest = parts[2] {
-            return .convert(spec(hour: clock.0, minute: clock.1, zones: rest))
+        let hasDigit = text.utf8.contains { $0 >= 48 && $0 <= 57 }
+        if hasDigit || text.contains("noon") || text.contains("midnight") {
+            if let parts = groups(timeFirstRegex, in: text), let clock = parts[1].flatMap(clockTime), let rest = parts[2] {
+                return .convert(spec(hour: clock.0, minute: clock.1, zones: rest))
+            }
+            if let parts = groups(zoneFirstRegex, in: text), let zone = parts[1], let clock = parts[2].flatMap(clockTime) {
+                return .convert(spec(hour: clock.0, minute: clock.1, zones: [zone, parts[3]].compactMap { $0 }.joined(separator: " ")))
+            }
         }
-        if let parts = groups(zoneFirstRegex, in: text), let zone = parts[1], let clock = parts[2].flatMap(clockTime) {
-            return .convert(spec(hour: clock.0, minute: clock.1, zones: [zone, parts[3]].compactMap { $0 }.joined(separator: " ")))
-        }
-        if text.rangeOfCharacter(from: .decimalDigits) == nil, let split = text.range(of: " to ") ?? text.range(of: " in ") {
+        if hasDigit == false, text.rangeOfCharacter(from: .decimalDigits) == nil, let split = text.range(of: " to ") ?? text.range(of: " in ") {
             let source = String(text[..<split.lowerBound])
             let targets = targetTokens(String(text[split.upperBound...]))
             if isZone(source), targets.contains(where: isZone) {
@@ -204,19 +226,22 @@ enum TimeConversionEngine {
 
     // MARK: - Instant math
 
+    private static let gregorianCalendar = OSAllocatedUnfairLock(initialState: Calendar(identifier: .gregorian))
+
     private static func instant(for spec: TimeSpec, in source: TimeZone, after now: Date) -> Date? {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = source
-        var components = DateComponents(hour: spec.hour, minute: spec.minute)
-        let anchor: Date
-        if let weekday = spec.weekday {
-            components.weekday = weekday
-            anchor = now
-        } else {
-            guard let day = calendar.date(byAdding: .day, value: spec.dayOffset ?? 0, to: calendar.startOfDay(for: now)) else { return nil }
-            anchor = day.addingTimeInterval(-1)
+        gregorianCalendar.withLock { calendar in
+            calendar.timeZone = source
+            var components = DateComponents(hour: spec.hour, minute: spec.minute)
+            let anchor: Date
+            if let weekday = spec.weekday {
+                components.weekday = weekday
+                anchor = now
+            } else {
+                guard let day = calendar.date(byAdding: .day, value: spec.dayOffset ?? 0, to: calendar.startOfDay(for: now)) else { return nil }
+                anchor = day.addingTimeInterval(-1)
+            }
+            return calendar.nextDate(after: anchor, matching: components, matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
         }
-        return calendar.nextDate(after: anchor, matching: components, matchingPolicy: .nextTime, repeatedTimePolicy: .first, direction: .forward)
     }
 
     // MARK: - Rendering
@@ -263,28 +288,29 @@ enum TimeConversionEngine {
         return rows
     }
 
-    private static func reading(_ instant: Date, in zone: TimeZoneResolver.ResolvedZone, day: String?) -> Reading {
-        Reading(time: timeString(instant, in: zone.zone), place: zone.name, abbreviation: zone.abbreviation(for: instant), day: day)
+    private static func reading(_ instant: Date, in zone: TimeZoneResolver.ResolvedZone, day: String?, clock: LocalClock? = nil) -> Reading {
+        let local = clock ?? localClock(instant, in: zone.zone)
+        return Reading(time: local.timeText, place: zone.name, abbreviation: zone.abbreviation(for: instant), day: day)
     }
 
     private static func render(
         instant: Date, source: TimeZoneResolver.ResolvedZone, target: TimeZoneResolver.ResolvedZone, here: TimeZoneResolver.ResolvedZone,
         namesDay: Bool, isNow: Bool
     ) -> Conversion {
-        let sourceDay = dayText(instant, in: source.zone, format: "yyyy-MM-dd")
-        let targetDay = dayText(instant, in: target.zone, format: "yyyy-MM-dd")
+        let sourceClock = localClock(instant, in: source.zone)
+        let targetClock = localClock(instant, in: target.zone)
         var sourceLabel: String?
         var targetLabel: String?
         if namesDay {
-            sourceLabel = dayText(instant, in: source.zone, format: "EEE")
-            targetLabel = dayText(instant, in: target.zone, format: "EEE")
-        } else if targetDay != sourceDay {
-            let later = targetDay > sourceDay
+            sourceLabel = sourceClock.shortWeekday
+            targetLabel = targetClock.shortWeekday
+        } else if targetClock.dayNumber != sourceClock.dayNumber {
+            let later = targetClock.dayNumber > sourceClock.dayNumber
             targetLabel = isNow ? (later ? "tomorrow" : "yesterday") : (later ? "next day" : "previous day")
         }
 
-        let from = reading(instant, in: source, day: sourceLabel)
-        let to = reading(instant, in: target, day: targetLabel)
+        let from = reading(instant, in: source, day: sourceLabel, clock: sourceClock)
+        let to = reading(instant, in: target, day: targetLabel, clock: targetClock)
         let fromText = [sourceLabel, from.time, from.abbreviation].compactMap { $0 }.joined(separator: " ")
         let toText = [to.time, to.abbreviation].compactMap { $0 }.joined(separator: " ")
         let dayNote = targetLabel.map { " · \($0)" } ?? ""
@@ -307,21 +333,46 @@ enum TimeConversionEngine {
         )
     }
 
-    // MARK: - Formatters (created per call: DateFormatter is not Sendable)
+    // MARK: - Formatting
 
     private static let utcZone = TimeZone(identifier: "Etc/UTC")!
+    private static let shortWeekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
-    private static func timeString(_ date: Date, in zone: TimeZone) -> String {
-        dayText(date, in: zone, format: "h:mm a")
+    private struct LocalClock {
+        let dayNumber: Int64
+        let hour: Int
+        let minute: Int
+
+        var shortWeekday: String {
+            shortWeekdays[Int(((dayNumber + 4) % 7 + 7) % 7)]
+        }
+
+        var timeText: String {
+            let h12 = hour % 12 == 0 ? 12 : hour % 12
+            let meridiem = hour < 12 ? "AM" : "PM"
+            return minute < 10 ? "\(h12):0\(minute) \(meridiem)" : "\(h12):\(minute) \(meridiem)"
+        }
     }
 
-    private static func dayText(_ date: Date, in zone: TimeZone, format: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = zone
-        formatter.dateFormat = format
-        return formatter.string(from: date)
+    private static func localClock(_ date: Date, in zone: TimeZone) -> LocalClock {
+        let localSeconds = Int64(floor(date.timeIntervalSince1970)) + Int64(zone.secondsFromGMT(for: date))
+        let dayNumber = localSeconds >= 0 ? localSeconds / 86_400 : (localSeconds - 86_399) / 86_400
+        let secondOfDay = Int(localSeconds - dayNumber * 86_400)
+        return LocalClock(dayNumber: dayNumber, hour: secondOfDay / 3600, minute: (secondOfDay % 3600) / 60)
+    }
+
+    private static func civilFromDays(_ daysSince1970: Int64) -> (year: Int, month: Int, day: Int) {
+        let z = daysSince1970 + 719_468
+        let era = (z >= 0 ? z : z - 146_096) / 146_097
+        let doe = UInt64(z - era * 146_097)
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365
+        let y = Int64(yoe) + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let day = doy - (153 * mp + 2) / 5 + 1
+        let month = mp < 10 ? mp + 3 : mp - 9
+        let year = Int(y + (month <= 2 ? 1 : 0))
+        return (year, Int(month), Int(day))
     }
 
     private static func offsetDescription(of zone: TimeZone, at instant: Date, relativeTo local: TimeZone) -> String {
@@ -335,6 +386,37 @@ enum TimeConversionEngine {
     }
 
     private static func isoString(_ date: Date) -> String {
-        date.formatted(.iso8601)
+        let utcSeconds = Int64(floor(date.timeIntervalSince1970))
+        let days = utcSeconds >= 0 ? utcSeconds / 86_400 : (utcSeconds - 86_399) / 86_400
+        let secondOfDay = Int(utcSeconds - days * 86_400)
+        let (year, month, day) = civilFromDays(days)
+        guard (0...9999).contains(year) else { return date.formatted(.iso8601) }
+        let hour = secondOfDay / 3600
+        let minute = (secondOfDay % 3600) / 60
+        let second = secondOfDay % 60
+        return String(unsafeUninitializedCapacity: 20) { buffer in
+            let zero: UInt8 = 48
+            buffer[0] = zero &+ UInt8((year / 1000) % 10)
+            buffer[1] = zero &+ UInt8((year / 100) % 10)
+            buffer[2] = zero &+ UInt8((year / 10) % 10)
+            buffer[3] = zero &+ UInt8(year % 10)
+            buffer[4] = 45 // '-'
+            buffer[5] = zero &+ UInt8(month / 10)
+            buffer[6] = zero &+ UInt8(month % 10)
+            buffer[7] = 45 // '-'
+            buffer[8] = zero &+ UInt8(day / 10)
+            buffer[9] = zero &+ UInt8(day % 10)
+            buffer[10] = 84 // 'T'
+            buffer[11] = zero &+ UInt8(hour / 10)
+            buffer[12] = zero &+ UInt8(hour % 10)
+            buffer[13] = 58 // ':'
+            buffer[14] = zero &+ UInt8(minute / 10)
+            buffer[15] = zero &+ UInt8(minute % 10)
+            buffer[16] = 58 // ':'
+            buffer[17] = zero &+ UInt8(second / 10)
+            buffer[18] = zero &+ UInt8(second % 10)
+            buffer[19] = 90 // 'Z'
+            return 20
+        }
     }
 }

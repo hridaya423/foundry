@@ -33,7 +33,12 @@ final class LocalStateStore: Sendable {
     }
 
     func get<Value>(_ keyPath: KeyPath<FoundryLocalState, Value>) -> Value {
-        snapshot[keyPath: keyPath]
+        state.withLockUnchecked { state in
+            if let service = state.service {
+                return service.current.localState[keyPath: keyPath]
+            }
+            return state.standalone[keyPath: keyPath]
+        }
     }
 
     @discardableResult

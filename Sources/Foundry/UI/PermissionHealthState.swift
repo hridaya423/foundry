@@ -61,27 +61,61 @@ enum PermissionStatus: Equatable {
 @Observable
 final class PermissionHealthState {
     private(set) var statuses: [PermissionKind: PermissionStatus] = [:]
-    private let accessibilityTrusted: () -> Bool
+    private let accessibilityTrusted: (() -> Bool)?
+    private let screenCaptureAllowed: (() -> Bool)?
+    private let asyncAccessibilityTrusted: (@Sendable () -> Bool)?
+    private let asyncScreenCaptureAllowed: (@Sendable () -> Bool)?
     private let localState: LocalStateStore
     private let prompt: () -> Void
     private let open: (URL) -> Void
-    private let screenCaptureAllowed: () -> Bool
     private let requestScreenCapture: () -> Void
     private var poll: Timer?
+    private var refreshTask: Task<Void, Never>?
 
-    init(accessibilityTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
+    init(
+        accessibilityTrusted: (() -> Bool)? = nil,
         localState: LocalStateStore = .shared,
         prompt: @escaping () -> Void = { PermissionHealthState.promptForAccessibility() },
         open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
-        screenCaptureAllowed: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
-        requestScreenCapture: @escaping () -> Void = { _ = CGRequestScreenCaptureAccess() }) {
-        self.accessibilityTrusted = accessibilityTrusted
+        screenCaptureAllowed: (() -> Bool)? = nil,
+        requestScreenCapture: @escaping () -> Void = { _ = CGRequestScreenCaptureAccess() }
+    ) {
         self.localState = localState
         self.prompt = prompt
         self.open = open
-        self.screenCaptureAllowed = screenCaptureAllowed
         self.requestScreenCapture = requestScreenCapture
-        refresh()
+        if accessibilityTrusted == nil && screenCaptureAllowed == nil {
+            self.accessibilityTrusted = nil
+            self.screenCaptureAllowed = nil
+            self.asyncAccessibilityTrusted = { AXIsProcessTrusted() }
+            self.asyncScreenCaptureAllowed = { CGPreflightScreenCaptureAccess() }
+            self.statuses = Self.statusesDictionary(accessibilityTrusted: false, screenCapture: false)
+        } else {
+            self.accessibilityTrusted = accessibilityTrusted ?? { AXIsProcessTrusted() }
+            self.screenCaptureAllowed = screenCaptureAllowed ?? { CGPreflightScreenCaptureAccess() }
+            self.asyncAccessibilityTrusted = nil
+            self.asyncScreenCaptureAllowed = nil
+            refresh()
+        }
+    }
+
+    init(
+        asyncAccessibilityTrusted: @escaping @Sendable () -> Bool,
+        asyncScreenCaptureAllowed: @escaping @Sendable () -> Bool,
+        localState: LocalStateStore = .shared,
+        prompt: @escaping () -> Void = { PermissionHealthState.promptForAccessibility() },
+        open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
+        requestScreenCapture: @escaping () -> Void = { _ = CGRequestScreenCaptureAccess() }
+    ) {
+        self.accessibilityTrusted = nil
+        self.screenCaptureAllowed = nil
+        self.asyncAccessibilityTrusted = asyncAccessibilityTrusted
+        self.asyncScreenCaptureAllowed = asyncScreenCaptureAllowed
+        self.localState = localState
+        self.prompt = prompt
+        self.open = open
+        self.requestScreenCapture = requestScreenCapture
+        self.statuses = Self.statusesDictionary(accessibilityTrusted: false, screenCapture: false)
     }
 
     nonisolated static func promptForAccessibility() {
@@ -89,7 +123,7 @@ final class PermissionHealthState {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    static func status(for kind: PermissionKind, accessibilityTrusted: Bool, screenCapture: Bool = false) -> PermissionStatus {
+    nonisolated static func status(for kind: PermissionKind, accessibilityTrusted: Bool, screenCapture: Bool = false) -> PermissionStatus {
         switch kind {
         case .accessibility: accessibilityTrusted ? .granted : .notGranted
         case .screenRecording: screenCapture ? .granted : .notGranted
@@ -97,23 +131,49 @@ final class PermissionHealthState {
         }
     }
 
+    nonisolated private static func statusesDictionary(accessibilityTrusted: Bool, screenCapture: Bool) -> [PermissionKind: PermissionStatus] {
+        Dictionary(uniqueKeysWithValues: PermissionKind.allCases.map {
+            ($0, status(for: $0, accessibilityTrusted: accessibilityTrusted, screenCapture: screenCapture))
+        })
+    }
+
     func status(for kind: PermissionKind) -> PermissionStatus {
         statuses[kind] ?? .notGranted
     }
 
     func refresh() {
-        let trusted = accessibilityTrusted()
-        let screen = screenCaptureAllowed()
-        let next = Dictionary(uniqueKeysWithValues: PermissionKind.allCases.map {
-            ($0, Self.status(for: $0, accessibilityTrusted: trusted, screenCapture: screen))
-        })
+        if let asyncAccessibilityTrusted, let asyncScreenCaptureAllowed {
+            guard refreshTask == nil else { return }
+            refreshTask = Task { [weak self] in
+                let next = await Task.detached(priority: .utility) {
+                    let trusted = asyncAccessibilityTrusted()
+                    let screen = asyncScreenCaptureAllowed()
+                    return Self.statusesDictionary(accessibilityTrusted: trusted, screenCapture: screen)
+                }.value
+                guard let self else { return }
+                self.refreshTask = nil
+                guard Task.isCancelled == false else { return }
+                if next != self.statuses {
+                    self.statuses = next
+                }
+            }
+            return
+        }
+        let trusted = accessibilityTrusted?() ?? false
+        let screen = screenCaptureAllowed?() ?? false
+        let next = Self.statusesDictionary(accessibilityTrusted: trusted, screenCapture: screen)
         if next != statuses { statuses = next }
+    }
+
+    func waitForPendingRefreshForTesting() async {
+        await refreshTask?.value
     }
 
     func request(_ kind: PermissionKind) {
         switch kind {
         case .accessibility:
-            guard accessibilityTrusted() == false else { break }
+            let granted = accessibilityTrusted?() ?? asyncAccessibilityTrusted?() ?? false
+            guard granted == false else { break }
             if localState.get(\.accessibilityPrompted) {
                 open(kind.settingsURL)
             } else {
@@ -121,7 +181,8 @@ final class PermissionHealthState {
                 prompt()
             }
         case .screenRecording:
-            guard screenCaptureAllowed() == false else { break }
+            let granted = screenCaptureAllowed?() ?? asyncScreenCaptureAllowed?() ?? false
+            guard granted == false else { break }
             if localState.get(\.screenRecordingPrompted) {
                 open(kind.settingsURL)
             } else {
@@ -135,6 +196,7 @@ final class PermissionHealthState {
     }
 
     func startPolling() {
+        refresh()
         guard poll == nil else { return }
         poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
@@ -144,5 +206,7 @@ final class PermissionHealthState {
     func stopPolling() {
         poll?.invalidate()
         poll = nil
+        refreshTask?.cancel()
+        refreshTask = nil
     }
 }

@@ -40,8 +40,18 @@ struct AgentProviderIcon: View {
             ?? Bundle.packagedResources?.url(forResource: resource, withExtension: "svg", subdirectory: "ProviderIcons")
     }
 
+    nonisolated private static let resolvedApplicationPaths: [AgentProviderKind: String] = {
+        var resolved: [AgentProviderKind: String] = [:]
+        for (provider, candidates) in applicationPaths {
+            if let path = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                resolved[provider] = path
+            }
+        }
+        return resolved
+    }()
+
     nonisolated static func applicationPath(for provider: AgentProviderKind) -> String? {
-        applicationPaths[provider]?.first(where: { FileManager.default.fileExists(atPath: $0) })
+        resolvedApplicationPaths[provider]
     }
 
     nonisolated fileprivate static let applicationPaths: [AgentProviderKind: [String]] = [

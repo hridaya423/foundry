@@ -1,4 +1,5 @@
 import AppKit
+import os
 @preconcurrency import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
@@ -190,7 +191,17 @@ struct FileShelfRow: View {
     let remove: () -> Void
 
     private var isImageFile: Bool {
-        UTType(filenameExtension: file.url.pathExtension)?.conforms(to: .image) == true
+        ShelfImageTypeCache.isImage(extension: file.url.pathExtension)
+    }
+
+    private static let cachedHomePath = FileManager.default.homeDirectoryForCurrentUser.path
+    private static let cachedHomePrefix = cachedHomePath + "/"
+
+    private static func displayLocation(for url: URL) -> String {
+        let parent = url.deletingLastPathComponent().path
+        if parent == cachedHomePath { return "~" }
+        if parent.hasPrefix(cachedHomePrefix) { return "~" + parent.dropFirst(cachedHomePath.count) }
+        return parent
     }
 
     @State private var isHovering = false
@@ -206,7 +217,7 @@ struct FileShelfRow: View {
                     .font(FoundryTheme.body)
                     .foregroundStyle(FoundryTheme.textPrimary)
                     .lineLimit(1)
-                Text(file.location)
+                Text(Self.displayLocation(for: file.url))
                     .font(FoundryTheme.rowDetail)
                     .foregroundStyle(FoundryTheme.textSecondary)
                     .lineLimit(1)
@@ -338,6 +349,44 @@ struct HomeFileShelf: View {
     }
 }
 
+private enum ShelfImageTypeCache {
+    private static let knownImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "heics", "gif", "webp", "tiff", "tif",
+        "bmp", "svg", "avif", "jp2", "ico", "icns", "psd", "raw", "exr",
+        "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
+    ]
+    private static let knownNonImageExtensions: Set<String> = [
+        "", "txt", "pdf", "md", "markdown", "json", "csv", "tsv", "plist", "xml",
+        "zip", "tar", "gz", "tgz", "bz2", "xz", "dmg", "pkg", "app",
+        "mp3", "m4a", "wav", "aac", "flac", "ogg", "mp4", "mov", "m4v", "mkv", "webm",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "html", "htm",
+        "swift", "py", "js", "ts", "tsx", "rs", "go", "c", "h", "cpp", "sh", "log",
+    ]
+    private static let cache = OSAllocatedUnfairLock(initialState: [String: Bool]())
+
+    static func isImage(extension ext: String) -> Bool {
+        let lower = ext.lowercased()
+        if knownImageExtensions.contains(lower) { return true }
+        if knownNonImageExtensions.contains(lower) { return false }
+        if let cached = cache.withLock({ $0[lower] }) { return cached }
+        let conforms = UTType(filenameExtension: lower)?.conforms(to: .image) == true
+        cache.withLock { state in
+            if state.count >= 512 { state.removeAll(keepingCapacity: true) }
+            state[lower] = conforms
+        }
+        return conforms
+    }
+}
+
+@MainActor
+private enum ShelfThumbnailCache {
+    static let shared: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
+}
+
 private struct ShelfFileIcon: View {
     let file: ShelfFile
     @Environment(\.displayScale) private var scale
@@ -355,12 +404,20 @@ private struct ShelfFileIcon: View {
         .frame(width: side, height: side)
         .accessibilityHidden(true)
         .task(id: file.id) {
-            guard UTType(filenameExtension: file.url.pathExtension)?.conforms(to: .image) == true else { return }
+            guard ShelfImageTypeCache.isImage(extension: file.url.pathExtension) else { return }
+            let cacheKey = "\(file.url.path)|\(Int(scale.rounded()))" as NSString
+            if let cached = ShelfThumbnailCache.shared.object(forKey: cacheKey) {
+                thumbnail = cached
+                return
+            }
             let size = CGSize(width: side, height: side)
             let request = QLThumbnailGenerator.Request(fileAt: file.url, size: size, scale: scale, representationTypes: .thumbnail)
             let preview = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
             guard !Task.isCancelled else { return }
-            thumbnail = preview?.nsImage
+            if let image = preview?.nsImage {
+                ShelfThumbnailCache.shared.setObject(image, forKey: cacheKey)
+                thumbnail = image
+            }
         }
     }
 }

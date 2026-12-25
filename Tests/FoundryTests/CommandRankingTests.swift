@@ -501,6 +501,28 @@ final class CommandRankingTests: XCTestCase {
         XCTAssertEqual(store.usageBoost(for: result.id, query: "alpha"), 0)
     }
 
+    func testUsageStoreFlushPersistsDebouncedExecutionsAndBatchLookupMatchesSingleLookup() {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let diagnostics = DiagnosticsService()
+        let store = UsageRankingStore(diagnostics: diagnostics, url: url, persistDebounce: 10)
+
+        store.recordExecution(resultID: "cmd.alpha", query: "calendar")
+        store.recordExecution(resultID: "cmd.beta", query: "calculator")
+        store.flush()
+
+        let reloaded = UsageRankingStore(diagnostics: diagnostics, url: url)
+        XCTAssertTrue(reloaded.hasUsage(for: "cmd.alpha"))
+        XCTAssertTrue(reloaded.hasUsage(for: "cmd.beta"))
+
+        let ids = ["cmd.alpha", "cmd.beta", "cmd.unused"]
+        let batch = reloaded.usageBoosts(for: ids, query: "cal")
+        for id in ids {
+            let expected = reloaded.usageBoost(for: id, query: "cal")
+            XCTAssertEqual(batch[id] ?? 0, expected, accuracy: 0.0001, id)
+        }
+    }
+
     private func command(id: String, title: String, aliases: [String] = [], searchKeywords: [String] = [], route: SearchRoute? = nil) -> CommandResult {
         CommandResult(
             id: id,
@@ -636,7 +658,7 @@ final class CommandRankingTests: XCTestCase {
     private actor NonCooperativeSearchProbe {
         private var calls = 0
         private var released = false
-        private var continuation: CheckedContinuation<Void, Never>?
+        private var continuations: [CheckedContinuation<Void, Never>] = []
         private var enteredContinuation: CheckedContinuation<Void, Never>?
 
         func enter() {
@@ -657,14 +679,17 @@ final class CommandRankingTests: XCTestCase {
         func waitForRelease() async {
             if released { return }
             await withCheckedContinuation { continuation in
-                self.continuation = continuation
+                continuations.append(continuation)
             }
         }
 
         func release() {
             released = true
-            continuation?.resume()
-            continuation = nil
+            let pending = continuations
+            continuations.removeAll()
+            for continuation in pending {
+                continuation.resume()
+            }
         }
     }
 

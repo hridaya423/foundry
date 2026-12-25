@@ -12,7 +12,12 @@ struct SettingsView: View {
     @State private var highlightedAnchor: String?
     @State private var confirmingReset = false
     @State private var confirmingModelRemoval = false
-    @State private var pendingBackup: FoundryBackup?
+    private struct PendingBackup {
+        let backup: FoundryBackup
+        let sensitiveChanges: [String]
+    }
+
+    @State private var pendingBackup: PendingBackup?
     @State private var pendingRetention: ClipboardRetention?
     @FocusState private var searchFocused: Bool
     @Namespace private var railSelection
@@ -266,10 +271,10 @@ struct SettingsView: View {
             .confirmationDialog("Replace your Foundry settings?", isPresented: Binding(get: { pendingBackup != nil },
                 set: { if $0 == false { pendingBackup = nil } })) {
                 Button("Import", role: .destructive) {
-                    if let pendingBackup { state.settings.restoreBackup(pendingBackup) }
+                    if let pendingBackup { state.settings.restoreBackup(pendingBackup.backup) }
                 }
             } message: {
-                let changes = pendingBackup.map(state.settings.sensitiveChanges(in:)) ?? []
+                let changes = pendingBackup?.sensitiveChanges ?? []
                 Text(changes.isEmpty ? "Current files are kept next to the originals as .pre-import copies."
                     : "This backup changes:\n\(changes.joined(separator: "\n"))\n\nCurrent files are kept next to the originals as .pre-import copies.")
             }
@@ -342,7 +347,12 @@ struct SettingsView: View {
         panel.canChooseDirectories = false
         Task { @MainActor in
             guard await runFilePanelAsSheet(panel), let url = panel.url else { return }
-            pendingBackup = state.settings.loadBackup(from: url)
+            if let backup = await state.settings.loadBackupAsync(from: url) {
+                pendingBackup = PendingBackup(
+                    backup: backup,
+                    sensitiveChanges: state.settings.sensitiveChanges(in: backup)
+                )
+            }
         }
     }
 
@@ -712,18 +722,20 @@ struct SettingsView: View {
                     .padding(.horizontal, 2)
                     .padding(.vertical, 5)
             } else {
+                let visibleRows = state.settings.visibleCommandRows
+                let lastVisibleID = visibleRows.last?.id
                 SettingsGroup {
                     LazyVStack(spacing: 0) {
-                        ForEach(state.settings.visibleCommandRows) { row in
+                        ForEach(visibleRows) { row in
                             CommandSettingsRow(
                                 row: row,
                                 isExpanded: state.settings.expandedCommandID == row.id,
-                                 setEnabled: { state.settings.setCommandEnabled($0, for: row.id) },
-                                 setFavorite: { state.settings.setCommandFavorite($0, for: row.id) },
-                                 commitAliases: { state.settings.setCommandAliases($0, for: row.id) },
-                                 setHotkey: { state.settings.setCommandHotkey($0, for: row.id) },
-                                 setFallbackEligible: { state.settings.setCommandFallbackEligible($0, for: row.id) },
-                                 reset: { state.settings.resetCommandPreference(for: row.id) },
+                                setEnabled: { state.settings.setCommandEnabled($0, for: row.id) },
+                                setFavorite: { state.settings.setCommandFavorite($0, for: row.id) },
+                                commitAliases: { state.settings.setCommandAliases($0, for: row.id) },
+                                setHotkey: { state.settings.setCommandHotkey($0, for: row.id) },
+                                setFallbackEligible: { state.settings.setCommandFallbackEligible($0, for: row.id) },
+                                reset: { state.settings.resetCommandPreference(for: row.id) },
                                 toggleExpanded: { state.settings.toggleCommandExpansion(row.id) },
                                 hotkeyConflict: { keyCode, modifiers in
                                     state.settings.commandHotkeyOwner(
@@ -734,7 +746,7 @@ struct SettingsView: View {
                             )
                             .modifier(anchor("commands.\(row.id)"))
                             .overlay(alignment: .bottom) {
-                                if row.id != state.settings.visibleCommandRows.last?.id {
+                                if row.id != lastVisibleID {
                                     SettingsDivider()
                                 }
                             }
