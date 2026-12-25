@@ -65,8 +65,9 @@ struct CommandPanelView: View {
             if state.showsInlineDrop {
                 dropChooserSurface
             } else if !state.compactCollapsed {
+                let spec = surfaceSpec
                 surfaceContent
-                    .id(surfaceSpec.id)
+                    .id(spec.id)
 
                 if state.mode == .search && trimmedQuery.isEmpty, let notice = homeNotice {
                     HStack(alignment: .center, spacing: 6) {
@@ -96,7 +97,7 @@ struct CommandPanelView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 6)
                 }
-                panelFooter
+                panelFooter(actions: spec.actions)
             }
         }
 
@@ -193,6 +194,11 @@ struct CommandPanelView: View {
                 // render server — the closest readable signal to first paint.
                 CATransaction.setCompletionBlock { [state] in
                     state.diagnostics.mark("results.paintCommitted")
+                }
+            }
+            .onChange(of: state.session.selectedResultID) { _, _ in
+                if case .snippet? = state.session.selectedResult?.payload {
+                    state.snippets.reloadIfChanged()
                 }
             }
             .onChange(of: state.widgetBoard.config.enabled.contains(.agents)) { _, _ in
@@ -560,7 +566,6 @@ struct CommandPanelView: View {
     }
 
     private var searchContentID: String {
-        if state.session.isShowingActions { return "actions" }
         if state.session.results.isEmpty { return "empty" }
         return "results"
     }
@@ -578,7 +583,7 @@ struct CommandPanelView: View {
                 FilePreview(path: url.path)
             }
         } else if case let .snippet(snippetID)? = state.session.selectedResult?.payload,
-                  let snippet = state.snippets.items.first(where: { $0.id == snippetID }) {
+                  let snippet = state.snippets.item(withID: snippetID) {
             SplitPreviewLayout {
                 resultsSurface
             } preview: {
@@ -654,91 +659,18 @@ struct CommandPanelView: View {
     }
 
     private var resultsSurface: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    if let selectedAnswer {
-                        AnswerCard(result: selectedAnswer, alternatives: answerAlternatives) { result in
-                            state.session.select(resultID: result.id)
-                        }
-                        .padding(.bottom, 18)
-
-                        if let first = displayedResults.first, first.payload.usesTheQuery {
-                            CalculatorUseWithHeader(query: state.session.query)
-                                .padding(.bottom, 4)
-                        }
-                    }
-
-                    if isHome {
-                        if state.session.favoriteResults.isEmpty == false {
-                            FavoritesRow(results: state.session.favoriteResults, showsShortcuts: state.session.isCommandHeld, onSelect: execute)
-                                .padding(.bottom, 14)
-                        }
-
-                        if shouldShowLayoutRow {
-                            WindowLayoutPicker(
-                                results: homeLayoutResults,
-                                onSelect: execute,
-                                onMore: {
-                                    state.session.query = "window"
-                                    inputFocused = true
-                                }
-                            )
-                            .padding(.bottom, 14)
-                        }
-
-                        if suggestionResults.isEmpty == false {
-                            HomeSectionHeader(title: "Recent")
-                            ForEach(Array(suggestionResults.prefix(5)), id: \.id) { result in
-                                resultRow(result, showKind: true)
-                            }
-                        }
-
-                        if commandResults.isEmpty == false {
-                            HomeSectionHeader(title: "Commands")
-                                .padding(.top, suggestionResults.isEmpty ? 0 : 12)
-                            ForEach(Array(commandResults.prefix(5)), id: \.id) { result in
-                                resultRow(result, showKind: true)
-                            }
-                        }
-
-                    } else {
-                        // One ranked list — Raycast's root search is flat;
-                        // kind is carried on the row, not by section headers
-                        // that reorder whole buckets past better matches.
-                        ForEach(displayedResults, id: \.id) { result in
-                            resultRow(result, showKind: true)
-                        }
-                    }
-                }
-                .padding(.horizontal, FoundryTheme.Panel.resultInset)
-                .id(resultsContentID)
+        SearchResultsSurface(
+            state: state,
+            execute: execute,
+            onMoreLayouts: {
+                state.session.query = "window"
+                inputFocused = true
             }
-            .contentMargins(.vertical, selectedAnswer == nil ? FoundryTheme.Panel.resultMargin : 12, for: .scrollContent)
-            .scrollIndicators(.never)
-            .background(Color.clear)
-            .onChange(of: state.session.selectionScrollToken) { _, _ in
-                guard let resultID = state.session.selectedResultID else { return }
-                if state.session.navigableResults.first?.id == resultID {
-                    proxy.scrollTo(resultsContentID, anchor: .top)
-                } else {
-                    proxy.scrollTo(resultID)
-                }
-            }
-        }
+        )
     }
-
-    private var resultsContentID: String { "results.content" }
 
     private var displayedResults: [CommandResult] {
         state.session.searchListResults
-    }
-
-    private var answerAlternatives: [CommandResult] {
-        guard let selectedAnswer else { return [] }
-        return state.session.results.filter { result in
-            result.payload.isCalculatorConversion && result.id != selectedAnswer.id
-        }
     }
 
     private var isWindowLayoutQuery: Bool {
@@ -757,68 +689,22 @@ struct CommandPanelView: View {
         )
     }
 
-    private var shouldExpandMediaResult: Bool {
-        displayedResults.count == 1 && displayedResults.first.map(isMediaDownload) == true
-    }
-
-    private var suggestionResults: [CommandResult] {
-        state.session.homeSections.suggestions
-    }
-
-    private var commandResults: [CommandResult] {
-        state.session.homeSections.commands
-    }
-
-    private var homeLayoutResults: [CommandResult] {
-        let order: [FoundryDomain.WindowPlacement] = [.leftHalf, .rightHalf, .maximize, .center]
-        return order.compactMap { placement in
-            displayedResults.first { result in
-                guard let action = result.primaryAction.behavior as? TileWindowAction else { return false }
-                return action.placement == placement
-            }
-        }
-    }
-
-    private var shouldShowLayoutRow: Bool {
-        homeLayoutResults.count > 1
-            && homeLayoutResults.contains { state.session.hasUsage(for: $0.id) }
-    }
-
     private var windowLayoutResults: [CommandResult] {
         let order: [FoundryDomain.WindowPlacement] = isWindowLayoutQuery
             ? FoundryDomain.WindowLayoutGroup.allCases.flatMap(\.placements)
             : FoundryDomain.WindowPlacement.homeDefaults
-        return order.compactMap { placement in
-            displayedResults.first { result in
-                guard let action = result.primaryAction.behavior as? TileWindowAction else { return false }
-                return action.placement == placement
-            }
-        }
+        return Self.layoutResults(from: displayedResults, for: order)
     }
 
-    private func isMediaDownload(_ result: CommandResult) -> Bool {
-        result.primaryAction.behavior is DownloadMediaAction
-    }
-
-    @ViewBuilder
-    private func resultRow(_ result: CommandResult, showKind: Bool = false) -> some View {
-        if isMediaDownload(result) {
-            MediaResultRow(result: result, isSelected: state.session.selectedResultID == result.id, isExpanded: shouldExpandMediaResult)
-                .id(result.id)
-                .rowActivation(isSelected: state.session.selectedResultID == result.id) { execute(result) }
-        } else {
-            let preference = state.settings.commandPreferences[result.id]
-            ResultRow(
-                result: result,
-                isSelected: state.session.selectedResultID == result.id,
-                alias: preference?.aliases.first,
-                hotkey: preference?.globalHotkey?.displayName,
-                isRunning: HomeSuggestionRules.appBundleIdentifier(payload: result.payload).map(state.session.runningAppBundleIDs.contains) ?? false,
-                kindLabel: showKind ? resultKindLabel(for: result) : nil
-            )
-                .id(result.id)
-                .rowActivation(isSelected: state.session.selectedResultID == result.id) { execute(result) }
+    fileprivate static func layoutResults(from results: [CommandResult], for order: [FoundryDomain.WindowPlacement]) -> [CommandResult] {
+        var byPlacement: [FoundryDomain.WindowPlacement: CommandResult] = [:]
+        byPlacement.reserveCapacity(order.count)
+        for result in results {
+            guard let action = result.primaryAction.behavior as? TileWindowAction,
+                  byPlacement[action.placement] == nil else { continue }
+            byPlacement[action.placement] = result
         }
+        return order.compactMap { byPlacement[$0] }
     }
 
     private func execute(_ result: CommandResult) {
@@ -837,10 +723,167 @@ struct CommandPanelView: View {
         }
     }
 
+    private func panelFooter(actions: [FooterActionSpec]) -> some View {
+        PanelFooter(
+            actions: state.overlayFooterActions ?? actions,
+            leadingAccessory: state.mode == .quickAI ? AnyView(QuickAIModelMenu(quickAI: state.quickAI, aiSettings: state.aiSettings,
+                openAISettings: { state.presentSettings(.ai) })) : nil,
+            openSettings: state.router.openSettings,
+            openWelcomeGuide: state.router.openWelcomeGuide
+        ) {
+            if state.mode == .agents {
+                Text("\(state.agents.sessions.count(where: \.status.isActive)) active")
+                    .font(FoundryTheme.caption.monospacedDigit())
+                    .foregroundStyle(FoundryTheme.textTertiary)
+            }
+            if state.mode == .mediaDownloads, let status = MediaDownloadsView.statusText(for: state.mediaDownloads) {
+                Text(status)
+                    .font(FoundryTheme.caption.monospacedDigit())
+                    .foregroundStyle(FoundryTheme.textTertiary)
+                    .contentTransition(.numericText())
+            }
+            if state.mode == .emojiPicker, let emoji = state.emojiPicker.selectedEmoji {
+                Text(emoji.name.capitalized)
+                    .font(FoundryTheme.caption)
+                    .foregroundStyle(FoundryTheme.textTertiary)
+                    .lineLimit(1)
+            }
+                        if state.mode == .clipboardHistory, state.clipboardHistory.items.isEmpty == false {
+                Text(state.clipboardHistory.countLabel)
+                    .font(FoundryTheme.caption.monospacedDigit())
+                    .foregroundStyle(FoundryTheme.textTertiary)
+            }
+        }
+    }
+}
+
+private struct SearchResultsSurface: View {
+    var state: CommandPanelState
+    let execute: (CommandResult) -> Void
+    let onMoreLayouts: () -> Void
+
+    private static let resultsContentID = "results.content"
+
+    private var selectedAnswer: CommandResult? {
+        guard let selectedResult = state.session.selectedResult,
+              selectedResult.payload.isAnswer else { return nil }
+        return selectedResult
+    }
+
+    private var displayedResults: [CommandResult] {
+        state.session.searchListResults
+    }
+
+    private var answerAlternatives: [CommandResult] {
+        guard let selectedAnswer else { return [] }
+        return state.session.results.filter { result in
+            result.payload.isCalculatorConversion && result.id != selectedAnswer.id
+        }
+    }
+
+    private var shouldExpandMediaResult: Bool {
+        displayedResults.count == 1 && displayedResults.first.map(isMediaDownload) == true
+    }
+
+    var body: some View {
+        let answer = selectedAnswer
+        let results = displayedResults
+        let selectedID = state.session.selectedResultID
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if let answer {
+                        AnswerCard(result: answer, alternatives: answerAlternatives) { result in
+                            state.session.select(resultID: result.id)
+                        }
+                        .padding(.bottom, 18)
+
+                        if let first = results.first, first.payload.usesTheQuery {
+                            CalculatorUseWithHeader(query: state.session.query)
+                                .padding(.bottom, 4)
+                        }
+                    }
+
+                    if state.isHome && answer == nil {
+                        if state.session.favoriteResults.isEmpty == false {
+                            FavoritesRow(results: state.session.favoriteResults, showsShortcuts: state.session.isCommandHeld, onSelect: execute)
+                                .padding(.bottom, 14)
+                        }
+
+                        let homeLayouts = CommandPanelView.layoutResults(from: results, for: [.leftHalf, .rightHalf, .maximize, .center])
+                        if homeLayouts.count > 1 && homeLayouts.contains(where: { state.session.hasUsage(for: $0.id) }) {
+                            WindowLayoutPicker(
+                                results: homeLayouts,
+                                onSelect: execute,
+                                onMore: onMoreLayouts
+                            )
+                            .padding(.bottom, 14)
+                        }
+
+                        let sections = state.session.homeSections
+                        if sections.suggestions.isEmpty == false {
+                            HomeSectionHeader(title: "Recent")
+                            ForEach(Array(sections.suggestions.prefix(5)), id: \.id) { result in
+                                resultRow(result, selectedID: selectedID, showKind: true)
+                            }
+                        }
+
+                        if sections.commands.isEmpty == false {
+                            HomeSectionHeader(title: "Commands")
+                                .padding(.top, sections.suggestions.isEmpty ? 0 : 12)
+                            ForEach(Array(sections.commands.prefix(5)), id: \.id) { result in
+                                resultRow(result, selectedID: selectedID, showKind: true)
+                            }
+                        }
+                    } else {
+                        ForEach(results, id: \.id) { result in
+                            resultRow(result, selectedID: selectedID, showKind: true)
+                        }
+                    }
+                }
+                .padding(.horizontal, FoundryTheme.Panel.resultInset)
+                .id(Self.resultsContentID)
+            }
+            .contentMargins(.vertical, answer == nil ? FoundryTheme.Panel.resultMargin : 12, for: .scrollContent)
+            .scrollIndicators(.never)
+            .background(Color.clear)
+            .onChange(of: state.session.selectionScrollToken) { _, _ in
+                guard let resultID = state.session.selectedResultID else { return }
+                if state.session.navigableResults.first?.id == resultID {
+                    proxy.scrollTo(Self.resultsContentID, anchor: .top)
+                } else {
+                    proxy.scrollTo(resultID)
+                }
+            }
+        }
+    }
+
+    private func isMediaDownload(_ result: CommandResult) -> Bool {
+        result.primaryAction.behavior is DownloadMediaAction
+    }
+
+    @ViewBuilder
+    private func resultRow(_ result: CommandResult, selectedID: String?, showKind: Bool = false) -> some View {
+        if isMediaDownload(result) {
+            MediaResultRow(result: result, isSelected: selectedID == result.id, isExpanded: shouldExpandMediaResult)
+                .id(result.id)
+                .rowActivation(isSelected: selectedID == result.id) { execute(result) }
+        } else {
+            let preference = state.settings.commandPreferences[result.id]
+            ResultRow(
+                result: result,
+                isSelected: selectedID == result.id,
+                alias: preference?.aliases.first,
+                hotkey: preference?.globalHotkey?.displayName,
+                isRunning: HomeSuggestionRules.appBundleIdentifier(payload: result.payload).map(state.session.runningAppBundleIDs.contains) ?? false,
+                kindLabel: showKind ? resultKindLabel(for: result) : nil
+            )
+                .id(result.id)
+                .rowActivation(isSelected: selectedID == result.id) { execute(result) }
+        }
+    }
+
     private func resultKindLabel(for result: CommandResult) -> String {
-        // Kind labels describe what the result *is* (Raycast: "Application",
-        // "File"), not what the default action does — the action title lives
-        // in the footer.
         switch result.payload {
         case .quicklink: return "Quicklink"
         case .file: return "File"
@@ -870,39 +913,6 @@ struct CommandPanelView: View {
         case .snippets: "Snippet"
         case .browser: "Browser"
         case .commands, .fallback: "Command"
-        }
-    }
-
-    private var panelFooter: some View {
-        PanelFooter(
-            actions: state.overlayFooterActions ?? surfaceSpec.actions,
-            leadingAccessory: state.mode == .quickAI ? AnyView(QuickAIModelMenu(quickAI: state.quickAI, aiSettings: state.aiSettings,
-                openAISettings: { state.presentSettings(.ai) })) : nil,
-            openSettings: state.router.openSettings,
-            openWelcomeGuide: state.router.openWelcomeGuide
-        ) {
-            if state.mode == .agents {
-                Text("\(state.agents.sessions.count(where: \.status.isActive)) active")
-                    .font(FoundryTheme.caption.monospacedDigit())
-                    .foregroundStyle(FoundryTheme.textTertiary)
-            }
-            if state.mode == .mediaDownloads, let status = MediaDownloadsView.statusText(for: state.mediaDownloads) {
-                Text(status)
-                    .font(FoundryTheme.caption.monospacedDigit())
-                    .foregroundStyle(FoundryTheme.textTertiary)
-                    .contentTransition(.numericText())
-            }
-            if state.mode == .emojiPicker, let emoji = state.emojiPicker.selectedEmoji {
-                Text(emoji.name.capitalized)
-                    .font(FoundryTheme.caption)
-                    .foregroundStyle(FoundryTheme.textTertiary)
-                    .lineLimit(1)
-            }
-                        if state.mode == .clipboardHistory, state.clipboardHistory.items.isEmpty == false {
-                Text(state.clipboardHistory.countLabel)
-                    .font(FoundryTheme.caption.monospacedDigit())
-                    .foregroundStyle(FoundryTheme.textTertiary)
-            }
         }
     }
 }

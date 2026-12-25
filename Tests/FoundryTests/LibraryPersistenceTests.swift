@@ -1,5 +1,6 @@
 import os
 import Foundation
+import FoundryDomain
 import XCTest
 @testable import Foundry
 
@@ -119,6 +120,23 @@ final class LibraryPersistenceTests: XCTestCase {
     func testSnippetExpansionConfigDefaultsDelimitersWhenAbsent() throws {
         let decoded = try JSONDecoder().decode(SnippetExpansionConfig.self, from: Data("{\"isEnabled\":true}".utf8))
         XCTAssertEqual(decoded.delimiters, SnippetExpansionConfig.defaultDelimiters)
+    }
+
+    func testLibraryProviderDetectsAtomicSnippetFileReplacement() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-lib-atomic-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("snippets.json")
+        let store = FileSnippetStore(url: url)
+        try store.save([StoredSnippet(id: "s1", title: "Original Snippet", content: "alpha")]).get()
+
+        let provider = LibraryProvider(store: store)
+        let first = await provider.search(CommandSearchRequest(query: "Original"))
+        XCTAssertEqual(first.map(\.id), ["snippet.s1"])
+
+        try store.save([StoredSnippet(id: "s2", title: "Replaced Snippet", content: "omega")]).get()
+        let second = await provider.search(CommandSearchRequest(query: "Replaced"))
+        XCTAssertEqual(second.map(\.id), ["snippet.s2"])
     }
 }
 

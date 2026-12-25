@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import Foundry
 import AppKit
@@ -133,5 +134,31 @@ final class SnippetExpansionServiceTests: XCTestCase {
         service.stop()
 
         XCTAssertEqual(cancelCount, 1)
+    }
+
+    func testDisabledConfigureSkipsLoadingSnippetStore() {
+        final class CountingStore: SnippetStore, Sendable {
+            let url = URL(fileURLWithPath: "/tmp/counting-expansion-snippets.json")
+            let loads = OSAllocatedUnfairLock(initialState: 0)
+            func load() -> [StoredSnippet] {
+                loads.withLock { $0 += 1 }
+                return [StoredSnippet(title: "Hi", content: "Hello", keyword: "hi")]
+            }
+            @discardableResult func save(_ snippets: [StoredSnippet]) -> Result<Void, Error> { .success(()) }
+        }
+
+        let store = CountingStore()
+        let service = SnippetExpansionService(
+            snippetStore: store,
+            directPaste: isolatedPaste(),
+            accessibilityTrusted: { false }
+        )
+
+        service.configure(isEnabled: false, excludedBundleIdentifiers: [])
+        XCTAssertEqual(store.loads.withLock { $0 }, 0)
+        XCTAssertFalse(service.isRunning)
+
+        service.configure(isEnabled: true, excludedBundleIdentifiers: [])
+        XCTAssertEqual(store.loads.withLock { $0 }, 1)
     }
 }
