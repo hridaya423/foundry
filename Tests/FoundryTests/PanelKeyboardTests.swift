@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import XCTest
+import QuickLookUI
 @testable import Foundry
 import FoundryDomain
 import FoundryServices
@@ -604,6 +605,36 @@ final class PanelKeyboardTests: XCTestCase {
     private func fileResult(_ id: String = "file./tmp/doc.pdf") -> CommandResult {
         result(id, title: "doc.pdf", payload: .file(URL(fileURLWithPath: "/tmp/doc.pdf")),
                primary: OpenFileWithAppAction(path: "/tmp/doc.pdf", appPath: ""))
+    }
+
+    func testClosingUnusedPreviewDoesNotCreatePanel() throws {
+        try XCTSkipIf(QLPreviewPanel.sharedPreviewPanelExists())
+        QuickLookPanelController().close()
+        XCTAssertFalse(QLPreviewPanel.sharedPreviewPanelExists())
+    }
+
+    func testPromptBlocksResultShortcuts() {
+        let state = makeState()
+        defer { state.shutdown() }
+        let file = fileResult()
+        state.session.results = [file, result("next")]
+        state.session.selectedResultID = file.id
+        state.pendingPrompt = PendingPrompt(spec: .confirmation(title: "Clear history?", confirmLabel: "Clear"), resume: { _ in })
+        state.session.favoriteResults = [result("favorite")]
+        XCTAssertFalse(state.performModeShortcut(ActionShortcut(key: "1", modifiers: [.command]), dismiss: {}))
+        XCTAssertFalse(state.spaceTogglesQuickLook())
+        XCTAssertFalse(state.performModeShortcut(ActionShortcut(key: "n", modifiers: [.control]), dismiss: {}))
+        XCTAssertEqual(state.session.selectedResultID, file.id)
+    }
+
+    func testReopeningAfterScriptOutputReturnsHome() {
+        let state = makeState()
+        defer { state.shutdown() }
+        state.router.open(.scriptOutput(title: "Test", text: "Output"))
+        XCTAssertNotNil(state.scriptOutput)
+        state.panelWillClose()
+        state.resetForOpen()
+        XCTAssertTrue(state.isHome)
     }
 
     func testSpaceTogglesQuickLookForSelectedFile() {

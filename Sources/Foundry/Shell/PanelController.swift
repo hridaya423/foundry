@@ -22,7 +22,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var hideGate = PanelHideGate()
 
     var isVisible: Bool {
-        panel?.isVisible == true
+        !hideGate.isHiding && panel?.isVisible == true
     }
 
     init(
@@ -227,6 +227,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.hasShadow = true
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
+        panel.hasPrompt = { [weak self] in self?.state.pendingPrompt != nil }
         panel.onReturn = { [weak self] in
             guard let state = self?.state else { return false }
             return state.resolveSelectedDrop() || state.runSelectedFeatureAction() || state.runPrimaryFeatureAction()
@@ -324,14 +325,17 @@ final class PanelController: NSObject, NSWindowDelegate {
 }
 
 struct PanelHideGate {
+    private(set) var isHiding = false
     private(set) var generation = 0
 
     mutating func beginHide() -> Int {
+        isHiding = true
         generation += 1
         return generation
     }
 
     mutating func cancelPendingHide() {
+        isHiding = false
         generation += 1
     }
 
@@ -360,6 +364,7 @@ final class FoundryPanel: NSPanel {
     /// Returns true when Space toggled Quick Look — swallow the event so
     /// it never lands in the query field.
     var onSpace: (() -> Bool)?
+    var hasPrompt: () -> Bool = { false }
     var inputEnabled = true
 
     override var canBecomeKey: Bool { inputEnabled }
@@ -430,7 +435,7 @@ final class FoundryPanel: NSPanel {
             return
         }
 
-        if event.keyCode == 36, onReturn?() == true {
+        if event.keyCode == 36, !hasPrompt(), onReturn?() == true {
             return
         }
 
@@ -442,6 +447,7 @@ final class FoundryPanel: NSPanel {
     }
 
     private func handleShortcut(_ event: NSEvent) -> Bool {
+        guard !hasPrompt() else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) || flags.contains(.control),
            let key = event.charactersIgnoringModifiers?.lowercased(), key.isEmpty == false {

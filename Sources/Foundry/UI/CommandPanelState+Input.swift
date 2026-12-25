@@ -49,6 +49,7 @@ extension CommandPanelState {
     }
 
     func performModeShortcut(_ shortcut: ActionShortcut, dismiss: @escaping @MainActor () -> Void) -> Bool {
+        guard pendingPrompt == nil else { return false }
         if shortcut.modifiers == [.control], let offset = ["n": 1, "p": -1][shortcut.key] {
             moveSelection(offset: offset)
             return true
@@ -99,7 +100,7 @@ extension CommandPanelState {
     /// swallows the event so it never reaches the query field. ⌘Y takes
     /// the same path through `performModeShortcut`.
     func spaceTogglesQuickLook() -> Bool {
-        guard session.isShowingActions == false, let quickLookURL else { return false }
+        guard pendingPrompt == nil, session.isShowingActions == false, let quickLookURL else { return false }
         shell?.quickLook(quickLookURL)
         return true
     }
