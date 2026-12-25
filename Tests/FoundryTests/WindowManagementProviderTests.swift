@@ -74,4 +74,19 @@ final class WindowManagementProviderTests: XCTestCase {
         }
     }
 
+    func testCachedDefaultsAndCustomAliasIsolation() async throws {
+        let firstDefaults = try await provider.defaultResults()
+        let secondDefaults = try await provider.defaultResults()
+        XCTAssertEqual(firstDefaults.map(\.id), secondDefaults.map(\.id))
+
+        let customRequest = CommandSearchRequest(query: "zoomie", customAliases: ["window.maximize": ["zoomie"]])
+        let customResults = try await provider.search(customRequest)
+        let maxCustom = try XCTUnwrap(customResults.first { $0.id == "window.maximize" })
+        XCTAssertTrue(maxCustom.searchAliases.contains("zoomie"))
+
+        let plainResults = await provider.results(matching: "maximize")
+        let maxPlain = try XCTUnwrap(plainResults.first { $0.id == "window.maximize" })
+        XCTAssertFalse(maxPlain.searchAliases.contains("zoomie"))
+    }
+
 }

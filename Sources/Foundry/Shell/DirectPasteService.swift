@@ -99,7 +99,7 @@ final class DirectPasteService {
             }
             return copy
         }
-        previousPayload = readPayload()
+        previousPayload = previousItems == nil ? readPayload() : nil
         pasteboard.clearContents()
         pasteboard.setString("Foundry", forType: Self.foundryMarker)
         switch payload {

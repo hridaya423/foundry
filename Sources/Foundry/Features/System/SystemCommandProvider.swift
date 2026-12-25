@@ -16,12 +16,14 @@ final class SystemCommandProvider: CommandProvider, Sendable {
 
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
         let prepared = SearchScoring.PreparedQuery(query: request.query)
+        guard prepared.normalized.isEmpty == false else { return [] }
         return commands.compactMap { command in
             guard Task.isCancelled == false else { return nil }
             let aliases = request.customAliases[command.id] ?? []
             guard SearchScoring.matches(prepared, searchableMask: command.searchableMask, normalizedTitle: command.normalizedTitle,
                 normalizedSubtitle: command.normalizedSubtitle, normalizedAliases: command.normalizedAliases, customAliases: aliases,
                 sensitivity: request.sensitivity) else { return nil }
+            if aliases.isEmpty { return command.searchResult }
 
             return CommandResult(
                 id: command.id,
@@ -31,7 +33,7 @@ final class SystemCommandProvider: CommandProvider, Sendable {
                 searchAliases: command.aliases + aliases,
                 searchKeywords: [],
                 payload: .command,
-                primaryAction: CommandAction(id: "\(command.id).perform", title: command.actionTitle, behavior: command.action),
+                primaryAction: command.primaryAction,
                 secondaryActions: []
             )
         }
@@ -701,6 +703,8 @@ struct SystemCommand: Sendable {
     let fallback: String
     let actionTitle: String
     let action: any ResultAction
+    let primaryAction: CommandAction
+    let searchResult: CommandResult
     /// Precomputed once — `search` scores against these instead of
     /// re-normalizing every command string on every keystroke.
     let normalizedTitle: String
@@ -720,6 +724,19 @@ struct SystemCommand: Sendable {
         self.fallback = fallback
         self.actionTitle = actionTitle
         self.action = action
+        let primaryAction = CommandAction(id: "\(id).perform", title: actionTitle, behavior: action)
+        self.primaryAction = primaryAction
+        self.searchResult = CommandResult(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            icon: CommandIcon(fallback: fallback, systemName: systemIcon),
+            searchAliases: aliases,
+            searchKeywords: [],
+            payload: .command,
+            primaryAction: primaryAction,
+            secondaryActions: []
+        )
         self.normalizedTitle = SearchScoring.normalize(title)
         self.normalizedSubtitle = SearchScoring.normalize(subtitle)
         self.normalizedAliases = aliases.map(SearchScoring.normalize)

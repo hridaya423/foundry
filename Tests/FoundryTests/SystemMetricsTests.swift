@@ -34,4 +34,36 @@ final class SystemMetricsTests: XCTestCase {
         XCTAssertGreaterThan(critical.metricsInterval, lowPower.metricsInterval)
         XCTAssertGreaterThan(critical.downloadsInterval, lowPower.downloadsInterval)
     }
+
+    func testDiskCapacityIsPlausibleAndCachedBetweenSamples() {
+        let root = SystemMetricsSampler.diskCapacity()
+        XCTAssertGreaterThan(root.total, 0)
+        XCTAssertGreaterThanOrEqual(root.free, 0)
+        XCTAssertLessThanOrEqual(root.free, root.total)
+
+        let sampler = SystemMetricsSampler()
+        let first = sampler.sample(needs: .disk)
+        let second = sampler.sample(needs: .disk)
+        XCTAssertGreaterThan(first.diskTotalBytes, 0)
+        XCTAssertEqual(first.diskTotalBytes, second.diskTotalBytes)
+        XCTAssertEqual(first.diskFreeBytes, second.diskFreeBytes)
+    }
+
+    func testConcurrentSamplingDoesNotCorruptStateOrDeadlock() async {
+        let sampler = SystemMetricsSampler()
+        await withTaskGroup(of: SystemMetrics.self) { group in
+            for index in 0..<24 {
+                group.addTask {
+                    sampler.sample(needs: index.isMultiple(of: 2) ? .all : [.cpu, .memory, .disk])
+                }
+            }
+            var count = 0
+            for await metrics in group {
+                XCTAssertGreaterThan(metrics.memoryTotal, 0)
+                XCTAssertGreaterThan(metrics.diskTotalBytes, 0)
+                count += 1
+            }
+            XCTAssertEqual(count, 24)
+        }
+    }
 }

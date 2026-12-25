@@ -3,22 +3,31 @@ import FoundryDomain
 
 final class BuiltInCommandProvider: CommandProvider {
     let id = "foundry.builtin"
-    private let commands = BuiltInCommandProvider.makeCommands()
+    private let commands: [BuiltInCommand]
+    private let cachedDefaultResults: [CommandResult]
+
+    init() {
+        let commands = BuiltInCommandProvider.makeCommands()
+        self.commands = commands
+        self.cachedDefaultResults = commands.map(\.defaultResult)
+    }
 
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
         let prepared = SearchScoring.PreparedQuery(query: request.query)
+        guard prepared.normalized.isEmpty == false else { return [] }
         return commands.compactMap { command in
             guard Task.isCancelled == false else { return nil }
             let aliases = request.customAliases[command.id] ?? []
             guard SearchScoring.matches(prepared, searchableMask: command.searchableMask, normalizedTitle: command.normalizedTitle,
                 normalizedSubtitle: command.normalizedSubtitle, normalizedAliases: command.normalizedAliases, customAliases: aliases,
                 sensitivity: request.sensitivity) else { return nil }
+            if aliases.isEmpty { return command.searchResult }
 
             return CommandResult(
                 id: command.id,
                 title: command.title,
                 subtitle: command.subtitle,
-                icon: CommandIcon(fallback: command.fallback, systemName: command.systemIcon),
+                icon: command.icon,
                 searchAliases: command.aliases + aliases,
                 searchKeywords: [],
                 payload: .command,
@@ -29,17 +38,7 @@ final class BuiltInCommandProvider: CommandProvider {
     }
 
     func defaultResults() async -> [CommandResult] {
-        commands.map { command in
-            CommandResult(
-                id: command.id,
-                title: command.title,
-                subtitle: command.subtitle,
-                icon: CommandIcon(fallback: command.fallback, systemName: command.systemIcon),
-                payload: .command,
-                primaryAction: command.primaryAction,
-                secondaryActions: []
-            )
-        }
+        cachedDefaultResults
     }
 
     private static func makeCommands() -> [BuiltInCommand] {
@@ -288,9 +287,10 @@ private struct BuiltInCommand {
     let title: String
     let subtitle: String
     let aliases: [String]
-    let systemIcon: String
-    let fallback: String
+    let icon: CommandIcon
     let primaryAction: CommandAction
+    let defaultResult: CommandResult
+    let searchResult: CommandResult
     let normalizedTitle: String
     let normalizedSubtitle: String
     let normalizedAliases: [String]
@@ -302,9 +302,29 @@ private struct BuiltInCommand {
         self.title = title
         self.subtitle = subtitle
         self.aliases = aliases
-        self.systemIcon = systemIcon
-        self.fallback = fallback
+        let icon = CommandIcon(fallback: fallback, systemName: systemIcon)
+        self.icon = icon
         self.primaryAction = primaryAction
+        self.defaultResult = CommandResult(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            icon: icon,
+            payload: .command,
+            primaryAction: primaryAction,
+            secondaryActions: []
+        )
+        self.searchResult = CommandResult(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            icon: icon,
+            searchAliases: aliases,
+            searchKeywords: [],
+            payload: .command,
+            primaryAction: primaryAction,
+            secondaryActions: []
+        )
         self.normalizedTitle = SearchScoring.normalize(title)
         self.normalizedSubtitle = SearchScoring.normalize(subtitle)
         self.normalizedAliases = aliases.map(SearchScoring.normalize)

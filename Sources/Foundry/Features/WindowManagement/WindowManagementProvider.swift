@@ -4,22 +4,33 @@ import FoundryDomain
 final class WindowManagementProvider: CommandProvider {
     let id = "foundry.windows"
 
-    private let commands = WindowPlacement.allCases.map { placement in
-        let metadata = WindowPlacementMetadata(placement)
-        let id = "window.\(placement.rawValue)"
-        return WindowCommand(
-            id: id,
-            placement: placement,
-            title: metadata.title,
-            subtitle: metadata.subtitle,
-            aliases: metadata.aliases,
-            icon: CommandIcon(fallback: metadata.fallback, systemName: metadata.icon),
-            primaryAction: CommandAction(
-                id: "\(id).perform",
-                title: "Tile",
-                behavior: TileWindowAction(placement)
+    private let commands: [WindowCommand]
+    private let cachedDefaultResults: [CommandResult]
+    private let cachedOverviewResults: [CommandResult]
+
+    init() {
+        let commands = WindowPlacement.allCases.map { placement in
+            let metadata = WindowPlacementMetadata(placement)
+            let id = "window.\(placement.rawValue)"
+            return WindowCommand(
+                id: id,
+                placement: placement,
+                title: metadata.title,
+                subtitle: metadata.subtitle,
+                aliases: metadata.aliases,
+                icon: CommandIcon(fallback: metadata.fallback, systemName: metadata.icon),
+                primaryAction: CommandAction(
+                    id: "\(id).perform",
+                    title: "Tile",
+                    behavior: TileWindowAction(placement)
+                )
             )
-        )
+        }
+        self.commands = commands
+        self.cachedDefaultResults = commands
+            .filter { WindowPlacement.homeDefaults.contains($0.placement) }
+            .map(\.result)
+        self.cachedOverviewResults = commands.map(\.searchResult)
     }
 
     var searchPolicy: CommandProviderSearchPolicy {
@@ -28,7 +39,14 @@ final class WindowManagementProvider: CommandProvider {
 
     func search(_ request: CommandSearchRequest) async throws -> [CommandResult] {
         let layoutOverviewQuery = WindowLayoutQuery.isOverview(request.query)
+        if layoutOverviewQuery, request.customAliases.isEmpty {
+            guard Task.isCancelled == false else { return [] }
+            return cachedOverviewResults
+        }
         let prepared = SearchScoring.PreparedQuery(query: request.query)
+        if layoutOverviewQuery == false, prepared.normalized.isEmpty {
+            return []
+        }
         return commands.compactMap { command in
             guard Task.isCancelled == false else { return nil }
             let aliases = request.customAliases[command.id] ?? []
@@ -36,6 +54,9 @@ final class WindowManagementProvider: CommandProvider {
                 guard SearchScoring.matches(prepared, searchableMask: command.searchableMask, normalizedTitle: command.normalizedTitle,
                     normalizedSubtitle: command.normalizedSubtitle, normalizedAliases: command.normalizedAliases, customAliases: aliases,
                     sensitivity: request.sensitivity) else { return nil }
+            }
+            if aliases.isEmpty {
+                return command.searchResult
             }
             return CommandResult(
                 id: command.id,
@@ -52,9 +73,7 @@ final class WindowManagementProvider: CommandProvider {
     }
 
     func defaultResults() async throws -> [CommandResult] {
-        commands
-            .filter { WindowPlacement.homeDefaults.contains($0.placement) }
-            .map(\.result)
+        cachedDefaultResults
     }
 
 }
@@ -67,6 +86,7 @@ private struct WindowCommand {
     let aliases: [String]
     let icon: CommandIcon
     let primaryAction: CommandAction
+    let searchResult: CommandResult
     let normalizedTitle: String
     let normalizedSubtitle: String
     let normalizedAliases: [String]
@@ -81,6 +101,17 @@ private struct WindowCommand {
         self.aliases = aliases
         self.icon = icon
         self.primaryAction = primaryAction
+        self.searchResult = CommandResult(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            icon: icon,
+            searchAliases: aliases,
+            searchKeywords: [],
+            payload: .command,
+            primaryAction: primaryAction,
+            secondaryActions: []
+        )
         self.normalizedTitle = SearchScoring.normalize(title)
         self.normalizedSubtitle = SearchScoring.normalize(subtitle)
         self.normalizedAliases = aliases.map(SearchScoring.normalize)

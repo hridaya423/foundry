@@ -3,14 +3,50 @@ import CoreAudio
 import Foundation
 import FoundryDomain
 import FoundryServices
+import os
 
 final class MacUtilitiesProvider: CommandProvider {
     let id = "foundry.mac-utilities"
 
-    private let processSnapshotProvider: any ProcessSnapshotProviding
+    private struct RunningAppEntry: Sendable {
+        let pid: pid_t
+        let name: String
+        let normalizedName: String
+        let bundleIdentifier: String?
+        let bundlePath: String?
+        let isRegular: Bool
+    }
 
-    init(processSnapshotProvider: any ProcessSnapshotProviding = NativeProcessSnapshotProvider()) {
+    private static let killPrefixes = ["kill", "terminate", "kill process", "stop process"].map(SearchScoring.normalize)
+    private static let forceQuitPrefixes = ["force quit", "force close", "kill"].map(SearchScoring.normalize)
+    private static let quitPrefixes = ["quit application", "quit app", "close app", "quit"].map(SearchScoring.normalize)
+    private static let runningPrefixes = ["running", "running apps", "open apps"].map(SearchScoring.normalize)
+    private static let volumePrefixes = ["set volume to", "set volume", "volume", "vol"].map(SearchScoring.normalize)
+    private static let portPrefixes = ["port", "kill port", "stop port"].map(SearchScoring.normalize)
+    private static let addressQueries: Set<String> = [
+        "ip", "my ip", "ip address", "my ip address", "local ip", "what is my ip", "what s my ip", "whats my ip"
+    ]
+    private static let keepAwakeAliases = ["coffee", "caffeinate", "awake", "sleep off", "keep awake"]
+    private static let keepAwakeNormalizedTitle = SearchScoring.normalize("Keep Awake")
+    private static let keepAwakeNormalizedAliases = keepAwakeAliases.map(SearchScoring.normalize)
+    private static let quitAllAliases = ["close all apps", "quit everything", "quit all"]
+    private static let quitAllNormalizedTitle = SearchScoring.normalize("Quit All Apps")
+    private static let quitAllNormalizedAliases = quitAllAliases.map(SearchScoring.normalize)
+
+    private let processSnapshotProvider: any ProcessSnapshotProviding
+    private let processSnapshotTTL: TimeInterval
+    private let runningAppsTTL: TimeInterval
+    private let processSnapshotCache = OSAllocatedUnfairLock<(rows: [ProcessInfoRow], at: Date)?>(initialState: nil)
+    private let runningAppsCache = OSAllocatedUnfairLock<(entries: [RunningAppEntry], at: Date)?>(initialState: nil)
+
+    init(
+        processSnapshotProvider: any ProcessSnapshotProviding = NativeProcessSnapshotProvider(),
+        processSnapshotTTL: TimeInterval? = nil,
+        runningAppsTTL: TimeInterval = 1.5
+    ) {
         self.processSnapshotProvider = processSnapshotProvider
+        self.processSnapshotTTL = processSnapshotTTL ?? (processSnapshotProvider is NativeProcessSnapshotProvider ? 1.5 : 0)
+        self.runningAppsTTL = runningAppsTTL
     }
 
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
@@ -18,15 +54,18 @@ final class MacUtilitiesProvider: CommandProvider {
         guard trimmed.isEmpty == false else { return [] }
 
         let prepared = SearchScoring.PreparedQuery(query: trimmed)
+        let normalized = prepared.normalized
         var results: [CommandResult] = []
         results.append(contentsOf: keepAwakeResults(query: prepared, sensitivity: request.sensitivity))
-        results.append(contentsOf: killProcessResults(query: trimmed))
-        results.append(contentsOf: quitAppResults(query: trimmed))
-        results.append(contentsOf: runningAppResults(query: trimmed))
+        results.append(contentsOf: killProcessResults(query: trimmed, normalizedQuery: normalized))
+        results.append(contentsOf: quitAppResults(query: trimmed, normalizedQuery: normalized))
+        results.append(contentsOf: runningAppResults(query: trimmed, normalizedQuery: normalized))
         results.append(contentsOf: quitAllResults(query: prepared, sensitivity: request.sensitivity))
-        results.append(contentsOf: volumeResults(query: trimmed))
-        results.append(contentsOf: addressResults(query: trimmed))
-        results.append(contentsOf: await portResults(query: trimmed))
+        results.append(contentsOf: volumeResults(query: trimmed, normalizedQuery: normalized))
+        results.append(contentsOf: addressResults(normalizedQuery: normalized))
+        if let port = Self.portNumber(in: trimmed, normalizedQuery: normalized) {
+            results.append(contentsOf: await portResults(for: port))
+        }
         results.append(contentsOf: audioDeviceResults(prepared: prepared, sensitivity: request.sensitivity))
 
         return results
@@ -50,9 +89,14 @@ final class MacUtilitiesProvider: CommandProvider {
     }
 
     private func keepAwakeResults(query: SearchScoring.PreparedQuery, sensitivity: SearchSensitivity) -> [CommandResult] {
-        let aliases = ["coffee", "caffeinate", "awake", "sleep off", "keep awake"]
-        guard SearchScoring.match(query: query, title: "Keep Awake", subtitle: nil, keywords: [], aliases: aliases,
-            sensitivity: sensitivity) != nil else { return [] }
+        guard SearchScoring.matchPrepared(
+            query: query,
+            normalizedTitle: Self.keepAwakeNormalizedTitle,
+            normalizedSubtitle: nil,
+            normalizedKeywords: [],
+            normalizedAliases: Self.keepAwakeNormalizedAliases,
+            sensitivity: sensitivity
+        ) != nil else { return [] }
         let active = KeepAwakeController.isActive()
         return [makeResult(
             id: "mac.keepawake.toggle",
@@ -61,97 +105,107 @@ final class MacUtilitiesProvider: CommandProvider {
             icon: "cup.and.saucer.fill",
             fallback: "ZZ",
             route: .macUtility,
-            aliases: aliases,
+            aliases: Self.keepAwakeAliases,
             primary: ToggleKeepAwakeAction()
         )]
     }
 
-    private func killProcessResults(query: String) -> [CommandResult] {
-        guard let needle = SearchScoring.payload(in: query, prefixes: ["kill", "terminate", "kill process", "stop process"]),
-            needle.isEmpty == false else { return [] }
+    private func killProcessResults(query: String, normalizedQuery: String) -> [CommandResult] {
+        guard let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: Self.killPrefixes),
+              needle.isEmpty == false else { return [] }
         let normalizedNeedle = SearchScoring.normalize(needle)
-        let snapshot = processSnapshotProvider.capture()
-        return snapshot
+        guard normalizedNeedle.isEmpty == false else { return [] }
+        let matchedRows = processSnapshot().lazy
             .filter { process in
-                let haystacks = [process.executableName, process.args, process.pid]
-                return haystacks.contains { SearchScoring.normalize($0).contains(normalizedNeedle) }
+                [process.executableName, process.args, process.pid].contains { SearchScoring.normalize($0).contains(normalizedNeedle) }
             }
             .prefix(8)
-            .compactMap { process in
-                guard let pid = Int32(process.pid), pid > 0 else { return nil }
-                let name = process.executableName.isEmpty ? process.args : process.executableName
-                return makeResult(
-                    id: "mac.kill.\(process.pid)",
-                    title: "Kill \(name)",
-                    subtitle: "PID \(process.pid)",
-                    icon: "xmark.app.fill",
-                    fallback: "KP",
-                    route: .macUtility,
-                    primary: TerminateProcessAction(pid: pid)
-                )
-            }
+        return matchedRows.compactMap { process in
+            guard let pid = Int32(process.pid), pid > 0 else { return nil }
+            let name = process.executableName.isEmpty ? process.args : process.executableName
+            return makeResult(
+                id: "mac.kill.\(process.pid)",
+                title: "Kill \(name)",
+                subtitle: "PID \(process.pid)",
+                icon: "xmark.app.fill",
+                fallback: "KP",
+                route: .macUtility,
+                primary: TerminateProcessAction(pid: pid)
+            )
+        }
     }
 
     static func quitRequest(in query: String) -> (needle: String, force: Bool)? {
-        if let needle = SearchScoring.payload(in: query, prefixes: ["force quit", "force close", "kill"]) { return (needle, true) }
-        if let needle = SearchScoring.payload(in: query, prefixes: ["quit application", "quit app", "close app", "quit"]) { return (needle, false) }
+        quitRequest(in: query, normalizedQuery: SearchScoring.normalize(query))
+    }
+
+    private static func quitRequest(in query: String, normalizedQuery: String) -> (needle: String, force: Bool)? {
+        if let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: forceQuitPrefixes) { return (needle, true) }
+        if let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: quitPrefixes) { return (needle, false) }
         return nil
     }
 
     static func appName(_ name: String, matches needle: String) -> Bool {
-        let name = SearchScoring.normalize(name)
-        let needle = SearchScoring.normalize(needle)
-        return needle.isEmpty || name.hasPrefix(needle) || name.split(separator: " ").contains { $0.hasPrefix(needle) }
+        normalizedAppName(SearchScoring.normalize(name), matchesNormalizedNeedle: SearchScoring.normalize(needle))
     }
 
-    private func quitAppResults(query: String) -> [CommandResult] {
-        guard let request = Self.quitRequest(in: query) else { return [] }
+    private static func normalizedAppName(_ normalizedName: String, matchesNormalizedNeedle needle: String) -> Bool {
+        needle.isEmpty || normalizedName.hasPrefix(needle) || normalizedName.split(separator: " ").contains { $0.hasPrefix(needle) }
+    }
+
+    private func quitAppResults(query: String, normalizedQuery: String) -> [CommandResult] {
+        guard let request = Self.quitRequest(in: query, normalizedQuery: normalizedQuery) else { return [] }
+        let normalizedNeedle = SearchScoring.normalize(request.needle)
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        return NSWorkspace.shared.runningApplications
-            .filter { app in
-                guard let name = app.localizedName, app.processIdentifier != ownPID,
-                      request.needle.isEmpty ? app.activationPolicy == .regular : app.activationPolicy != .prohibited else { return false }
-                return Self.appName(name, matches: request.needle)
-            }
-            .prefix(8)
-            .map { app in
-                let name = app.localizedName ?? "Application"
-                let action: any ResultAction = request.force ? ForceQuitApplicationAction(bundleID: app.bundleIdentifier, name: name)
-                    : QuitApplicationAction(bundleID: app.bundleIdentifier, name: name)
-                let id = "mac.\(request.force ? "force-quit" : "quit").\(app.processIdentifier)"
-                return CommandResult(
-                    id: id,
-                    title: request.force ? "Force Quit \(name)" : "Quit \(name)",
-                    subtitle: app.bundleIdentifier ?? "Running application",
-                    icon: CommandIcon(fallback: "QA", filePath: app.bundleURL?.path, systemName: "xmark.app"),
-                    route: .macUtility,
-                    payload: .command,
-                    primaryAction: CommandAction(id: id + ".primary", title: request.force ? "Force Quit" : "Quit", behavior: action),
-                    secondaryActions: []
-                )
-            }
+        var matched: [RunningAppEntry] = []
+        matched.reserveCapacity(8)
+        for app in runningApps() {
+            guard app.pid != ownPID,
+                  app.isRegular || request.needle.isEmpty == false,
+                  Self.normalizedAppName(app.normalizedName, matchesNormalizedNeedle: normalizedNeedle) else { continue }
+            matched.append(app)
+            if matched.count == 8 { break }
+        }
+        return matched.map { app in
+            let action: any ResultAction = request.force ? ForceQuitApplicationAction(bundleID: app.bundleIdentifier, name: app.name)
+                : QuitApplicationAction(bundleID: app.bundleIdentifier, name: app.name)
+            let id = "mac.\(request.force ? "force-quit" : "quit").\(app.pid)"
+            return CommandResult(
+                id: id,
+                title: request.force ? "Force Quit \(app.name)" : "Quit \(app.name)",
+                subtitle: app.bundleIdentifier ?? "Running application",
+                icon: CommandIcon(fallback: "QA", filePath: app.bundlePath, systemName: "xmark.app"),
+                route: .macUtility,
+                payload: .command,
+                primaryAction: CommandAction(id: id + ".primary", title: request.force ? "Force Quit" : "Quit", behavior: action),
+                secondaryActions: []
+            )
+        }
     }
 
     static func volumeLevel(in query: String) -> Int? {
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["set volume to", "set volume", "volume", "vol"]),
+        volumeLevel(in: query, normalizedQuery: SearchScoring.normalize(query))
+    }
+
+    private static func volumeLevel(in query: String, normalizedQuery: String) -> Int? {
+        guard let payload = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: volumePrefixes),
               let level = Int(payload.trimmingCharacters(in: CharacterSet(charactersIn: " %"))), (0...100).contains(level) else { return nil }
         return level
     }
 
-    private func volumeResults(query: String) -> [CommandResult] {
-        guard let level = Self.volumeLevel(in: query) else { return [] }
+    private func volumeResults(query: String, normalizedQuery: String) -> [CommandResult] {
+        guard let level = Self.volumeLevel(in: query, normalizedQuery: normalizedQuery) else { return [] }
         return [makeResult(id: "mac.volume.\(level)", title: "Set Volume to \(level)%", subtitle: "Change the output volume",
             icon: "speaker.wave.2.fill", fallback: "VO", route: .macUtility, aliases: [query],
             primary: RunProcessAction(path: "/usr/bin/osascript", arguments: ["-e", "set volume output volume \(level)"]))]
     }
 
     static func asksForAddress(_ query: String) -> Bool {
-        ["ip", "my ip", "ip address", "my ip address", "local ip", "what is my ip", "what s my ip", "whats my ip"]
-            .contains(SearchScoring.normalize(query))
+        addressQueries.contains(SearchScoring.normalize(query))
     }
 
-    private func addressResults(query: String) -> [CommandResult] {
-        guard Self.asksForAddress(query), let address = SystemMetricsSampler.localIPAddress() else { return [] }
+    private func addressResults(normalizedQuery: String) -> [CommandResult] {
+        guard Self.addressQueries.contains(normalizedQuery), let address = SystemMetricsSampler.localIPAddress() else { return [] }
         return [CommandResult(
             id: "mac.address.\(address)",
             title: address,
@@ -164,46 +218,56 @@ final class MacUtilitiesProvider: CommandProvider {
         )]
     }
 
-    private func runningAppResults(query: String) -> [CommandResult] {
-        guard let needle = SearchScoring.payload(in: query, prefixes: ["running", "running apps", "open apps"]) else { return [] }
+    private func runningAppResults(query: String, normalizedQuery: String) -> [CommandResult] {
+        guard let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: Self.runningPrefixes) else { return [] }
         let normalizedNeedle = SearchScoring.normalize(needle)
-        return NSWorkspace.shared.runningApplications
-            .filter { app in
-                guard app.activationPolicy == .regular, let name = app.localizedName else { return false }
-                return normalizedNeedle.isEmpty || SearchScoring.normalize(name).contains(normalizedNeedle)
-            }
-            .prefix(20)
-            .map { app in
-                let name = app.localizedName ?? "Application"
-                let bundleID = app.bundleIdentifier ?? ""
-                let path = app.bundleURL?.path ?? ""
-                return CommandResult(
-                    id: "mac.running.\(app.processIdentifier)",
-                    title: name,
-                    subtitle: "Running",
-                    icon: path.isEmpty ? CommandIcon(fallback: "AP", systemName: "app") : CommandIcon(fallback: "AP", filePath: path),
-                    route: .macUtility,
-                    payload: .command,
-                    primaryAction: CommandAction(id: "mac.running.\(app.processIdentifier).open", title: "Switch To",
-                        behavior: OpenAppAction(path: path, name: name)),
-                    secondaryActions: AppSearchProvider.actions(identity: bundleID, name: name, path: path, bundleID: bundleID, isRunning: true)
-                )
-            }
+        var matched: [RunningAppEntry] = []
+        matched.reserveCapacity(20)
+        for app in runningApps() {
+            guard app.isRegular,
+                  normalizedNeedle.isEmpty || app.normalizedName.contains(normalizedNeedle) else { continue }
+            matched.append(app)
+            if matched.count == 20 { break }
+        }
+        return matched.map { app in
+            let bundleID = app.bundleIdentifier ?? ""
+            let path = app.bundlePath ?? ""
+            return CommandResult(
+                id: "mac.running.\(app.pid)",
+                title: app.name,
+                subtitle: "Running",
+                icon: path.isEmpty ? CommandIcon(fallback: "AP", systemName: "app") : CommandIcon(fallback: "AP", filePath: path),
+                route: .macUtility,
+                payload: .command,
+                primaryAction: CommandAction(id: "mac.running.\(app.pid).open", title: "Switch To",
+                    behavior: OpenAppAction(path: path, name: app.name)),
+                secondaryActions: AppSearchProvider.actions(identity: bundleID, name: app.name, path: path, bundleID: bundleID, isRunning: true)
+            )
+        }
     }
 
     private func quitAllResults(query: SearchScoring.PreparedQuery, sensitivity: SearchSensitivity) -> [CommandResult] {
-        let aliases = ["close all apps", "quit everything", "quit all"]
-        guard SearchScoring.match(query: query, title: "Quit All Apps", subtitle: nil, keywords: [], aliases: aliases,
-            sensitivity: sensitivity) != nil else { return [] }
+        guard SearchScoring.matchPrepared(
+            query: query,
+            normalizedTitle: Self.quitAllNormalizedTitle,
+            normalizedSubtitle: nil,
+            normalizedKeywords: [],
+            normalizedAliases: Self.quitAllNormalizedAliases,
+            sensitivity: sensitivity
+        ) != nil else { return [] }
         return [makeResult(id: "mac.quit-all", title: "Quit All Apps", subtitle: "Quit every open app except Finder and Foundry",
-            icon: "xmark.rectangle.portrait", fallback: "QA", route: .macUtility, aliases: aliases,
+            icon: "xmark.rectangle.portrait", fallback: "QA", route: .macUtility, aliases: Self.quitAllAliases,
             primary: QuitAllApplicationsAction())]
     }
 
-    private func portResults(query: String) async -> [CommandResult] {
-        guard let needle = SearchScoring.payload(in: query, prefixes: ["port", "kill port", "stop port"]),
+    private static func portNumber(in query: String, normalizedQuery: String) -> Int? {
+        guard let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: portPrefixes),
               let candidate = needle.split(whereSeparator: { !$0.isNumber }).first,
-              let port = Int(candidate), (1...65535).contains(port) else { return [] }
+              let port = Int(candidate), (1...65535).contains(port) else { return nil }
+        return port
+    }
+
+    private func portResults(for port: Int) async -> [CommandResult] {
         let usage = await PortUtility.lookup(port: port)
         return [
             makeResult(
@@ -258,6 +322,52 @@ final class MacUtilitiesProvider: CommandProvider {
         if wantsOutput && hasOutput { return .output }
         if wantsInput && hasInput { return .input }
         return nil
+    }
+
+    private func processSnapshot() -> [ProcessInfoRow] {
+        guard processSnapshotTTL > 0 else {
+            return processSnapshotProvider.capture()
+        }
+        let now = Date()
+        if let cached = processSnapshotCache.withLock({ state -> [ProcessInfoRow]? in
+            guard let state, now.timeIntervalSince(state.at) < processSnapshotTTL else { return nil }
+            return state.rows
+        }) {
+            return cached
+        }
+        let rows = processSnapshotProvider.capture()
+        let capturedAt = Date()
+        processSnapshotCache.withLock { $0 = (rows, capturedAt) }
+        return rows
+    }
+
+    private func runningApps() -> [RunningAppEntry] {
+        if runningAppsTTL > 0 {
+            let now = Date()
+            if let cached = runningAppsCache.withLock({ state -> [RunningAppEntry]? in
+                guard let state, now.timeIntervalSince(state.at) < runningAppsTTL else { return nil }
+                return state.entries
+            }) {
+                return cached
+            }
+        }
+        let entries = NSWorkspace.shared.runningApplications.compactMap { app -> RunningAppEntry? in
+            let policy = app.activationPolicy
+            guard policy != .prohibited, let name = app.localizedName else { return nil }
+            return RunningAppEntry(
+                pid: app.processIdentifier,
+                name: name,
+                normalizedName: SearchScoring.normalize(name),
+                bundleIdentifier: app.bundleIdentifier,
+                bundlePath: app.bundleURL?.path,
+                isRegular: policy == .regular
+            )
+        }
+        if runningAppsTTL > 0 {
+            let capturedAt = Date()
+            runningAppsCache.withLock { $0 = (entries, capturedAt) }
+        }
+        return entries
     }
 
     private func makeResult(id: String, title: String, subtitle: String, icon: String, fallback: String, route: SearchRoute? = nil,

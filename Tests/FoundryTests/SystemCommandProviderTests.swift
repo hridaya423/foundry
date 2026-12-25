@@ -64,6 +64,11 @@ final class SystemCommandProviderTests: XCTestCase {
         XCTAssertEqual(bluetoothResults.first?.id, "system.settings.bluetooth")
     }
 
+    func testAliasFollowedByUnrelatedTextStillFindsItsCommand() async {
+        let results = await SystemCommandProvider().results(matching: "mute xyzqwk")
+        XCTAssertTrue(results.contains { $0.searchAliases.contains("mute") })
+    }
+
     func testEmptyQueryShowsNoSettingsPanes() async {
         let results = await SystemCommandProvider().results(matching: "")
         XCTAssertFalse(results.contains { CommandSettingsCatalog.isSystemSettingsPane($0.id) })
@@ -100,5 +105,17 @@ final class SystemCommandProviderTests: XCTestCase {
         for output in ["0\n", "false", "", nil] {
             XCTAssertFalse(ToggleHiddenFilesAction.isShown(defaultsOutput: output), output ?? "nil")
         }
+    }
+
+    func testCustomAliasesMergeWithoutMutatingCachedResults() async throws {
+        let provider = SystemCommandProvider()
+        let customRequest = CommandSearchRequest(query: "naptime", customAliases: ["system.sleep": ["naptime"]])
+        let customResults = await provider.search(customRequest)
+        let sleepWithCustom = try XCTUnwrap(customResults.first { $0.id == "system.sleep" })
+        XCTAssertTrue(sleepWithCustom.searchAliases.contains("naptime"))
+
+        let plainResults = await provider.results(matching: "sleep")
+        let sleepPlain = try XCTUnwrap(plainResults.first { $0.id == "system.sleep" })
+        XCTAssertFalse(sleepPlain.searchAliases.contains("naptime"))
     }
 }

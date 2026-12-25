@@ -176,6 +176,45 @@ final class DirectPasteServiceTests: XCTestCase {
         XCTAssertEqual(events, [.staged, .targetActivated, .pasted, .pasteboardRestored])
     }
 
+    func testStagingAndRestorePreservesMultiRepresentationAndFileURLPasteboardItems() async throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("DirectPasteServiceTests.multiUTI.\(UUID().uuidString)"))
+        let item = NSPasteboardItem()
+        let htmlData = Data("<b>hello</b>".utf8)
+        let rtfData = Data("{\\rtf1 hello}".utf8)
+        let tiffData = Data([0x49, 0x49, 0x2A, 0x00, 1, 2, 3, 4])
+        item.setString("plain", forType: .string)
+        item.setData(htmlData, forType: .html)
+        item.setData(rtfData, forType: .rtf)
+        item.setData(tiffData, forType: .tiff)
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item])
+
+        let target = FakeTarget(processIdentifier: 42)
+        let service = DirectPasteService.isolated(
+            pasteboard: pasteboard,
+            targetProvider: { target },
+            accessibilityTrusted: { true }
+        )
+        service.captureTarget()
+        try service.stage(.text("staged"))
+        XCTAssertEqual(pasteboard.string(forType: .string), "staged")
+
+        try await service.completePendingPaste(after: .zero, restoreDelay: .zero)
+        XCTAssertEqual(pasteboard.string(forType: .string), "plain")
+        XCTAssertEqual(pasteboard.data(forType: .html), htmlData)
+        XCTAssertEqual(pasteboard.data(forType: .rtf), rtfData)
+        XCTAssertEqual(pasteboard.data(forType: .tiff), tiffData)
+
+        let urls = [URL(fileURLWithPath: "/tmp/a.txt"), URL(fileURLWithPath: "/tmp/b.txt")]
+        pasteboard.clearContents()
+        pasteboard.writeObjects(urls as [NSURL])
+        service.captureTarget()
+        try service.stage(.text("staged-2"))
+        try await service.completePendingPaste(after: .zero, restoreDelay: .zero)
+        let restoredURLs = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]
+        XCTAssertEqual(restoredURLs?.map(\.path), urls.map(\.path))
+    }
+
     private final class FakeTarget: NSObject, DirectPasteTarget {
         let processIdentifier: pid_t
         private(set) var activationCount = 0

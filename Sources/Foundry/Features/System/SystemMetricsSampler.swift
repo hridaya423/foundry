@@ -69,21 +69,40 @@ final class SystemMetricsSampler: Sendable {
 
     func sample(needs: SystemMetricNeeds = .all) -> SystemMetrics {
         let memory = needs.contains(.memory) ? memoryUsage() : (used: 0, total: ProcessInfo.processInfo.physicalMemory)
-        let slow = state.withLock { state -> (battery: (percent: Int?, charging: Bool, hasBattery: Bool), disk: (free: Int64, total: Int64), ip: String?) in
-            let now = Date()
-            if needs.contains(.battery), now.timeIntervalSince(state.lastBatterySample) >= 30 {
-                state.cachedBattery = Self.batteryInfo()
-                state.lastBatterySample = now
+        let now = Date()
+        let plan = state.withLock { state in
+            (
+                refreshBattery: needs.contains(.battery) && now.timeIntervalSince(state.lastBatterySample) >= 30,
+                refreshDisk: needs.contains(.disk) && now.timeIntervalSince(state.lastDiskSample) >= 30,
+                refreshNetwork: needs.contains(.network) && now.timeIntervalSince(state.lastNetworkSample) >= 30,
+                battery: state.cachedBattery,
+                disk: state.cachedDisk,
+                ip: state.cachedIPAddress
+            )
+        }
+        let slow: (battery: (percent: Int?, charging: Bool, hasBattery: Bool), disk: (free: Int64, total: Int64), ip: String?)
+        if plan.refreshBattery || plan.refreshDisk || plan.refreshNetwork {
+            let freshBattery = plan.refreshBattery ? Self.batteryInfo() : nil
+            let freshDisk = plan.refreshDisk ? Self.diskCapacity() : nil
+            let freshIP = plan.refreshNetwork ? Self.localIPAddress() : nil
+            let updatedAt = Date()
+            slow = state.withLock { state in
+                if let freshBattery {
+                    state.cachedBattery = freshBattery
+                    state.lastBatterySample = updatedAt
+                }
+                if let freshDisk {
+                    state.cachedDisk = freshDisk
+                    state.lastDiskSample = updatedAt
+                }
+                if plan.refreshNetwork {
+                    state.cachedIPAddress = freshIP
+                    state.lastNetworkSample = updatedAt
+                }
+                return (state.cachedBattery, state.cachedDisk, state.cachedIPAddress)
             }
-            if needs.contains(.disk), now.timeIntervalSince(state.lastDiskSample) >= 30 {
-                state.cachedDisk = diskCapacity()
-                state.lastDiskSample = now
-            }
-            if needs.contains(.network), now.timeIntervalSince(state.lastNetworkSample) >= 30 {
-                state.cachedIPAddress = Self.localIPAddress()
-                state.lastNetworkSample = now
-            }
-            return (state.cachedBattery, state.cachedDisk, state.cachedIPAddress)
+        } else {
+            slow = (plan.battery, plan.disk, plan.ip)
         }
         let memoryPercent = memory.total == 0 ? 0 : Double(memory.used) / Double(memory.total) * 100
 
@@ -197,7 +216,7 @@ final class SystemMetricsSampler: Sendable {
         return (nil, false, false)
     }
 
-    private func diskCapacity() -> (free: Int64, total: Int64) {
+    static func diskCapacity() -> (free: Int64, total: Int64) {
         let url = URL(fileURLWithPath: "/")
         if let values = url.fileResourceValues([.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]) {
             return (values.volumeAvailableCapacityForImportantUsage ?? 0, Int64(values.volumeTotalCapacity ?? 0))

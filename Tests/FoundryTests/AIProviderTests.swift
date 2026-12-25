@@ -636,6 +636,7 @@ final class AIProviderTests: XCTestCase {
         XCTAssertFalse(WebSearchURLPolicy.isAllowed("http://127.0.0.1/"))
         XCTAssertFalse(WebSearchURLPolicy.isAllowed("http://192.168.1.10/"))
         XCTAssertFalse(WebSearchURLPolicy.isAllowed("http://169.254.169.254/latest/"))
+        XCTAssertFalse(WebSearchURLPolicy.isAllowed("http://010.0.0.1/"))
     }
 
     func testWebSearchURLPolicyAllowsFcAndFdHostnamesButRejectsPrivateIPv6() {

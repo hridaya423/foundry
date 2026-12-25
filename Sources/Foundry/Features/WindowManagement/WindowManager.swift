@@ -27,15 +27,20 @@ struct WindowIdentity: Hashable, Sendable {
 }
 
 struct WindowElementCache<Element> {
-    private var elements: [WindowIdentity: Element] = [:]
+    private struct Entry {
+        let identity: WindowIdentity
+        let element: Element
+    }
+
+    private var entriesByPID: [pid_t: Entry] = [:]
 
     mutating func store(_ element: Element, for identity: WindowIdentity) {
-        elements = elements.filter { $0.key.pid != identity.pid }
-        elements[identity] = element
+        entriesByPID[identity.pid] = Entry(identity: identity, element: element)
     }
 
     func element(for identity: WindowIdentity) -> Element? {
-        elements[identity]
+        guard let entry = entriesByPID[identity.pid], entry.identity == identity else { return nil }
+        return entry.element
     }
 }
 
@@ -335,8 +340,18 @@ private actor NativeWindowAccessibilityClient: WindowAccessibilityClient {
 
     func setFrame(_ frame: CGRect, for identity: WindowIdentity, anchorHeight: CGFloat) async -> WindowFrameApplicationResult {
         let application = AXUIElementCreateApplication(identity.pid)
-        let element = elementCache.element(for: identity)
-            ?? axWindowsForApplication(application).first(where: { windowIdentity(of: $0) == identity.windowNumber })
+        let element: AXUIElement?
+        if let cached = elementCache.element(for: identity) {
+            element = cached
+        } else {
+            let axWindows = axWindowsForApplication(application)
+            if axWindows.isEmpty {
+                element = nil
+            } else {
+                let serverWindows = windowServerWindows(for: identity.pid)
+                element = axWindows.first { windowIdentity(of: $0, serverWindows: serverWindows) == identity.windowNumber }
+            }
+        }
         guard let element else { return .failed }
         guard let originalAXFrame = currentFrame(of: element) else { return .failed }
         let targetAXFrame = NativeWindowManager.axFrame(fromAppKit: frame, anchorHeight: anchorHeight)
@@ -439,8 +454,8 @@ private actor NativeWindowAccessibilityClient: WindowAccessibilityClient {
         return CGRect(origin: point, size: dimensions)
     }
 
-    private func windowIdentity(of element: AXUIElement) -> String? {
-        if let windowID = windowServerID(of: element) {
+    private func windowIdentity(of element: AXUIElement, serverWindows: [WindowServerWindow]? = nil) -> String? {
+        if let windowID = windowServerID(of: element, in: serverWindows) {
             return "cg:\(windowID)"
         }
         var identifier: CFTypeRef?
@@ -456,23 +471,16 @@ private actor NativeWindowAccessibilityClient: WindowAccessibilityClient {
         ).windowNumber
     }
 
-    private func windowServerID(of element: AXUIElement) -> UInt32? {
-        guard let bounds = currentFrame(of: element) else { return nil }
-        let pid = pid(of: element)
+    private func windowServerWindows(for pid: pid_t) -> [WindowServerWindow] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return windows.first { info in
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? Int,
-                  ownerPID == Int(pid),
-                  let windowBounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = windowBounds["X"],
-                  let y = windowBounds["Y"],
-                  let width = windowBounds["Width"],
-                  let height = windowBounds["Height"],
-                  let number = info[kCGWindowNumber as String] as? UInt32 else { return false }
-            let candidate = CGRect(x: x, y: y, width: width, height: height)
-            return close(candidate, to: bounds) && number != kCGNullWindowID
-        }.flatMap { $0[kCGWindowNumber as String] as? UInt32 }
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return WindowServerWindow.extract(from: windows, ownerPID: pid)
+    }
+
+    private func windowServerID(of element: AXUIElement, in serverWindows: [WindowServerWindow]? = nil) -> UInt32? {
+        guard let bounds = currentFrame(of: element) else { return nil }
+        let candidates = serverWindows ?? windowServerWindows(for: pid(of: element))
+        return WindowServerWindow.matchingID(for: bounds, in: candidates)
     }
 
     private nonisolated func attribute(_ value: String) -> CFString {
@@ -485,11 +493,36 @@ private actor NativeWindowAccessibilityClient: WindowAccessibilityClient {
               let value else { return nil }
         return value as? String
     }
+}
 
-    private func close(_ lhs: CGRect, to rhs: CGRect) -> Bool {
-        abs(lhs.minX - rhs.minX) <= 4
-            && abs(lhs.minY - rhs.minY) <= 4
-            && abs(lhs.width - rhs.width) <= 4
-            && abs(lhs.height - rhs.height) <= 4
+struct WindowServerWindow: Equatable, Sendable {
+    let number: UInt32
+    let bounds: CGRect
+
+    static func extract(from rawWindows: [[String: Any]], ownerPID: pid_t) -> [WindowServerWindow] {
+        let targetPID = Int(ownerPID)
+        var result: [WindowServerWindow] = []
+        for info in rawWindows {
+            guard let pid = info[kCGWindowOwnerPID as String] as? Int,
+                  pid == targetPID,
+                  let windowBounds = info[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = windowBounds["X"],
+                  let y = windowBounds["Y"],
+                  let width = windowBounds["Width"],
+                  let height = windowBounds["Height"],
+                  let number = info[kCGWindowNumber as String] as? UInt32,
+                  number != kCGNullWindowID else { continue }
+            result.append(WindowServerWindow(number: number, bounds: CGRect(x: x, y: y, width: width, height: height)))
+        }
+        return result
+    }
+
+    static func matchingID(for bounds: CGRect, in candidates: [WindowServerWindow]) -> UInt32? {
+        candidates.first { candidate in
+            abs(candidate.bounds.minX - bounds.minX) <= 4
+                && abs(candidate.bounds.minY - bounds.minY) <= 4
+                && abs(candidate.bounds.width - bounds.width) <= 4
+                && abs(candidate.bounds.height - bounds.height) <= 4
+        }?.number
     }
 }
