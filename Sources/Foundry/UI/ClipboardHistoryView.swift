@@ -29,7 +29,7 @@ struct ClipboardHistoryView: View {
                 HStack(spacing: 6) {
                     if state.items.isEmpty == false {
                         ForEach(Array(ClipboardHistoryState.KindFilter.allCases.enumerated()), id: \.element) { index, filter in
-                            let count = state.items.filter(filter.matches).count
+                            let count = state.kindCounts[filter, default: 0]
                             if filter == .all || count > 0 || state.kindFilter == filter {
                                 ClipboardFilterChip(
                                     title: filter.rawValue,

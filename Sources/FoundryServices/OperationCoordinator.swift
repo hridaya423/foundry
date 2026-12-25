@@ -1,8 +1,13 @@
 import Foundation
 import os
 public final class OperationCoordinator: Sendable {
+    private static let maxRetainedTerminalOperations = 256
+    private static let terminalPhases: Set<OperationPhase> = [.completed, .failed, .cancelled]
+
     private struct State {
         var states: [UUID: OperationSnapshot] = [:]
+        var terminalOrder: [UUID] = []
+        var terminalHead = 0
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -54,19 +59,7 @@ public final class OperationCoordinator: Sendable {
     ) -> Bool {
         state.withLock { state in
             guard let current = state.states[id], !current.phase.terminal else { return false }
-            let legal: Set<OperationPhase> = {
-                switch current.phase {
-                case .assessing: return [.awaitingConsent, .provisioning, .downloading, .processing, .failed, .cancelled]
-                case .awaitingConsent: return [.provisioning, .failed, .cancelled]
-                case .provisioning: return [.downloading, .processing, .completed, .failed, .cancelled]
-                case .downloading: return [.verifying, .failed, .cancelled]
-                case .verifying: return [.processing, .failed, .cancelled]
-                case .processing: return [.committing, .completed, .failed, .cancelled]
-                case .committing: return [.completed, .failed, .cancelled]
-                default: return []
-                }
-            }()
-            guard legal.contains(phase) else { return false }
+            guard Self.isLegalTransition(from: current.phase, to: phase) else { return false }
             state.states[id] = OperationSnapshot(
                 id: id,
                 phase: phase,
@@ -75,6 +68,19 @@ public final class OperationCoordinator: Sendable {
                 retryDescriptor: current.retryDescriptor,
                 request: current.request
             )
+            if Self.terminalPhases.contains(phase) {
+                state.terminalOrder.append(id)
+                let retained = state.terminalOrder.count - state.terminalHead
+                if retained > Self.maxRetainedTerminalOperations {
+                    let evicted = state.terminalOrder[state.terminalHead]
+                    state.terminalHead += 1
+                    state.states.removeValue(forKey: evicted)
+                    if state.terminalHead >= Self.maxRetainedTerminalOperations {
+                        state.terminalOrder.removeFirst(state.terminalHead)
+                        state.terminalHead = 0
+                    }
+                }
+            }
             return true
         }
     }
@@ -94,4 +100,27 @@ public final class OperationCoordinator: Sendable {
         }
     }
     public func snapshot(id: UUID) -> OperationSnapshot? { state.withLock { $0.states[id] } }
+
+    private static func isLegalTransition(from current: OperationPhase, to next: OperationPhase) -> Bool {
+        switch current {
+        case .assessing:
+            return next == .awaitingConsent || next == .provisioning || next == .downloading
+                || next == .processing || next == .failed || next == .cancelled
+        case .awaitingConsent:
+            return next == .provisioning || next == .failed || next == .cancelled
+        case .provisioning:
+            return next == .downloading || next == .processing || next == .completed
+                || next == .failed || next == .cancelled
+        case .downloading:
+            return next == .verifying || next == .failed || next == .cancelled
+        case .verifying:
+            return next == .processing || next == .failed || next == .cancelled
+        case .processing:
+            return next == .committing || next == .completed || next == .failed || next == .cancelled
+        case .committing:
+            return next == .completed || next == .failed || next == .cancelled
+        case .completed, .failed, .cancelled:
+            return false
+        }
+    }
 }

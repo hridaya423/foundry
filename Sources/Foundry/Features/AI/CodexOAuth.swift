@@ -371,6 +371,7 @@ enum CodexOAuthHTTP {
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpMaximumConnectionsPerHost = 4
+        configuration.timeoutIntervalForRequest = 60
         return URLSession(configuration: configuration, delegate: CodexOAuthRedirectDelegate(), delegateQueue: nil)
     }()
 

@@ -2,7 +2,13 @@ import Foundation
 import FoundryServices
 
 enum OpenAICompatibleTransport {
-    static func respond(profile: AIProviderProfile, messages: [[String: Any]], tools: [AgentTool], credentials: AICredentialStore) async -> AgentModelResponse {
+    static func respond(
+        profile: AIProviderProfile,
+        messages: [[String: Any]],
+        tools: [AgentTool],
+        credentials: AICredentialStore,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async -> AgentModelResponse {
         guard let url = AITransportSupport.endpoint(profile,
             path: "chat/completions") else { return .failure("The endpoint URL isn't valid. Fix it in Settings › AI.", .configuration) }
         do {
@@ -11,6 +17,7 @@ enum OpenAICompatibleTransport {
                 .configuration) }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
+            request.timeoutInterval = profile.requestOptions.timeoutSeconds
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
             var body: [String: Any] = ["model": profile.model, "stream": true, "messages": Self.messages(from: messages)]
@@ -21,7 +28,7 @@ enum OpenAICompatibleTransport {
             if let error = AITransportSupport.classify(httpResponse) {
                 return .failure(error.message, error.failureKind)
             }
-            return try await decodeStream(lines: bytes.lines)
+            return try await decodeStream(bytes: bytes, requireCompletionMarker: profile.kind == .openAI, onTextDelta: onTextDelta)
         } catch {
             return AITransportSupport.makeFailure(error)
         }
@@ -85,25 +92,88 @@ enum OpenAICompatibleTransport {
         }
     }
 
-    static func decodeStream<Lines: AsyncSequence>(lines: Lines) async throws -> AgentModelResponse where Lines.Element == String {
-        var textParts: [String] = []
-        var calls: [Int: StreamedToolCall] = [:]
+    static func decodeStream<Lines: AsyncSequence>(
+        lines: Lines,
+        requireCompletionMarker: Bool = true,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentModelResponse where Lines.Element == String {
+        var accumulator = OpenAIStreamAccumulator(onTextDelta: onTextDelta)
         for try await line in lines {
             guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
-            let value = line.hasPrefix("data:") ? String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces) : line
-            guard value != "[DONE]", let root = StreamedToolCall.object(value) else { continue }
-            if let failure = StreamedToolCall.failure(root) { return failure }
-            guard let choice = (root["choices"] as? [[String: Any]])?.first else { continue }
-            let delta = choice["delta"] as? [String: Any] ?? [:]
-            if let content = delta["content"] as? String { textParts.append(content) }
-            for call in delta["tool_calls"] as? [[String: Any]] ?? [] {
-                let index = call["index"] as? Int ?? 0
-                let function = call["function"] as? [String: Any] ?? [:]
-                calls[index, default: StreamedToolCall()].append(id: call["id"] as? String, name: function["name"] as? String,
-                    arguments: function["arguments"] as? String)
-            }
+            if let failure = accumulator.consume(utf8Bytes: line.utf8) { return failure }
         }
-        return StreamedToolCall.response(text: textParts.joined(), calls: calls)
+        return accumulator.finish(requireCompletionMarker: requireCompletionMarker)
+    }
+
+    static func decodeStream(
+        bytes: URLSession.AsyncBytes,
+        requireCompletionMarker: Bool = true,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentModelResponse {
+        var accumulator = OpenAIStreamAccumulator(onTextDelta: onTextDelta)
+        var earlyFailure: AgentModelResponse?
+        try await AITransportSupport.forEachUTF8Line(in: bytes) { line in
+            if Task.isCancelled {
+                earlyFailure = .failure("Cancelled", .cancelled)
+                return false
+            }
+            if let failure = accumulator.consume(utf8Bytes: line) {
+                earlyFailure = failure
+                return false
+            }
+            return true
+        }
+        if let earlyFailure { return earlyFailure }
+        return accumulator.finish(requireCompletionMarker: requireCompletionMarker)
+    }
+
+    private struct OpenAIStreamAccumulator {
+        private var textParts: [String] = []
+        private var calls: [Int: StreamedToolCall] = [:]
+        private var sawCompletion = false
+        private var emitter: LiveTextStreamEmitter
+
+        init(onTextDelta: (@Sendable (String) -> Void)?) {
+            self.emitter = LiveTextStreamEmitter(onTextDelta: onTextDelta)
+        }
+
+        mutating func consume<C: BidirectionalCollection>(utf8Bytes line: C) -> AgentModelResponse? where C.Element == UInt8 {
+            let value = AITransportSupport.stripDataPrefix(line)
+            guard value.isEmpty == false else { return nil }
+            if AITransportSupport.isDoneMarker(value) {
+                sawCompletion = true
+                return nil
+            }
+            guard let root = AITransportSupport.parseJSONObject(utf8Bytes: value) else { return nil }
+            if let failure = StreamedToolCall.failure(root) { return failure }
+            guard let choice = (root["choices"] as? [[String: Any]])?.first else { return nil }
+            if let reason = choice["finish_reason"] as? String, reason.isEmpty == false {
+                sawCompletion = true
+            }
+            let delta = choice["delta"] as? [String: Any] ?? [:]
+            if let toolCalls = delta["tool_calls"] as? [[String: Any]], toolCalls.isEmpty == false {
+                emitter.disableLiveEmission()
+                for call in toolCalls {
+                    let index = call["index"] as? Int ?? 0
+                    let function = call["function"] as? [String: Any] ?? [:]
+                    calls[index, default: StreamedToolCall()].append(id: call["id"] as? String, name: function["name"] as? String,
+                        arguments: function["arguments"] as? String)
+                }
+            }
+            if let content = delta["content"] as? String, content.isEmpty == false {
+                textParts.append(content)
+                if calls.isEmpty { emitter.append(content) }
+            }
+            return nil
+        }
+
+        func finish(requireCompletionMarker: Bool) -> AgentModelResponse {
+            guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
+            if requireCompletionMarker && sawCompletion == false {
+                return .failure(AITransportError.interruptedStream.message, .transient)
+            }
+            return StreamedToolCall.response(text: textParts.joined(), calls: calls)
+        }
     }
 }
 
@@ -142,7 +212,13 @@ enum OllamaTransport {
 }
 
 enum AnthropicTransport {
-    static func respond(profile: AIProviderProfile, messages: [[String: Any]], tools: [AgentTool], credentials: AICredentialStore) async -> AgentModelResponse {
+    static func respond(
+        profile: AIProviderProfile,
+        messages: [[String: Any]],
+        tools: [AgentTool],
+        credentials: AICredentialStore,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async -> AgentModelResponse {
         guard let url = AITransportSupport.endpoint(profile,
             path: "messages") else { return .failure("The Anthropic endpoint URL isn't valid. Fix it in Settings › AI.", .configuration) }
         do {
@@ -150,6 +226,7 @@ enum AnthropicTransport {
                 store: credentials) else { return .failure("Add an Anthropic API key before sending requests.", .configuration) }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
+            request.timeoutInterval = profile.requestOptions.timeoutSeconds
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
@@ -162,7 +239,7 @@ enum AnthropicTransport {
             let (bytes, response) = try await AITransportSupport.session.bytes(for: request)
             guard let httpResponse = response as? HTTPURLResponse else { return .failure("Provider returned an invalid response.", .transient) }
             if let error = AITransportSupport.classify(httpResponse) { return .failure(error.message, error.failureKind) }
-            return try await decodeStream(lines: bytes.lines)
+            return try await decodeStream(bytes: bytes, onTextDelta: onTextDelta)
         } catch {
             return AITransportSupport.makeFailure(error)
         }
@@ -178,25 +255,118 @@ enum AnthropicTransport {
         return .success("Anthropic credentials are stored. Send a request to verify model access.")
     }
 
-    static func decodeStream<Lines: AsyncSequence>(lines: Lines) async throws -> AgentModelResponse where Lines.Element == String {
-        var textParts: [String] = []
-        var calls: [Int: StreamedToolCall] = [:]
-        var event = ""
+    static func decodeStream<Lines: AsyncSequence>(
+        lines: Lines,
+        requireCompletionMarker: Bool = true,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentModelResponse where Lines.Element == String {
+        var accumulator = AnthropicStreamAccumulator(onTextDelta: onTextDelta)
         for try await line in lines {
             guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
-            if line.hasPrefix("event:") { event = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces); continue }
-            guard line.hasPrefix("data:"), let root = StreamedToolCall.object(String(line.dropFirst(5))) else { continue }
+            if let failure = accumulator.consume(utf8Bytes: line.utf8) { return failure }
+        }
+        return accumulator.finish(requireCompletionMarker: requireCompletionMarker)
+    }
+
+    static func decodeStream(
+        bytes: URLSession.AsyncBytes,
+        requireCompletionMarker: Bool = true,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentModelResponse {
+        var accumulator = AnthropicStreamAccumulator(onTextDelta: onTextDelta)
+        var earlyFailure: AgentModelResponse?
+        try await AITransportSupport.forEachUTF8Line(in: bytes) { line in
+            if Task.isCancelled {
+                earlyFailure = .failure("Cancelled", .cancelled)
+                return false
+            }
+            if let failure = accumulator.consume(utf8Bytes: line) {
+                earlyFailure = failure
+                return false
+            }
+            return true
+        }
+        if let earlyFailure { return earlyFailure }
+        return accumulator.finish(requireCompletionMarker: requireCompletionMarker)
+    }
+
+    private struct AnthropicStreamAccumulator {
+        private static let contentBlockStartBytes = Array("content_block_start".utf8)
+        private static let contentBlockDeltaBytes = Array("content_block_delta".utf8)
+        private static let messageDeltaBytes = Array("message_delta".utf8)
+        private static let messageStopBytes = Array("message_stop".utf8)
+        private static let dataPrefixBytes = Array("data:".utf8)
+
+        private enum EventKind {
+            case other
+            case contentBlockStart
+            case contentBlockDelta
+            case messageDelta
+            case messageStop
+        }
+
+        private var textParts: [String] = []
+        private var calls: [Int: StreamedToolCall] = [:]
+        private var event: EventKind = .other
+        private var sawCompletion = false
+        private var emitter: LiveTextStreamEmitter
+
+        init(onTextDelta: (@Sendable (String) -> Void)?) {
+            self.emitter = LiveTextStreamEmitter(onTextDelta: onTextDelta)
+        }
+
+        mutating func consume<C: BidirectionalCollection>(utf8Bytes line: C) -> AgentModelResponse? where C.Element == UInt8 {
+            if let eventSlice = AITransportSupport.stripEventPrefix(line) {
+                if eventSlice.elementsEqual(Self.contentBlockDeltaBytes) {
+                    event = .contentBlockDelta
+                } else if eventSlice.elementsEqual(Self.contentBlockStartBytes) {
+                    event = .contentBlockStart
+                } else if eventSlice.elementsEqual(Self.messageDeltaBytes) {
+                    event = .messageDelta
+                } else if eventSlice.elementsEqual(Self.messageStopBytes) {
+                    event = .messageStop
+                    sawCompletion = true
+                } else {
+                    event = .other
+                }
+                return nil
+            }
+            guard AITransportSupport.hasPrefix(line, Self.dataPrefixBytes) else { return nil }
+            let payload = AITransportSupport.trimASCIIWhitespace(line.dropFirst(Self.dataPrefixBytes.count))
+            guard let root = AITransportSupport.parseJSONObject(utf8Bytes: payload) else { return nil }
             if let failure = StreamedToolCall.failure(root) { return failure }
+            if (root["type"] as? String) == "message_stop" {
+                sawCompletion = true
+                return nil
+            }
+            if event == .messageDelta || (root["type"] as? String) == "message_delta" {
+                if let delta = root["delta"] as? [String: Any], let stopReason = delta["stop_reason"] as? String, stopReason.isEmpty == false {
+                    sawCompletion = true
+                }
+                return nil
+            }
             let index = root["index"] as? Int ?? 0
-            if event == "content_block_start", let content = root["content_block"] as? [String: Any], content["type"] as? String == "tool_use" {
+            if event == .contentBlockStart, let content = root["content_block"] as? [String: Any], content["type"] as? String == "tool_use" {
+                emitter.disableLiveEmission()
                 calls[index, default: StreamedToolCall()].append(id: content["id"] as? String, name: content["name"] as? String, arguments: nil)
             }
-            if event == "content_block_delta", let delta = root["delta"] as? [String: Any] {
-                if let value = delta["text"] as? String { textParts.append(value) }
+            if event == .contentBlockDelta, let delta = root["delta"] as? [String: Any] {
+                if let value = delta["text"] as? String, value.isEmpty == false {
+                    textParts.append(value)
+                    if calls.isEmpty { emitter.append(value) }
+                }
                 if let value = delta["partial_json"] as? String { calls[index]?.append(id: nil, name: nil, arguments: value) }
             }
+            return nil
         }
-        return StreamedToolCall.response(text: textParts.joined(), calls: calls)
+
+        func finish(requireCompletionMarker: Bool) -> AgentModelResponse {
+            guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
+            if requireCompletionMarker && sawCompletion == false {
+                return .failure(AITransportError.interruptedStream.message, .transient)
+            }
+            return StreamedToolCall.response(text: textParts.joined(), calls: calls)
+        }
     }
 
     static func anthropicMessages(_ messages: [[String: Any]]) -> [[String: Any]] {
@@ -231,7 +401,13 @@ enum AnthropicTransport {
 }
 
 enum GeminiTransport {
-    static func respond(profile: AIProviderProfile, messages: [[String: Any]], tools: [AgentTool], credentials: AICredentialStore) async -> AgentModelResponse {
+    static func respond(
+        profile: AIProviderProfile,
+        messages: [[String: Any]],
+        tools: [AgentTool],
+        credentials: AICredentialStore,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async -> AgentModelResponse {
         guard let endpoint = profile.endpoint,
               let base = URL(string: endpoint),
               var components = URLComponents(
@@ -248,6 +424,7 @@ enum GeminiTransport {
                 store: credentials) else { return .failure("Add a Gemini API key before sending requests.", .configuration) }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
+            request.timeoutInterval = profile.requestOptions.timeoutSeconds
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
             var body: [String: Any] = ["contents": geminiContents(messages)]
@@ -258,7 +435,7 @@ enum GeminiTransport {
             let (bytes, response) = try await AITransportSupport.session.bytes(for: request)
             guard let httpResponse = response as? HTTPURLResponse else { return .failure("Provider returned an invalid response.", .transient) }
             if let error = AITransportSupport.classify(httpResponse) { return .failure(error.message, error.failureKind) }
-            return try await decodeStream(lines: bytes.lines)
+            return try await decodeStream(bytes: bytes, onTextDelta: onTextDelta)
         } catch {
             return AITransportSupport.makeFailure(error)
         }
@@ -301,29 +478,85 @@ enum GeminiTransport {
         return .success("Gemini credentials are stored. Send a request to verify model access.")
     }
 
-    static func decodeStream<Lines: AsyncSequence>(lines: Lines) async throws -> AgentModelResponse where Lines.Element == String {
-        var textParts: [String] = []
-        var toolCalls: [AgentToolCall] = []
+    static func decodeStream<Lines: AsyncSequence>(
+        lines: Lines,
+        requireCompletionMarker: Bool = true,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentModelResponse where Lines.Element == String {
+        var accumulator = GeminiStreamAccumulator(onTextDelta: onTextDelta)
         for try await line in lines {
             guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
-            let value = line.hasPrefix("data:") ? String(line.dropFirst(5)) : line
-            guard let root = StreamedToolCall.object(value) else { continue }
+            if let failure = accumulator.consume(utf8Bytes: line.utf8) { return failure }
+        }
+        return accumulator.finish(requireCompletionMarker: requireCompletionMarker)
+    }
+
+    static func decodeStream(
+        bytes: URLSession.AsyncBytes,
+        requireCompletionMarker: Bool = true,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentModelResponse {
+        var accumulator = GeminiStreamAccumulator(onTextDelta: onTextDelta)
+        var earlyFailure: AgentModelResponse?
+        try await AITransportSupport.forEachUTF8Line(in: bytes) { line in
+            if Task.isCancelled {
+                earlyFailure = .failure("Cancelled", .cancelled)
+                return false
+            }
+            if let failure = accumulator.consume(utf8Bytes: line) {
+                earlyFailure = failure
+                return false
+            }
+            return true
+        }
+        if let earlyFailure { return earlyFailure }
+        return accumulator.finish(requireCompletionMarker: requireCompletionMarker)
+    }
+
+    private struct GeminiStreamAccumulator {
+        private var textParts: [String] = []
+        private var toolCalls: [AgentToolCall] = []
+        private var sawCompletion = false
+        private var emitter: LiveTextStreamEmitter
+
+        init(onTextDelta: (@Sendable (String) -> Void)?) {
+            self.emitter = LiveTextStreamEmitter(onTextDelta: onTextDelta)
+        }
+
+        mutating func consume<C: BidirectionalCollection>(utf8Bytes line: C) -> AgentModelResponse? where C.Element == UInt8 {
+            let value = AITransportSupport.stripDataPrefix(line)
+            guard let root = AITransportSupport.parseJSONObject(utf8Bytes: value) else { return nil }
             if let failure = StreamedToolCall.failure(root) { return failure }
-            guard let candidate = (root["candidates"] as? [[String: Any]])?.first,
-                  let content = candidate["content"] as? [String: Any],
+            guard let candidate = (root["candidates"] as? [[String: Any]])?.first else { return nil }
+            if let reason = candidate["finishReason"] as? String, reason.isEmpty == false {
+                sawCompletion = true
+            }
+            guard let content = candidate["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]]
-            else { continue }
+            else { return nil }
             for part in parts {
-                if let value = part["text"] as? String { textParts.append(value) }
                 if let call = part["functionCall"] as? [String: Any], let name = call["name"] as? String,
                     let toolCall = AgentToolCall.from(json: ["name": name, "arguments": call["args"] as? [String: Any] ?? [:]]) {
+                    emitter.disableLiveEmission()
                     toolCalls.append(toolCall)
                 }
+                if let value = part["text"] as? String, value.isEmpty == false {
+                    textParts.append(value)
+                    if toolCalls.isEmpty { emitter.append(value) }
+                }
             }
+            return nil
         }
-        let text = textParts.joined()
-        if toolCalls.isEmpty == false { return .toolCalls(toolCalls, assistantText: text) }
-        return .final(AgentProtocolDecoder.displayContent(from: text))
+
+        func finish(requireCompletionMarker: Bool) -> AgentModelResponse {
+            guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
+            if requireCompletionMarker && sawCompletion == false {
+                return .failure(AITransportError.interruptedStream.message, .transient)
+            }
+            let text = textParts.joined()
+            if toolCalls.isEmpty == false { return .toolCalls(toolCalls, assistantText: text) }
+            return .final(AgentProtocolDecoder.displayContent(from: text))
+        }
     }
 }
 
@@ -339,7 +572,7 @@ struct StreamedToolCall {
     }
 
     static func object(_ value: String) -> [String: Any]? {
-        try? JSONSerialization.jsonObject(with: Data(value.trimmingCharacters(in: .whitespaces).utf8)) as? [String: Any]
+        AITransportSupport.parseJSONObject(utf8Bytes: AITransportSupport.trimASCIIWhitespace(value.utf8))
     }
 
     static func failure(_ root: [String: Any]) -> AgentModelResponse? {

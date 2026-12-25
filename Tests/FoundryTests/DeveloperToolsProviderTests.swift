@@ -242,5 +242,84 @@ final class DeveloperToolsProviderTests: XCTestCase {
         XCTAssertEqual(DeveloperToolsEngine.base64Decode("aGk="), "hi")
         XCTAssertEqual(DeveloperToolsEngine.base64Decode("Pz8-"), "??>")
         XCTAssertEqual(DeveloperToolsEngine.base64Decode("Pz8_"), "???")
+        XCTAssertEqual(DeveloperToolsEngine.base64Decode("aGVs bG8="), "hello")
+        XCTAssertEqual(DeveloperToolsEngine.base64Decode(""), "")
+        XCTAssertNil(DeveloperToolsEngine.base64Decode("{\"not\":\"base64\"}"))
+    }
+
+    func testWordCountEdgeCasesMatchExactSemantics() {
+        let cases: [(String, Int, Int, Int, Int)] = [
+            ("", 0, 0, 1, 0),
+            ("   \t  ", 0, 6, 1, 0),
+            ("\n\n", 0, 2, 1, 0),
+            ("\nhello world\n", 2, 13, 1, 1),
+            ("a\n\nb", 2, 4, 3, 2),
+            ("a\n   \nb", 2, 7, 3, 2),
+            ("a\r\nb", 2, 3, 3, 2),
+            ("café naïve\n\nrésumé 🚀", 4, 20, 3, 2)
+        ]
+        for (input, words, chars, lines, paragraphs) in cases {
+            let stats = DeveloperToolsEngine.wordCount(input)
+            XCTAssertEqual(stats.words, words, "words for \(input.debugDescription)")
+            XCTAssertEqual(stats.characters, chars, "chars for \(input.debugDescription)")
+            XCTAssertEqual(stats.lines, lines, "lines for \(input.debugDescription)")
+            XCTAssertEqual(stats.paragraphs, paragraphs, "paragraphs for \(input.debugDescription)")
+        }
+    }
+
+    func testCaseVariantsParityAcrossASCIIAndUnicode() {
+        let camel = Dictionary(uniqueKeysWithValues: DeveloperToolsEngine.caseVariants(for: "fooBar2Baz_qux").map { ($0.style, $0.value) })
+        XCTAssertEqual(camel["camelCase"], "fooBar2BazQux")
+        XCTAssertEqual(camel["PascalCase"], "FooBar2BazQux")
+        XCTAssertEqual(camel["snake_case"], "foo_bar2_baz_qux")
+        XCTAssertEqual(camel["kebab-case"], "foo-bar2-baz-qux")
+        XCTAssertEqual(camel["CONSTANT_CASE"], "FOO_BAR2_BAZ_QUX")
+        XCTAssertEqual(camel["Title Case"], "Foo Bar2 Baz Qux")
+        XCTAssertEqual(camel["dot.case"], "foo.bar2.baz.qux")
+        XCTAssertEqual(camel["path/case"], "foo/bar2/baz/qux")
+
+        let unicode = Dictionary(uniqueKeysWithValues: DeveloperToolsEngine.caseVariants(for: "café Crème").map { ($0.style, $0.value) })
+        XCTAssertEqual(unicode["snake_case"], "café_crème")
+        XCTAssertEqual(unicode["PascalCase"], "CaféCrème")
+    }
+
+    func testTimestampFastFilterPreservesValidDatesAndRejectsPartials() {
+        XCTAssertTrue(DeveloperToolsEngine.timestampConversions(for: "2024-05-").isEmpty)
+        XCTAssertTrue(DeveloperToolsEngine.timestampConversions(for: "not-a-timestamp").isEmpty)
+        XCTAssertTrue(DeveloperToolsEngine.timestampConversions(for: "hello world 12345").isEmpty)
+        XCTAssertFalse(DeveloperToolsEngine.timestampConversions(for: "now").isEmpty)
+        XCTAssertFalse(DeveloperToolsEngine.timestampConversions(for: "NOW").isEmpty)
+        XCTAssertFalse(DeveloperToolsEngine.timestampConversions(for: "2024-05-01").isEmpty)
+        XCTAssertFalse(DeveloperToolsEngine.timestampConversions(for: "2024/05/01 12:30:00").isEmpty)
+    }
+
+    func testFormatJSONSupportsBase64WrappedAndLargePayloads() {
+        let encoded = DeveloperToolsEngine.base64Encode("{\"b\":2,\"a\":1}")!
+        XCTAssertEqual(DeveloperToolsEngine.formatJSON(encoded), "{\n  \"a\" : 1,\n  \"b\" : 2\n}")
+
+        let entries = (0..<2_000).map { #"{"id":\#($0),"name":"item-\#($0)","active":true}"# }.joined(separator: ",")
+        let largeValid = "[\(entries)]"
+        let formatted = DeveloperToolsEngine.formatJSON(largeValid)
+        XCTAssertNotNil(formatted)
+        XCTAssertGreaterThan(formatted?.utf8.count ?? 0, 100_000)
+
+        let largeInvalid = "[\(entries)"
+        if case let .failure(err) = DeveloperToolsEngine.formatJSONResult(largeInvalid) {
+            XCTAssertFalse(err.detail.isEmpty)
+        } else {
+            XCTFail("expected invalid JSON failure")
+        }
+    }
+
+    func testDottedAndSpacedDatesStillConvert() {
+        for value in ["2024.01.05", "2024 01 05", "2024.01.05 10:30"] {
+            XCTAssertFalse(DeveloperToolsEngine.timestampConversions(for: value).isEmpty, value)
+        }
+    }
+
+    func testURLEncodeHandlesASCIIAndUnicode() {
+        XCTAssertEqual(DeveloperToolsEngine.urlEncode("a-b_c.d~1 2&3=4"), "a-b_c.d~1%202%263%3D4")
+        XCTAssertEqual(DeveloperToolsEngine.urlEncode("café"), "caf%C3%A9")
+        XCTAssertEqual(DeveloperToolsEngine.urlEncode("a/b?c"), "a%2Fb%3Fc")
     }
 }

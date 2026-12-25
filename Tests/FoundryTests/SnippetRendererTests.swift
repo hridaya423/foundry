@@ -74,4 +74,12 @@ final class SnippetRendererTests: XCTestCase {
         XCTAssertEqual(SnippetRenderer.render("Hi {argument}, bye {argument}", context: context(), arguments: ["Argument": "Asha"]).text,
             "Hi Asha, bye Asha")
     }
+
+    func testStaticSnippetFastPathAndCustomDateBeforeStandardDate() {
+        let plain = SnippetRenderer.render("Plain static snippet text")
+        XCTAssertEqual(plain, RenderedSnippet(text: "Plain static snippet text", cursorOffsetFromEnd: 0))
+
+        let mixed = SnippetRenderer.render("{date:yyyy-MM-dd}|{date}|{time}", context: context())
+        XCTAssertEqual(mixed.text, "1970-01-01|Jan 1, 1970|12:00 AM")
+    }
 }

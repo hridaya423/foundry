@@ -2,6 +2,32 @@ import AppKit
 import SwiftUI
 
 struct HomeAccessoryStrip: View {
+    /// Returns the newest item in `items` in O(1)/bounded time for standard
+    /// newest-first or pinned-prefix history ordering, falling back to a full
+    /// scan if the array is not ordered newest-first.
+    nonisolated static func newestClipboardItem(in items: [ClipboardHistoryItem]) -> ClipboardHistoryItem? {
+        guard var best = items.first else { return nil }
+        var index = 0
+        while index < items.count, items[index].isPinned {
+            if items[index].createdAt > best.createdAt {
+                best = items[index]
+            }
+            index += 1
+        }
+        if index < items.count {
+            let firstUnpinned = items[index]
+            if firstUnpinned.createdAt > best.createdAt {
+                best = firstUnpinned
+            }
+            let nextIndex = index + 1
+            if (nextIndex < items.count && items[nextIndex].createdAt > firstUnpinned.createdAt)
+                || (items.last!.createdAt > firstUnpinned.createdAt) {
+                return items.max { $0.createdAt < $1.createdAt }
+            }
+        }
+        return best
+    }
+
     nonisolated static func clipboardSummary(_ item: ClipboardHistoryItem?) -> (value: String, caption: String) {
         guard let item else { return (String(localized: "Empty"), String(localized: "nothing copied")) }
         switch item.payload {
@@ -109,7 +135,7 @@ struct HomeAccessoryStrip: View {
                     .foregroundStyle(FoundryTheme.textSecondary)
             }
         case .clipboard:
-            let summary = Self.clipboardSummary(state.clipboardHistory.items.max { $0.createdAt < $1.createdAt })
+            let summary = Self.clipboardSummary(Self.newestClipboardItem(in: state.clipboardHistory.items))
             StatWidget(symbol: "doc.on.clipboard", title: "Clipboard", value: summary.value, caption: summary.caption)
         case .downloads:
             let count = board.downloads.count

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import FoundryDomain
 import FoundryServices
@@ -17,6 +18,7 @@ final class LibraryProvider: CommandProvider {
         let prepared = SearchScoring.PreparedQuery(query: trimmed)
 
         let snippetResults = snippetsCache.current()
+            .lazy
             .filter { entry in
                 SearchScoring.matchPrepared(
                     query: prepared,
@@ -54,7 +56,7 @@ final class LibraryProvider: CommandProvider {
                 )
             }
 
-        return snippetResults
+        return Array(snippetResults)
     }
 }
 
@@ -81,12 +83,7 @@ private final class StoredSnippetCache: Sendable {
     }
 
     func current() -> [IndexedSnippet] {
-        let url = store.url
-        let values = url.fileResourceValues([.contentModificationDateKey, .fileSizeKey])
-        let nextSignature = StoredSnippetFileSignature(
-            modificationDate: values?.contentModificationDate,
-            fileSize: values?.fileSize
-        )
+        let nextSignature = StoredSnippetFileSignature.forPath(store.url.path)
         return state.withLockUnchecked { state in
             if state.signature == nextSignature {
                 return state.snippets
@@ -104,6 +101,23 @@ private final class StoredSnippetCache: Sendable {
 }
 
 private struct StoredSnippetFileSignature: Equatable {
-    let modificationDate: Date?
-    let fileSize: Int?
+    let exists: Bool
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let fileSize: Int64
+    let inode: UInt64
+
+    static func forPath(_ path: String) -> Self {
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            return Self(exists: false, mtimeSec: 0, mtimeNsec: 0, fileSize: 0, inode: 0)
+        }
+        return Self(
+            exists: true,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            fileSize: st.st_size,
+            inode: st.st_ino
+        )
+    }
 }

@@ -4,40 +4,44 @@ import FoundryDomain
 final class DeveloperToolsProvider: CommandProvider {
     let id = "foundry.developer-tools"
 
+    private static let uuidPrefixes = ["uuid", "guid"]
+    private static let base64EncodePrefixes = ["base64 encode", "b64 encode", "encode base64"]
+    private static let base64DecodePrefixes = ["base64 decode", "b64 decode", "decode base64"]
+    private static let base64Prefixes = ["base64", "b64"]
+    private static let jsonPrefixes = ["json", "format json", "pretty json"]
+    private static let casePrefixes = ["case", "change case", "convert case"]
+    private static let timestampPrefixes = ["unix", "timestamp"]
+    private static let bitwisePrefixes = ["bit", "bits", "bitwise"]
+    private static let basePrefixes = ["base", "radix", "convert base", "base convert"]
+    private static let urlEncodePrefixes = ["url encode", "urlencode", "encode url"]
+    private static let urlDecodePrefixes = ["url decode", "urldecode", "decode url"]
+    private static let wordCountPrefixes = ["word count", "count words", "wc"]
+    private static let loremPrefixes = ["lorem", "ipsum"]
+    private static let randomPrefixes = ["random", "faker"]
+    private static let hashAlgorithmsWithPrefixes: [(algorithm: DeveloperToolsEngine.HashAlgorithm, prefixes: [String])] =
+        DeveloperToolsEngine.hashAlgorithms.map { ($0, [$0.prefix]) }
+
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
         let trimmed = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.isEmpty == false else { return [] }
 
-        var results = staticCommandResults(query: SearchScoring.PreparedQuery(query: trimmed),
-            customAliases: request.customAliases, sensitivity: request.sensitivity)
-        results.append(contentsOf: uuidResults(query: trimmed))
-        results.append(contentsOf: base64Results(query: trimmed))
-        results.append(contentsOf: jsonResults(query: trimmed))
-        results.append(contentsOf: caseResults(query: trimmed))
-        results.append(contentsOf: unixTimestampResults(query: trimmed))
-        results.append(contentsOf: bitwiseResults(query: trimmed))
-        results.append(contentsOf: baseConversionResults(query: trimmed))
-        results.append(contentsOf: hashResults(query: trimmed))
-        results.append(contentsOf: urlCodingResults(query: trimmed))
+        let prepared = SearchScoring.PreparedQuery(query: trimmed)
+        var results = staticCommandResults(query: prepared, customAliases: request.customAliases, sensitivity: request.sensitivity)
+        results.append(contentsOf: uuidResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: base64Results(query: trimmed, prepared: prepared))
+        results.append(contentsOf: jsonResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: caseResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: unixTimestampResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: bitwiseResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: baseConversionResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: hashResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: urlCodingResults(query: trimmed, prepared: prepared))
         results.append(contentsOf: colorResults(query: trimmed))
-        results.append(contentsOf: wordCountResults(query: trimmed))
-        results.append(contentsOf: loremResults(query: trimmed, sensitivity: request.sensitivity))
-        results.append(contentsOf: randomDataResults(query: trimmed, sensitivity: request.sensitivity))
+        results.append(contentsOf: wordCountResults(query: trimmed, prepared: prepared))
+        results.append(contentsOf: loremResults(query: trimmed, prepared: prepared, sensitivity: request.sensitivity))
+        results.append(contentsOf: randomDataResults(query: trimmed, prepared: prepared, sensitivity: request.sensitivity))
 
-        return results.map { result in
-            CommandResult(
-                id: result.id,
-                title: result.title,
-                subtitle: result.subtitle,
-                icon: result.icon,
-                searchAliases: result.searchAliases,
-                searchKeywords: result.searchKeywords,
-                route: .developerTool,
-                payload: result.payload,
-                primaryAction: result.primaryAction,
-                secondaryActions: result.secondaryActions
-            )
-        }
+        return results
     }
 
     func defaultResults() async -> [CommandResult] {
@@ -48,6 +52,7 @@ final class DeveloperToolsProvider: CommandProvider {
                 subtitle: "Copy a new UUID",
                 icon: "number",
                 fallback: "ID",
+                route: nil,
                 primary: CopyToClipboardAction(UUID().uuidString),
                 isValue: false
             ),
@@ -57,6 +62,7 @@ final class DeveloperToolsProvider: CommandProvider {
                 subtitle: "Copy 24 placeholder words",
                 icon: "text.alignleft",
                 fallback: "LO",
+                route: nil,
                 primary: CopyToClipboardAction(DeveloperToolsEngine.lorem(words: 24)),
                 isValue: false
             ),
@@ -66,6 +72,7 @@ final class DeveloperToolsProvider: CommandProvider {
                 subtitle: "Copy a disposable-looking email address",
                 icon: "at",
                 fallback: "RD",
+                route: nil,
                 primary: CopyToClipboardAction(DeveloperToolsEngine.randomEmail()),
                 isValue: false
             )
@@ -74,32 +81,45 @@ final class DeveloperToolsProvider: CommandProvider {
 
     private func staticCommandResults(query: SearchScoring.PreparedQuery, customAliases: [String: [String]],
                                       sensitivity: SearchSensitivity) -> [CommandResult] {
-        staticCommands.compactMap { command in
+        var results: [CommandResult] = []
+        for command in Self.staticCommands {
             let aliases = customAliases[command.id] ?? []
-            guard SearchScoring.match(
-                query: query,
-                title: command.title,
-                subtitle: command.subtitle,
-                keywords: [],
-                aliases: command.aliases + aliases,
+            guard SearchScoring.matches(
+                query,
+                searchableMask: command.searchableMask,
+                normalizedTitle: command.normalizedTitle,
+                normalizedSubtitle: command.normalizedSubtitle,
+                normalizedKeywords: [],
+                normalizedAliases: command.normalizedAliases,
+                customAliases: aliases,
                 sensitivity: sensitivity
-            ) != nil else { return nil }
-            return makeResult(
+            ) else { continue }
+            let combinedAliases = aliases.isEmpty ? command.aliases : command.aliases + aliases
+            let combinedNormalizedAliases = aliases.isEmpty
+                ? command.normalizedAliases
+                : command.normalizedAliases + aliases.map(SearchScoring.normalize)
+            results.append(CommandResult(
                 id: command.id,
                 title: command.title,
                 subtitle: command.subtitle,
-                icon: command.icon,
-                fallback: command.fallback,
-                searchAliases: command.aliases + aliases,
+                icon: CommandIcon(fallback: command.fallback, systemName: command.icon),
+                searchAliases: combinedAliases,
                 searchKeywords: [],
-                primary: command.action,
-                isValue: false
-            )
+                normalizedSearchTitle: command.normalizedTitle,
+                normalizedSearchSubtitle: command.normalizedSubtitle,
+                normalizedSearchAliases: combinedNormalizedAliases,
+                normalizedSearchKeywords: [],
+                route: .developerTool,
+                payload: .command,
+                primaryAction: CommandAction(id: command.id + ".primary", title: "Copy", behavior: command.makeAction()),
+                secondaryActions: []
+            ))
         }
+        return results
     }
 
-    private func uuidResults(query: String) -> [CommandResult] {
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["uuid", "guid"]) else { return [] }
+    private func uuidResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.uuidPrefixes) else { return [] }
         let count = min(max(Int(payload.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1, 1), 20)
         let values = (0..<count).map { _ in UUID().uuidString }
         return values.enumerated().map { index, value in
@@ -114,11 +134,9 @@ final class DeveloperToolsProvider: CommandProvider {
         }
     }
 
-    private func base64Results(query: String) -> [CommandResult] {
-        let encodePrefixes = ["base64 encode", "b64 encode", "encode base64"]
-        let decodePrefixes = ["base64 decode", "b64 decode", "decode base64"]
-
-        if let payload = SearchScoring.payload(in: query, prefixes: encodePrefixes), payload.isEmpty == false,
+    private func base64Results(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        if let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.base64EncodePrefixes),
+           payload.isEmpty == false,
            let encoded = DeveloperToolsEngine.base64Encode(payload) {
             return [
                 makeResult(
@@ -133,7 +151,8 @@ final class DeveloperToolsProvider: CommandProvider {
             ]
         }
 
-        if let payload = SearchScoring.payload(in: query, prefixes: decodePrefixes), payload.isEmpty == false,
+        if let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.base64DecodePrefixes),
+           payload.isEmpty == false,
            let decoded = DeveloperToolsEngine.base64Decode(payload) {
             return [
                 makeResult(
@@ -148,7 +167,8 @@ final class DeveloperToolsProvider: CommandProvider {
             ]
         }
 
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["base64", "b64"]), payload.isEmpty == false else { return [] }
+        guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.base64Prefixes),
+              payload.isEmpty == false else { return [] }
         var results: [CommandResult] = []
         if let encoded = DeveloperToolsEngine.base64Encode(payload) {
             results.append(makeResult(id: "dev.base64.any.encode.\(encoded.hashValue)", title: encoded, subtitle: "Encoded", icon: "lock.doc",
@@ -161,8 +181,9 @@ final class DeveloperToolsProvider: CommandProvider {
         return results
     }
 
-    private func jsonResults(query: String) -> [CommandResult] {
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["json", "format json", "pretty json"]), payload.isEmpty == false,
+    private func jsonResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.jsonPrefixes),
+              payload.isEmpty == false,
               let formatted = DeveloperToolsEngine.formatJSON(payload) else { return [] }
         return [
             makeResult(
@@ -178,9 +199,10 @@ final class DeveloperToolsProvider: CommandProvider {
         ]
     }
 
-    private func caseResults(query: String) -> [CommandResult] {
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["case", "change case", "convert case"]), payload.isEmpty == false else { return [] }
-        return DeveloperToolsEngine.caseVariants(for: payload).enumerated().map { index, variant in
+    private func caseResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.casePrefixes),
+              payload.isEmpty == false else { return [] }
+        return DeveloperToolsEngine.caseVariants(for: payload).map { variant in
             makeResult(
                 id: "dev.case.\(variant.style).\(variant.value.hashValue)",
                 title: variant.value,
@@ -193,9 +215,16 @@ final class DeveloperToolsProvider: CommandProvider {
         }
     }
 
-    private func unixTimestampResults(query: String) -> [CommandResult] {
-        let isBareTimestamp = query.range(of: #"^\d{10}(\d{3})?$"#, options: .regularExpression) != nil
-        guard let payload = isBareTimestamp ? query : SearchScoring.payload(in: query, prefixes: ["unix", "timestamp"]),
+    private static func isBareTimestamp(_ query: String) -> Bool {
+        let count = query.utf8.count
+        guard count == 10 || count == 13 else { return false }
+        return query.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+    }
+
+    private func unixTimestampResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        guard let payload = Self.isBareTimestamp(query)
+            ? query
+            : SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.timestampPrefixes),
               payload.isEmpty == false else { return [] }
         return DeveloperToolsEngine.timestampConversions(for: payload).enumerated().map { index, conversion in
             makeResult(
@@ -209,11 +238,12 @@ final class DeveloperToolsProvider: CommandProvider {
         }
     }
 
-    private func bitwiseResults(query: String) -> [CommandResult] {
+    private func bitwiseResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
         let candidate: String?
-        if let payload = SearchScoring.payload(in: query, prefixes: ["bit", "bits", "bitwise"]), payload.isEmpty == false {
+        if let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.bitwisePrefixes),
+           payload.isEmpty == false {
             candidate = payload
-        } else if DeveloperToolsEngine.looksLikeBitwiseExpression(query) {
+        } else if Self.couldBeBitwise(query), DeveloperToolsEngine.looksLikeBitwiseExpression(query) {
             candidate = query
         } else {
             candidate = nil
@@ -268,17 +298,31 @@ final class DeveloperToolsProvider: CommandProvider {
         )
     }
 
-    private func baseConversionResults(query: String) -> [CommandResult] {
+    private static func couldBeBitwise(_ query: String) -> Bool {
+        for byte in query.utf8 {
+            switch byte {
+            case 32, 38, 60, 62, 94, 124: // ' ', '&', '<', '>', '^', '|'
+                return true
+            default:
+                break
+            }
+        }
+        return false
+    }
+
+    private func baseConversionResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
         let candidate: String?
-        if let payload = SearchScoring.payload(in: query, prefixes: ["base", "radix", "convert base", "base convert"]), payload.isEmpty == false {
+        if let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.basePrefixes),
+           payload.isEmpty == false {
             candidate = payload
-        } else if DeveloperToolsEngine.looksLikeRadixValue(query) {
+        } else if query.utf8.first == 48, DeveloperToolsEngine.looksLikeRadixValue(query) {
             candidate = query
         } else {
             candidate = nil
         }
-        guard let conversion = candidate.flatMap(DeveloperToolsEngine.baseConversion) ?? DeveloperToolsEngine.namedBaseConversion(from: query)
-        else { return [] }
+        let conversion = candidate.flatMap(DeveloperToolsEngine.baseConversion)
+            ?? (query.split(separator: " ").count == 3 ? DeveloperToolsEngine.namedBaseConversion(from: query) : nil)
+        guard let conversion else { return [] }
         return conversion.map { item in
             makeResult(
                 id: "dev.base.\(item.label).\(item.value.hashValue)",
@@ -291,38 +335,48 @@ final class DeveloperToolsProvider: CommandProvider {
         }
     }
 
-    private func hashResults(query: String) -> [CommandResult] {
-        DeveloperToolsEngine.hashAlgorithms.compactMap { algorithm in
-            guard let payload = SearchScoring.payload(in: query, prefixes: [algorithm.prefix]), payload.isEmpty == false else { return nil }
-            let digest = algorithm.digest(Data(payload.utf8))
-            return makeResult(id: "dev.hash.\(algorithm.prefix).\(digest)", title: digest, subtitle: algorithm.label, icon: "number.square",
-                fallback: "#", primary: CopyToClipboardAction(digest))
+    private func hashResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        var results: [CommandResult] = []
+        for entry in Self.hashAlgorithmsWithPrefixes {
+            guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: entry.prefixes),
+                  payload.isEmpty == false else { continue }
+            let digest = entry.algorithm.digest(Data(payload.utf8))
+            results.append(makeResult(id: "dev.hash.\(entry.algorithm.prefix).\(digest)", title: digest, subtitle: entry.algorithm.label,
+                icon: "number.square", fallback: "#", primary: CopyToClipboardAction(digest)))
         }
+        return results
     }
 
-    private func urlCodingResults(query: String) -> [CommandResult] {
-        let codings: [(prefixes: [String], label: String, transform: (String) -> String?)] = [
-            (["url encode", "urlencode", "encode url"], "URL encoded", DeveloperToolsEngine.urlEncode),
-            (["url decode", "urldecode", "decode url"], "URL decoded", { $0.removingPercentEncoding })
-        ]
-        return codings.compactMap { coding in
-            guard let payload = SearchScoring.payload(in: query, prefixes: coding.prefixes), payload.isEmpty == false,
-                  let output = coding.transform(payload) else { return nil }
-            return makeResult(id: "dev.url.\(coding.label).\(output.hashValue)", title: output, subtitle: coding.label, icon: "link", fallback: "%",
+    private func urlCodingResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        var results: [CommandResult] = []
+        if let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.urlEncodePrefixes),
+           payload.isEmpty == false,
+           let output = DeveloperToolsEngine.urlEncode(payload) {
+            results.append(makeResult(id: "dev.url.URL encoded.\(output.hashValue)", title: output, subtitle: "URL encoded", icon: "link", fallback: "%",
                 primary: CopyToClipboardAction(output),
-                secondary: [CommandAction(id: "dev.url.\(coding.label).paste", title: "Paste", behavior: PasteTextAction(output))])
+                secondary: [CommandAction(id: "dev.url.URL encoded.paste", title: "Paste", behavior: PasteTextAction(output))]))
         }
+        if let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.urlDecodePrefixes),
+           payload.isEmpty == false,
+           let output = payload.removingPercentEncoding {
+            results.append(makeResult(id: "dev.url.URL decoded.\(output.hashValue)", title: output, subtitle: "URL decoded", icon: "link", fallback: "%",
+                primary: CopyToClipboardAction(output),
+                secondary: [CommandAction(id: "dev.url.URL decoded.paste", title: "Paste", behavior: PasteTextAction(output))]))
+        }
+        return results
     }
 
     private func colorResults(query: String) -> [CommandResult] {
-        DeveloperToolsEngine.colorConversions(for: query).map { item in
+        guard let first = query.utf8.first, first == 35 || first == 114 || first == 82 else { return [] } // '#', 'r', 'R'
+        return DeveloperToolsEngine.colorConversions(for: query).map { item in
             makeResult(id: "dev.color.\(item.label).\(item.value)", title: item.value, subtitle: item.label, icon: "paintpalette", fallback: "C",
                 primary: CopyToClipboardAction(item.value))
         }
     }
 
-    private func wordCountResults(query: String) -> [CommandResult] {
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["word count", "count words", "wc"]), payload.isEmpty == false else { return [] }
+    private func wordCountResults(query: String, prepared: SearchScoring.PreparedQuery) -> [CommandResult] {
+        guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.wordCountPrefixes),
+              payload.isEmpty == false else { return [] }
         let stats = DeveloperToolsEngine.wordCount(payload)
         let title = "\(stats.words) words"
         let subtitle = "\(stats.characters) chars · \(stats.lines) lines · \(stats.paragraphs) paragraphs"
@@ -343,12 +397,12 @@ final class DeveloperToolsProvider: CommandProvider {
         ]
     }
 
-    private func loremResults(query: String, sensitivity: SearchSensitivity) -> [CommandResult] {
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["lorem", "ipsum"]),
+    private func loremResults(query: String, prepared: SearchScoring.PreparedQuery, sensitivity: SearchSensitivity) -> [CommandResult] {
+        guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.loremPrefixes),
               payload.isEmpty == false
-                || SearchScoring.match(
-                    query: query, title: "Lorem Ipsum", subtitle: nil, keywords: [],
-                    aliases: ["lorem", "ipsum"], sensitivity: sensitivity
+                || SearchScoring.matchPrepared(
+                    query: prepared, normalizedTitle: "lorem ipsum", normalizedSubtitle: nil, normalizedKeywords: [],
+                    normalizedAliases: Self.loremPrefixes, sensitivity: sensitivity
                 ) != nil
         else { return [] }
         let count = min(max(Int(payload.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 24, 1), 200)
@@ -367,17 +421,17 @@ final class DeveloperToolsProvider: CommandProvider {
         ]
     }
 
-    private func randomDataResults(query: String, sensitivity: SearchSensitivity) -> [CommandResult] {
-        guard let payload = SearchScoring.payload(in: query, prefixes: ["random", "faker"]),
+    private func randomDataResults(query: String, prepared: SearchScoring.PreparedQuery, sensitivity: SearchSensitivity) -> [CommandResult] {
+        guard let payload = SearchScoring.payload(in: query, preparedQuery: prepared, normalizedPrefixes: Self.randomPrefixes),
               payload.isEmpty == false
-                || SearchScoring.match(
-                    query: query, title: "Random Data", subtitle: nil, keywords: [],
-                    aliases: ["random", "faker"], sensitivity: sensitivity
+                || SearchScoring.matchPrepared(
+                    query: prepared, normalizedTitle: "random data", normalizedSubtitle: nil, normalizedKeywords: [],
+                    normalizedAliases: Self.randomPrefixes, sensitivity: sensitivity
                 ) != nil
         else { return [] }
         let kind = payload.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let items = DeveloperToolsEngine.randomItems(matching: kind)
-        return items.enumerated().map { index, item in
+        return items.map { item in
             makeResult(
                 id: "dev.random.\(item.label).\(item.value.hashValue)",
                 title: item.value,
@@ -398,6 +452,7 @@ final class DeveloperToolsProvider: CommandProvider {
         fallback: String,
         searchAliases: [String] = [],
         searchKeywords: [String] = [],
+        route: SearchRoute? = .developerTool,
         primary: any ResultAction,
         secondary: [CommandAction] = [],
         isValue: Bool = true
@@ -409,56 +464,88 @@ final class DeveloperToolsProvider: CommandProvider {
             icon: CommandIcon(fallback: fallback, systemName: icon),
             searchAliases: searchAliases,
             searchKeywords: searchKeywords,
+            route: route,
             payload: isValue ? .value(label: subtitle) : .command,
             primaryAction: CommandAction(id: id + ".primary", title: "Copy", behavior: primary),
             secondaryActions: secondary
         )
     }
 
-    private var staticCommands: [StaticCommand] { [
+    private static let staticCommands: [StaticCommand] = [
         StaticCommand(id: "dev.uuid", title: "Generate UUID", subtitle: "Copy a new UUID", aliases: ["uuid", "guid", "identifier"], icon: "number",
-            fallback: "ID",  action: CopyToClipboardAction(UUID().uuidString)),
+            fallback: "ID", makeAction: { CopyToClipboardAction(UUID().uuidString) }),
         StaticCommand(
             id: "dev.base64", title: "Base64 Encode or Decode", subtitle: "Transform text to or from base64",
             aliases: ["base64", "b64", "encode", "decode"], icon: "lock.doc", fallback: "64",
-            action: OpenDeveloperToolsAction(tool: "base64")
+            makeAction: { OpenDeveloperToolsAction(tool: "base64") }
         ),
         StaticCommand(
             id: "dev.json", title: "Format JSON", subtitle: "Pretty-print JSON into readable output",
             aliases: ["json", "pretty json", "format json"], icon: "curlybraces.square", fallback: "JS",
-            action: OpenDeveloperToolsAction(tool: "json")
+            makeAction: { OpenDeveloperToolsAction(tool: "json") }
         ),
         StaticCommand(
             id: "dev.case", title: "Change Case", subtitle: "Convert text to camel, snake, kebab, and more",
             aliases: ["case", "change case", "convert case"], icon: "character.cursor.ibeam", fallback: "Aa",
-            action: OpenDeveloperToolsAction(tool: "case")
+            makeAction: { OpenDeveloperToolsAction(tool: "case") }
         ),
         StaticCommand(id: "dev.timestamp", title: "Unix Timestamp", subtitle: "Convert timestamps and ISO dates", aliases: ["unix", "timestamp",
-            "epoch"], icon: "clock", fallback: "TS",  action: OpenDeveloperToolsAction(tool: "timestamp")),
+            "epoch"], icon: "clock", fallback: "TS", makeAction: { OpenDeveloperToolsAction(tool: "timestamp") }),
         StaticCommand(
             id: "dev.wordcount", title: "Word Count", subtitle: "Count words, characters, lines, and paragraphs",
             aliases: ["word count", "count words", "wc"], icon: "textformat.abc", fallback: "WC",
-            action: OpenDeveloperToolsAction(tool: "wordCount")
+            makeAction: { OpenDeveloperToolsAction(tool: "wordCount") }
         ),
         StaticCommand(
             id: "dev.lorem", title: "Lorem Ipsum", subtitle: "Generate placeholder copy",
             aliases: ["lorem", "ipsum", "placeholder text"], icon: "text.alignleft", fallback: "LO",
-            action: CopyToClipboardAction(DeveloperToolsEngine.lorem(words: 24))
+            makeAction: { CopyToClipboardAction(DeveloperToolsEngine.lorem(words: 24)) }
         ),
         StaticCommand(
             id: "dev.random", title: "Random Data", subtitle: "Generate emails, hex colors, numbers, and slugs",
             aliases: ["random", "faker", "fake data"], icon: "dice", fallback: "RD",
-            action: CopyToClipboardAction(DeveloperToolsEngine.randomHexColor())
+            makeAction: { CopyToClipboardAction(DeveloperToolsEngine.randomHexColor()) }
         )
-    ] }
+    ]
 }
 
-private struct StaticCommand {
+private struct StaticCommand: Sendable {
     let id: String
     let title: String
     let subtitle: String
     let aliases: [String]
+    let normalizedTitle: String
+    let normalizedSubtitle: String
+    let normalizedAliases: [String]
+    let searchableMask: UInt64
     let icon: String
     let fallback: String
-    let action: any ResultAction
+    let makeAction: @Sendable () -> any ResultAction
+
+    init(
+        id: String,
+        title: String,
+        subtitle: String,
+        aliases: [String],
+        icon: String,
+        fallback: String,
+        makeAction: @escaping @Sendable () -> any ResultAction
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.aliases = aliases
+        let normTitle = SearchScoring.normalize(title)
+        let normSubtitle = SearchScoring.normalize(subtitle)
+        let normAliases = aliases.map(SearchScoring.normalize)
+        self.normalizedTitle = normTitle
+        self.normalizedSubtitle = normSubtitle
+        self.normalizedAliases = normAliases
+        var mask = SearchScoring.characterMask(normTitle) | SearchScoring.characterMask(normSubtitle)
+        for alias in normAliases { mask |= SearchScoring.characterMask(alias) }
+        self.searchableMask = mask
+        self.icon = icon
+        self.fallback = fallback
+        self.makeAction = makeAction
+    }
 }

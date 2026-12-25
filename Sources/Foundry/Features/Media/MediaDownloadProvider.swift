@@ -67,7 +67,9 @@ final class MediaDownloadProvider: CommandProvider {
     }
 
     static func mediaURLsWithStats(in value: String) -> (urls: [URL], duplicates: Int) {
+        guard value.utf8.contains(UInt8(ascii: ".")) else { return ([], 0) }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty == false else { return ([], 0) }
         let detector = linkDetector
         let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
         var seen = Set<String>()

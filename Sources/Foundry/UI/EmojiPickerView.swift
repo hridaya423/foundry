@@ -9,20 +9,23 @@ struct EmojiPickerView: View {
     private var columns: [GridItem] { Array(repeating: GridItem(.fixed(44), spacing: Self.gap), count: state.columns) }
 
     var body: some View {
-        if state.resultCells.isEmpty {
+        let results = state.resultCells
+        if results.isEmpty {
             FoundryEmptyState(
                 symbol: "face.smiling",
                 title: "No emoji for “\(state.query)”",
                 message: "Try a feeling or an object, like “happy” or “pizza”."
             )
         } else {
+            let recents = state.recentCells
+            let selectedID = state.selectedID
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if state.recentCells.isEmpty == false {
-                            emojiSection(title: state.hasRecents ? "Recent" : "Suggested", cells: state.recentCells)
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if recents.isEmpty == false {
+                            emojiSection(title: state.hasRecents ? "Recent" : "Suggested", cells: recents, selectedID: selectedID)
                         }
-                        emojiSection(title: state.hasQuery ? "Results" : "All", cells: state.resultCells)
+                        emojiSection(title: state.hasQuery ? "Results" : "All", cells: results, selectedID: selectedID)
                     }
                     .padding(.horizontal, 20)
                     .padding(.vertical, 16)
@@ -36,31 +39,39 @@ struct EmojiPickerView: View {
         }
     }
 
-    private func emojiSection(title: String, cells: [EmojiPickerState.Cell]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            FoundrySectionHeader(title: title)
+    @ViewBuilder
+    private func emojiSection(title: String, cells: [EmojiPickerState.Cell], selectedID: String?) -> some View {
+        Section {
             LazyVGrid(columns: columns, alignment: .leading, spacing: Self.gap) {
                 ForEach(cells) { cell in
                     Button {
                         state.select(id: cell.id)
                         copyAndDismiss()
                     } label: {
-                        EmojiCell(value: state.toneAppliedValue(cell.item), name: cell.item.name, isSelected: state.selectedID == cell.id)
+                        EmojiCell(value: state.toneAppliedValue(cell.item), name: cell.item.name, isSelected: selectedID == cell.id)
+                            .equatable()
                     }
                     .buttonStyle(.plain)
                     .id(cell.id)
                 }
             }
+        } header: {
+            FoundrySectionHeader(title: title)
+                .padding(.bottom, 12)
         }
     }
 }
 
-private struct EmojiCell: View {
+private struct EmojiCell: View, Equatable {
     let value: String
     let name: String
     let isSelected: Bool
 
     @State private var isHovering = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.value == rhs.value && lhs.name == rhs.name && lhs.isSelected == rhs.isSelected
+    }
 
     var body: some View {
         Text(value)

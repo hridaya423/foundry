@@ -222,7 +222,9 @@ final class AIProviderTests: XCTestCase {
             "event: content_block_delta",
             #"data: {"index":0,"delta":{"partial_json":"{\"query\":\"Swift\"}"}}"#,
             "event: content_block_delta",
-            #"data: {"index":1,"delta":{"partial_json":"{}"}}"#
+            #"data: {"index":1,"delta":{"partial_json":"{}"}}"#,
+            "event: message_stop",
+            #"data: {"type":"message_stop"}"#
         ]))
         guard case let .toolCalls(decoded, _) = calls else { return XCTFail("Expected tool calls, got \(calls)") }
         XCTAssertEqual(decoded, [
@@ -243,7 +245,7 @@ final class AIProviderTests: XCTestCase {
     func testGeminiStreamKeepsEveryFunctionCallAndSurfacesErrors() async throws {
         let calls = try await GeminiTransport.decodeStream(lines: Self.lines([
             "",
-            #"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"web_search","args":{"query":"Swift"}}},"#
+            #"data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"web_search","args":{"query":"Swift"}}},"#
                 + #"{"functionCall":{"name":"system_context","args":{}}}]}}]}"#
         ]))
         guard case let .toolCalls(decoded, _) = calls else { return XCTFail("Expected tool calls, got \(calls)") }

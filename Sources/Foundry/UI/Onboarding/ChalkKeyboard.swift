@@ -169,14 +169,22 @@ struct ChalkKeyboard: View {
 
     static let unit: CGFloat = 50.5
     static let gap: CGFloat = 6
+    private static let shadowBleed: CGFloat = 24
 
     var body: some View {
         VStack(alignment: .leading, spacing: Self.gap) {
             ForEach(BoardKey.macBook.indices, id: \.self) { row in
                 HStack(spacing: Self.gap) {
                     ForEach(BoardKey.macBook[row]) { key in
-                        VStack(spacing: 2) {
-                            ForEach([key] + key.below) { cap($0) }
+                        Group {
+                            if key.below.isEmpty {
+                                cap(key)
+                            } else {
+                                VStack(spacing: 2) {
+                                    cap(key)
+                                    ForEach(key.below) { cap($0) }
+                                }
+                            }
                         }
                         .frame(width: key.width * Self.unit - Self.gap, height: Self.unit - Self.gap, alignment: .bottom)
                         .zIndex(key.isLit(modifiers: modifiers, keyCode: keyCode) ? 1 : 0)
@@ -185,6 +193,9 @@ struct ChalkKeyboard: View {
                 .zIndex(row == BoardKey.macBook.count - 1 ? 1 : 0)
             }
         }
+        .padding(Self.shadowBleed)
+        .drawingGroup()
+        .padding(-Self.shadowBleed)
         .accessibilityHidden(true)
     }
 
@@ -212,7 +223,7 @@ private struct BoardKeyView: View {
                                                          startPoint: .top, endPoint: .bottom))
                           : AnyShapeStyle(Brand.keyIdleBase))
                 .offset(y: travel)
-                .shadow(color: lit ? Brand.keyShadow : .clear, radius: pressed ? 3 : 12, y: pressed ? 2 : 9)
+                .shadow(color: lit ? Brand.keyShadow : .clear, radius: lit ? (pressed ? 3 : 12) : 0, y: lit ? (pressed ? 2 : 9) : 0)
             face
                 .offset(y: pressed && !reduceMotion ? travel : 0)
                 .brightness(pressed && reduceMotion ? 0.12 : 0)

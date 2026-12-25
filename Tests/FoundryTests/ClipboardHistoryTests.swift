@@ -78,8 +78,113 @@ final class ClipboardHistoryTests: XCTestCase {
 
         guard case let .image(resolved) = state.resolvedPayload(for: tail.id) else { return XCTFail("expected image") }
         XCTAssertEqual(resolved, Data(repeating: 25, count: 32))
-        guard case let .image(cached) = state.items[25].payload else { return XCTFail("expected image") }
-        XCTAssertFalse(cached.isEmpty, "hydration caches back into items")
+        guard case let .image(stillLazy) = state.items[25].payload else { return XCTFail("expected image") }
+        XCTAssertTrue(stillLazy.isEmpty, "disk-backed items stay lazily unloaded in items")
+    }
+
+    @MainActor
+    func testBoundedImageCacheEvictsAndResetsOnClose() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("clip-cache-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ClipboardHistoryStore(directory: root.appendingPathComponent("data"), legacyURL: root.appendingPathComponent("legacy.json"))
+        let images = (0..<20).map { ClipboardHistoryItem(payload: .image(Data(repeating: UInt8($0 + 1), count: 64 * 1024))) }
+        try store.save(images)
+
+        let state = ClipboardHistoryState(pasteboard: TestPasteboardClient(), persistence: store)
+        for item in state.items {
+            state.select(id: item.id)
+            guard case let .image(hydrated) = state.selectedItem?.payload else { return XCTFail("expected hydrated image") }
+            XCTAssertEqual(hydrated.count, 64 * 1024)
+        }
+        for item in state.items {
+            guard case let .image(stored) = item.payload else { return XCTFail("expected image") }
+            XCTAssertTrue(stored.isEmpty, "arrowing through images must not permanently bloat items")
+            XCTAssertEqual(item.memoryCost, 64 * 1024)
+        }
+        state.reset()
+        guard case let .image(rehydrated) = state.resolvedPayload(for: state.items[0].id) else { return XCTFail("expected image") }
+        XCTAssertEqual(rehydrated.count, 64 * 1024)
+    }
+
+    func testTitleIsLinkAndSecretDetectionEdgeCases() {
+        XCTAssertEqual(ClipboardHistoryItem(payload: .text("")).title, "Text")
+        XCTAssertEqual(ClipboardHistoryItem(payload: .text("   \t\nsecond")).title, "Text")
+        XCTAssertEqual(ClipboardHistoryItem(payload: .text("  hello  \r\nworld")).title, "  hello  ")
+        XCTAssertEqual(ClipboardHistoryItem(payload: .text("first\u{2028}second")).title, "first")
+        let hugeMultiLine = "header line\n" + String(repeating: "0123456789abcdef\n", count: 65_000)
+        XCTAssertEqual(ClipboardHistoryItem(payload: .text(hugeMultiLine)).title, "header line")
+        let hugeSingleLine = String(repeating: "a", count: 5_000)
+        XCTAssertEqual(ClipboardHistoryItem(payload: .text(hugeSingleLine)).title.utf8.count, 1024)
+
+        XCTAssertTrue(ClipboardHistoryItem.isLink("https://example.com/path?q=1"))
+        XCTAssertTrue(ClipboardHistoryItem.isLink("  HTTP://EXAMPLE.COM/test \n"))
+        XCTAssertFalse(ClipboardHistoryItem.isLink("http://"))
+        XCTAssertFalse(ClipboardHistoryItem.isLink("https://example.com/a b"))
+        XCTAssertFalse(ClipboardHistoryItem.isLink("ftp://example.com/file"))
+        XCTAssertFalse(ClipboardHistoryItem.isLink("plain text"))
+
+        let secrets = [
+            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345",
+            "  ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+            "github_pat_abcdefghijklmnopqrstuvwxyz0123456789",
+            "xoxb-1234567890-abcdefghij",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+            "glpat-abcdefghijklmnopqrstuvwxyz",
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w"
+        ]
+        for secret in secrets {
+            XCTAssertTrue(ClipboardHistoryPolicy.looksLikeSecret(secret), "expected secret: \(secret)")
+        }
+        XCTAssertFalse(ClipboardHistoryPolicy.looksLikeSecret("sk-short"))
+        XCTAssertFalse(ClipboardHistoryPolicy.looksLikeSecret("sk-ant-api03-has space inside 0123456789"))
+        XCTAssertFalse(ClipboardHistoryPolicy.looksLikeSecret(String(repeating: "a", count: 2 * 1024 * 1024)))
+    }
+
+    @MainActor
+    func testKindCountsAndVisibleItemsFilterParity() {
+        let pasteboard = TestPasteboardClient()
+        let state = ClipboardHistoryState(pasteboard: pasteboard, persistence: nil)
+        let payloads: [(ClipboardPayload, String)] = [
+            (.text("Café au lait"), "com.apple.Notes"),
+            (.text("Hello World\nSecond line"), "com.apple.Terminal"),
+            (.text("https://foundry.app/docs"), "com.apple.Safari"),
+            (.image(Data([1, 2, 3, 4])), "com.apple.Preview"),
+            (.files([URL(fileURLWithPath: "/tmp/QuarterlyReport.pdf")]), "com.apple.finder")
+        ]
+        for (payload, source) in payloads {
+            pasteboard.snapshotValue = PasteboardSnapshot(types: [.string], payload: payload, sourceBundleIdentifier: source)
+            pasteboard.changeCountValue += 1
+            state.captureIfChanged()
+        }
+        XCTAssertEqual(state.kindCounts[.all], 5)
+        XCTAssertEqual(state.kindCounts[.text], 2)
+        XCTAssertEqual(state.kindCounts[.links], 1)
+        XCTAssertEqual(state.kindCounts[.images], 1)
+        XCTAssertEqual(state.kindCounts[.files], 1)
+
+        state.query = "café"
+        XCTAssertEqual(state.visibleItems.map(\.title), ["Café au lait"])
+        state.query = "SECOND"
+        XCTAssertEqual(state.visibleItems.map(\.title), ["Hello World"])
+        state.query = "quarterly"
+        XCTAssertEqual(state.visibleItems.map(\.title), ["QuarterlyReport.pdf"])
+        state.query = "preview"
+        XCTAssertEqual(state.visibleItems.map(\.kindLabel), ["Image"])
+        state.query = "w"
+        XCTAssertEqual(state.visibleItems.map(\.title), ["Image", "Hello World"])
+        state.query = "z"
+        XCTAssertTrue(state.visibleItems.isEmpty)
+        state.query = ""
+
+        state.select(id: state.items.last!.id)
+        state.removeSelected()
+        XCTAssertEqual(state.kindCounts[.all], 4)
+        XCTAssertEqual(state.kindCounts[.text], 1)
+
+        state.clear()
+        XCTAssertEqual(state.kindCounts[.all], 0)
+        XCTAssertEqual(state.kindCounts[.links], 0)
     }
 
     func testPersistedClipboardAgeIsNotAlwaysNow() {

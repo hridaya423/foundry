@@ -166,7 +166,7 @@ struct FileConversionView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 HStack(spacing: 5) {
-                    if let size = Self.fileSize(of: url) {
+                    if let size = state.formattedFileSize(for: url) {
                         Text(size)
                         Text("·")
                     }
@@ -194,7 +194,7 @@ struct FileConversionView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 4)
-            if let size = Self.fileSize(of: url) {
+            if let size = state.formattedFileSize(for: url) {
                 Text(size)
                     .font(FoundryTheme.caption)
                     .foregroundStyle(FoundryTheme.textQuaternary)
@@ -337,10 +337,11 @@ struct FileConversionView: View {
                 .background(fieldBackground)
             }
 
+            let sections = filteredTargetSections
             Menu {
-                ForEach(filteredTargetCategories, id: \.self) { category in
-                    Section(category.rawValue) {
-                        ForEach(filteredTargets[category] ?? []) { target in
+                ForEach(sections, id: \.category) { section in
+                    Section(section.category.rawValue) {
+                        ForEach(section.targets) { target in
                             Button { state.selectedTargetID = target.id } label: {
                                 HStack {
                                     Text(target.title)
