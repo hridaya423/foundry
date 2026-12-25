@@ -64,6 +64,11 @@ final class SystemCommandProviderTests: XCTestCase {
         XCTAssertEqual(bluetoothResults.first?.id, "system.settings.bluetooth")
     }
 
+    func testAliasFollowedByUnrelatedTextStillFindsItsCommand() async {
+        let results = await SystemCommandProvider().results(matching: "mute xyzqwk")
+        XCTAssertTrue(results.contains { $0.searchAliases.contains("mute") })
+    }
+
     func testEmptyQueryShowsNoSettingsPanes() async {
         let results = await SystemCommandProvider().results(matching: "")
         XCTAssertFalse(results.contains { CommandSettingsCatalog.isSystemSettingsPane($0.id) })

@@ -15,25 +15,13 @@ final class BuiltInCommandProvider: CommandProvider {
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
         let prepared = SearchScoring.PreparedQuery(query: request.query)
         guard prepared.normalized.isEmpty == false else { return [] }
-        let hasCustomAliases = request.customAliases.isEmpty == false
         return commands.compactMap { command in
             guard Task.isCancelled == false else { return nil }
-            let aliases = hasCustomAliases ? (request.customAliases[command.id] ?? []) : []
-            if aliases.isEmpty {
-                guard SearchScoring.probableMatch(query: prepared, searchableMask: command.searchableMask, sensitivity: request.sensitivity),
-                      SearchScoring.matchPrepared(
-                          query: prepared,
-                          normalizedTitle: command.normalizedTitle,
-                          normalizedSubtitle: command.normalizedSubtitle,
-                          normalizedKeywords: [],
-                          normalizedAliases: command.normalizedAliases,
-                          sensitivity: request.sensitivity
-                      ) != nil else { return nil }
-                return command.searchResult
-            }
+            let aliases = request.customAliases[command.id] ?? []
             guard SearchScoring.matches(prepared, searchableMask: command.searchableMask, normalizedTitle: command.normalizedTitle,
                 normalizedSubtitle: command.normalizedSubtitle, normalizedAliases: command.normalizedAliases, customAliases: aliases,
                 sensitivity: request.sensitivity) else { return nil }
+            if aliases.isEmpty { return command.searchResult }
 
             return CommandResult(
                 id: command.id,

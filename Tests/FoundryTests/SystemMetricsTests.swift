@@ -35,15 +35,11 @@ final class SystemMetricsTests: XCTestCase {
         XCTAssertGreaterThan(critical.downloadsInterval, lowPower.downloadsInterval)
     }
 
-    func testDiskCapacityUsesStatfsAndHandlesInvalidPathGracefully() {
+    func testDiskCapacityIsPlausibleAndCachedBetweenSamples() {
         let root = SystemMetricsSampler.diskCapacity()
         XCTAssertGreaterThan(root.total, 0)
         XCTAssertGreaterThanOrEqual(root.free, 0)
         XCTAssertLessThanOrEqual(root.free, root.total)
-
-        let missing = SystemMetricsSampler.diskCapacity(path: "/nonexistent-foundry-volume-\(UUID().uuidString)")
-        XCTAssertEqual(missing.free, 0)
-        XCTAssertEqual(missing.total, 0)
 
         let sampler = SystemMetricsSampler()
         let first = sampler.sample(needs: .disk)

@@ -216,18 +216,13 @@ final class SystemMetricsSampler: Sendable {
         return (nil, false, false)
     }
 
-    static func diskCapacity(path: String = "/") -> (free: Int64, total: Int64) {
-        var stats = statfs()
-        if statfs(path, &stats) == 0 {
-            let blockSize = UInt64(stats.f_bsize)
-            let free = UInt64(stats.f_bavail).multipliedReportingOverflow(by: blockSize)
-            let total = UInt64(stats.f_blocks).multipliedReportingOverflow(by: blockSize)
-            let freeBytes = free.overflow ? Int64.max : Int64(clamping: free.partialValue)
-            let totalBytes = total.overflow ? Int64.max : Int64(clamping: total.partialValue)
-            return (freeBytes, totalBytes)
+    static func diskCapacity() -> (free: Int64, total: Int64) {
+        let url = URL(fileURLWithPath: "/")
+        if let values = url.fileResourceValues([.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]) {
+            return (values.volumeAvailableCapacityForImportantUsage ?? 0, Int64(values.volumeTotalCapacity ?? 0))
         }
         let attributes = BestEffort.attempt("read filesystem capacity") {
-            try FileManager.default.attributesOfFileSystem(forPath: path)
+            try FileManager.default.attributesOfFileSystem(forPath: "/")
         }
         if let free = attributes?[.systemFreeSize] as? NSNumber,
            let total = attributes?[.systemSize] as? NSNumber {

@@ -8,19 +8,6 @@ import os
 final class MacUtilitiesProvider: CommandProvider {
     let id = "foundry.mac-utilities"
 
-    private struct NormalizedPrefix: Sendable {
-        let exact: String
-        let withSpace: String
-        let scalarCount: Int
-
-        init(_ value: String) {
-            let normalized = SearchScoring.normalize(value)
-            self.exact = normalized
-            self.withSpace = normalized + " "
-            self.scalarCount = normalized.unicodeScalars.count
-        }
-    }
-
     private struct RunningAppEntry: Sendable {
         let pid: pid_t
         let name: String
@@ -28,17 +15,14 @@ final class MacUtilitiesProvider: CommandProvider {
         let bundleIdentifier: String?
         let bundlePath: String?
         let isRegular: Bool
-        let isProhibited: Bool
     }
 
-    private static let searchLocale = Locale(identifier: "en_US_POSIX")
-    private static let alphanumerics = CharacterSet.alphanumerics
-    private static let killPrefixes = ["kill", "terminate", "kill process", "stop process"].map(NormalizedPrefix.init)
-    private static let forceQuitPrefixes = ["force quit", "force close", "kill"].map(NormalizedPrefix.init)
-    private static let quitPrefixes = ["quit application", "quit app", "close app", "quit"].map(NormalizedPrefix.init)
-    private static let runningPrefixes = ["running", "running apps", "open apps"].map(NormalizedPrefix.init)
-    private static let volumePrefixes = ["set volume to", "set volume", "volume", "vol"].map(NormalizedPrefix.init)
-    private static let portPrefixes = ["port", "kill port", "stop port"].map(NormalizedPrefix.init)
+    private static let killPrefixes = ["kill", "terminate", "kill process", "stop process"].map(SearchScoring.normalize)
+    private static let forceQuitPrefixes = ["force quit", "force close", "kill"].map(SearchScoring.normalize)
+    private static let quitPrefixes = ["quit application", "quit app", "close app", "quit"].map(SearchScoring.normalize)
+    private static let runningPrefixes = ["running", "running apps", "open apps"].map(SearchScoring.normalize)
+    private static let volumePrefixes = ["set volume to", "set volume", "volume", "vol"].map(SearchScoring.normalize)
+    private static let portPrefixes = ["port", "kill port", "stop port"].map(SearchScoring.normalize)
     private static let addressQueries: Set<String> = [
         "ip", "my ip", "ip address", "my ip address", "local ip", "what is my ip", "what s my ip", "whats my ip"
     ]
@@ -127,21 +111,15 @@ final class MacUtilitiesProvider: CommandProvider {
     }
 
     private func killProcessResults(query: String, normalizedQuery: String) -> [CommandResult] {
-        guard let needle = Self.payload(in: query, normalizedQuery: normalizedQuery, prefixes: Self.killPrefixes),
+        guard let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: Self.killPrefixes),
               needle.isEmpty == false else { return [] }
         let normalizedNeedle = SearchScoring.normalize(needle)
         guard normalizedNeedle.isEmpty == false else { return [] }
-        let asciiNeedle = Self.asciiTokenBytes(normalizedNeedle)
-        let snapshot = processSnapshot()
-
-        var matchedRows: [ProcessInfoRow] = []
-        matchedRows.reserveCapacity(8)
-        for process in snapshot {
-            if Self.processMatches(process, normalizedNeedle: normalizedNeedle, asciiNeedle: asciiNeedle) {
-                matchedRows.append(process)
-                if matchedRows.count == 8 { break }
+        let matchedRows = processSnapshot().lazy
+            .filter { process in
+                [process.executableName, process.args, process.pid].contains { SearchScoring.normalize($0).contains(normalizedNeedle) }
             }
-        }
+            .prefix(8)
         return matchedRows.compactMap { process in
             guard let pid = Int32(process.pid), pid > 0 else { return nil }
             let name = process.executableName.isEmpty ? process.args : process.executableName
@@ -162,8 +140,8 @@ final class MacUtilitiesProvider: CommandProvider {
     }
 
     private static func quitRequest(in query: String, normalizedQuery: String) -> (needle: String, force: Bool)? {
-        if let needle = payload(in: query, normalizedQuery: normalizedQuery, prefixes: forceQuitPrefixes) { return (needle, true) }
-        if let needle = payload(in: query, normalizedQuery: normalizedQuery, prefixes: quitPrefixes) { return (needle, false) }
+        if let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: forceQuitPrefixes) { return (needle, true) }
+        if let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: quitPrefixes) { return (needle, false) }
         return nil
     }
 
@@ -183,7 +161,7 @@ final class MacUtilitiesProvider: CommandProvider {
         matched.reserveCapacity(8)
         for app in runningApps() {
             guard app.pid != ownPID,
-                  request.needle.isEmpty ? app.isRegular : !app.isProhibited,
+                  app.isRegular || request.needle.isEmpty == false,
                   Self.normalizedAppName(app.normalizedName, matchesNormalizedNeedle: normalizedNeedle) else { continue }
             matched.append(app)
             if matched.count == 8 { break }
@@ -210,7 +188,7 @@ final class MacUtilitiesProvider: CommandProvider {
     }
 
     private static func volumeLevel(in query: String, normalizedQuery: String) -> Int? {
-        guard let payload = payload(in: query, normalizedQuery: normalizedQuery, prefixes: volumePrefixes),
+        guard let payload = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: volumePrefixes),
               let level = Int(payload.trimmingCharacters(in: CharacterSet(charactersIn: " %"))), (0...100).contains(level) else { return nil }
         return level
     }
@@ -241,7 +219,7 @@ final class MacUtilitiesProvider: CommandProvider {
     }
 
     private func runningAppResults(query: String, normalizedQuery: String) -> [CommandResult] {
-        guard let needle = Self.payload(in: query, normalizedQuery: normalizedQuery, prefixes: Self.runningPrefixes) else { return [] }
+        guard let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: Self.runningPrefixes) else { return [] }
         let normalizedNeedle = SearchScoring.normalize(needle)
         var matched: [RunningAppEntry] = []
         matched.reserveCapacity(20)
@@ -283,7 +261,7 @@ final class MacUtilitiesProvider: CommandProvider {
     }
 
     private static func portNumber(in query: String, normalizedQuery: String) -> Int? {
-        guard let needle = payload(in: query, normalizedQuery: normalizedQuery, prefixes: portPrefixes),
+        guard let needle = SearchScoring.payload(in: query, normalizedQuery: normalizedQuery, normalizedPrefixes: portPrefixes),
               let candidate = needle.split(whereSeparator: { !$0.isNumber }).first,
               let port = Int(candidate), (1...65535).contains(port) else { return nil }
         return port
@@ -338,42 +316,12 @@ final class MacUtilitiesProvider: CommandProvider {
 
     /// "Audio" and "sound" mean output unless the query also names the input side.
     static func audioKind(query normalized: String, hasInput: Bool, hasOutput: Bool) -> AudioDeviceKind? {
-        let wantsInput = containsASCIIExact(normalized, Self.micBytes) || containsASCIIExact(normalized, Self.inputBytes)
-        let wantsOutput = containsASCIIExact(normalized, Self.speakerBytes) || containsASCIIExact(normalized, Self.outputBytes)
-            || (wantsInput == false && (containsASCIIExact(normalized, Self.audioBytes) || containsASCIIExact(normalized, Self.soundBytes)))
+        let wantsInput = ["microphone", "mic", "input"].contains { normalized.contains($0) }
+        let wantsOutput = ["speaker", "output"].contains { normalized.contains($0) }
+            || (wantsInput == false && ["audio", "sound"].contains { normalized.contains($0) })
         if wantsOutput && hasOutput { return .output }
         if wantsInput && hasInput { return .input }
         return nil
-    }
-
-    private static let micBytes: [UInt8] = Array("mic".utf8)
-    private static let inputBytes: [UInt8] = Array("input".utf8)
-    private static let speakerBytes: [UInt8] = Array("speaker".utf8)
-    private static let outputBytes: [UInt8] = Array("output".utf8)
-    private static let audioBytes: [UInt8] = Array("audio".utf8)
-    private static let soundBytes: [UInt8] = Array("sound".utf8)
-
-    private static func containsASCIIExact(_ haystack: String, _ needle: [UInt8]) -> Bool {
-        let needleCount = needle.count
-        guard needleCount > 0 else { return false }
-        let fast = haystack.utf8.withContiguousStorageIfAvailable { buf -> Bool in
-            let count = buf.count
-            guard count >= needleCount, let base = buf.baseAddress else { return false }
-            let first = needle[0]
-            let limit = count - needleCount
-            var i = 0
-            while i <= limit {
-                if base[i] == first {
-                    var j = 1
-                    while j < needleCount, base[i &+ j] == needle[j] { j &+= 1 }
-                    if j == needleCount { return true }
-                }
-                i &+= 1
-            }
-            return false
-        }
-        if let fast { return fast }
-        return haystack.contains(String(decoding: needle, as: UTF8.self))
     }
 
     private func processSnapshot() -> [ProcessInfoRow] {
@@ -412,8 +360,7 @@ final class MacUtilitiesProvider: CommandProvider {
                 normalizedName: SearchScoring.normalize(name),
                 bundleIdentifier: app.bundleIdentifier,
                 bundlePath: app.bundleURL?.path,
-                isRegular: policy == .regular,
-                isProhibited: false
+                isRegular: policy == .regular
             )
         }
         if runningAppsTTL > 0 {
@@ -421,148 +368,6 @@ final class MacUtilitiesProvider: CommandProvider {
             runningAppsCache.withLock { $0 = (entries, capturedAt) }
         }
         return entries
-    }
-
-    private static func payload(in query: String, normalizedQuery: String, prefixes: [NormalizedPrefix]) -> String? {
-        for prefix in prefixes {
-            if normalizedQuery == prefix.exact { return "" }
-            guard normalizedQuery.hasPrefix(prefix.withSpace) else { continue }
-            return extractPayload(from: query, prefixLength: prefix.scalarCount)
-        }
-        return nil
-    }
-
-    private static func extractPayload(from query: String, prefixLength: Int) -> String {
-        let source = query.utf8.allSatisfy { (1...127).contains($0) }
-            ? query
-            : query.folding(options: [.diacriticInsensitive], locale: searchLocale)
-        var emitted = 0
-        var needsSeparator = false
-        var payloadStart = source.endIndex
-        let scalars = source.unicodeScalars
-        for index in scalars.indices {
-            guard alphanumerics.contains(scalars[index]) else {
-                if emitted > 0 { needsSeparator = true }
-                continue
-            }
-            if emitted == prefixLength { payloadStart = index; break }
-            if needsSeparator { emitted += 1; needsSeparator = false }
-            emitted += 1
-        }
-        return String(source[payloadStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func asciiTokenBytes(_ normalized: String) -> [UInt8]? {
-        guard normalized.isEmpty == false else { return nil }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(normalized.utf8.count)
-        for byte in normalized.utf8 {
-            if (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) {
-                bytes.append(byte)
-            } else {
-                return nil
-            }
-        }
-        return bytes
-    }
-
-    private static func processMatches(
-        _ process: ProcessInfoRow,
-        normalizedNeedle: String,
-        asciiNeedle: [UInt8]?
-    ) -> Bool {
-        if let asciiNeedle {
-            if matchesField(process.pid[...], normalizedNeedle: normalizedNeedle, asciiNeedle: asciiNeedle) { return true }
-            if matchesField(process.args[...], normalizedNeedle: normalizedNeedle, asciiNeedle: asciiNeedle) { return true }
-            if let path = process.executablePath, process.args.hasPrefix(path) == false {
-                let nameSlice = lastPathComponentSlice(of: path[...])
-                if matchesField(nameSlice, normalizedNeedle: normalizedNeedle, asciiNeedle: asciiNeedle) { return true }
-            }
-            return false
-        }
-        if SearchScoring.normalize(process.pid).contains(normalizedNeedle) { return true }
-        if SearchScoring.normalize(process.args).contains(normalizedNeedle) { return true }
-        let nameSlice = executableNameSlice(of: process)
-        return SearchScoring.normalize(String(nameSlice)).contains(normalizedNeedle)
-    }
-
-    private static func matchesField(_ field: Substring, normalizedNeedle: String, asciiNeedle: [UInt8]) -> Bool {
-        if let asciiResult = containsASCIICaseInsensitive(field, needleUTF8: asciiNeedle) {
-            return asciiResult
-        }
-        return SearchScoring.normalize(String(field)).contains(normalizedNeedle)
-    }
-
-    private static func containsASCIICaseInsensitive(_ haystack: Substring, needleUTF8: [UInt8]) -> Bool? {
-        let needleCount = needleUTF8.count
-        guard needleCount > 0 else { return false }
-        let firstLower = needleUTF8[0]
-        let firstUpper: UInt8 = (firstLower >= 97 && firstLower <= 122) ? firstLower &- 32 : firstLower
-        return haystack.utf8.withContiguousStorageIfAvailable { buf -> Bool? in
-            let count = buf.count
-            guard let base = buf.baseAddress else { return false }
-            var hasNonASCII = false
-            var i = 0
-            while i < count {
-                let raw = base[i]
-                if raw == 0 || raw >= 128 {
-                    hasNonASCII = true
-                    i &+= 1
-                    continue
-                }
-                if (raw == firstLower || raw == firstUpper), i &+ needleCount <= count {
-                    var matched = true
-                    var j = 1
-                    while j < needleCount {
-                        let byte = base[i &+ j]
-                        if byte == 0 || byte >= 128 {
-                            hasNonASCII = true
-                            matched = false
-                            break
-                        }
-                        let lowered = (byte >= 65 && byte <= 90) ? byte &+ 32 : byte
-                        if lowered != needleUTF8[j] {
-                            matched = false
-                            break
-                        }
-                        j &+= 1
-                    }
-                    if matched { return true }
-                }
-                i &+= 1
-            }
-            return hasNonASCII ? nil : false
-        } ?? nil
-    }
-
-    private static func executableNameSlice(of process: ProcessInfoRow) -> Substring {
-        if let path = process.executablePath {
-            return lastPathComponentSlice(of: path[...])
-        }
-        guard let firstToken = process.args.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true).first else {
-            return ""[...]
-        }
-        return lastPathComponentSlice(of: firstToken)
-    }
-
-    private static func lastPathComponentSlice(of path: Substring) -> Substring {
-        let utf8 = path.utf8
-        var end = utf8.endIndex
-        while end > utf8.startIndex {
-            let prev = utf8.index(before: end)
-            if utf8[prev] != 47 { break }
-            end = prev
-        }
-        guard end > utf8.startIndex else { return path.isEmpty ? ""[...] : "/"[...] }
-        var scan = end
-        while scan > utf8.startIndex {
-            let prev = utf8.index(before: scan)
-            if utf8[prev] == 47 {
-                return path[scan..<end]
-            }
-            scan = prev
-        }
-        return path[utf8.startIndex..<end]
     }
 
     private func makeResult(id: String, title: String, subtitle: String, icon: String, fallback: String, route: SearchRoute? = nil,

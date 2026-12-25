@@ -39,8 +39,7 @@ final class WindowManagementProvider: CommandProvider {
 
     func search(_ request: CommandSearchRequest) async throws -> [CommandResult] {
         let layoutOverviewQuery = WindowLayoutQuery.isOverview(request.query)
-        let hasCustomAliases = request.customAliases.isEmpty == false
-        if layoutOverviewQuery, hasCustomAliases == false {
+        if layoutOverviewQuery, request.customAliases.isEmpty {
             guard Task.isCancelled == false else { return [] }
             return cachedOverviewResults
         }
@@ -50,23 +49,11 @@ final class WindowManagementProvider: CommandProvider {
         }
         return commands.compactMap { command in
             guard Task.isCancelled == false else { return nil }
-            let aliases = hasCustomAliases ? (request.customAliases[command.id] ?? []) : []
+            let aliases = request.customAliases[command.id] ?? []
             if layoutOverviewQuery == false {
-                if aliases.isEmpty {
-                    guard SearchScoring.probableMatch(query: prepared, searchableMask: command.searchableMask, sensitivity: request.sensitivity),
-                          SearchScoring.matchPrepared(
-                              query: prepared,
-                              normalizedTitle: command.normalizedTitle,
-                              normalizedSubtitle: command.normalizedSubtitle,
-                              normalizedKeywords: [],
-                              normalizedAliases: command.normalizedAliases,
-                              sensitivity: request.sensitivity
-                          ) != nil else { return nil }
-                } else {
-                    guard SearchScoring.matches(prepared, searchableMask: command.searchableMask, normalizedTitle: command.normalizedTitle,
-                        normalizedSubtitle: command.normalizedSubtitle, normalizedAliases: command.normalizedAliases, customAliases: aliases,
-                        sensitivity: request.sensitivity) else { return nil }
-                }
+                guard SearchScoring.matches(prepared, searchableMask: command.searchableMask, normalizedTitle: command.normalizedTitle,
+                    normalizedSubtitle: command.normalizedSubtitle, normalizedAliases: command.normalizedAliases, customAliases: aliases,
+                    sensitivity: request.sensitivity) else { return nil }
             }
             if aliases.isEmpty {
                 return command.searchResult
