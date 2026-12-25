@@ -34,6 +34,22 @@ async function settle(page) {
   await page.waitForTimeout(1200);
 }
 
+async function checkPalette(page, errors) {
+  await page.keyboard.press("Control+k");
+  const palette = page.getByRole("dialog", { name: "Foundry palette" });
+  const input = palette.getByRole("combobox");
+  for (const key of ["ArrowUp", "ArrowDown"]) {
+    await input.press(key);
+    const visible = await palette.getByRole("option", { selected: true }).evaluate((option) => {
+      const row = option.getBoundingClientRect();
+      const list = option.closest('[role="listbox"]').getBoundingClientRect();
+      return row.top > list.top - 1 && row.bottom < list.bottom + 1;
+    });
+    if (!visible) errors.push(`${key} left the selected palette result outside the list viewport`);
+  }
+  await input.press("Escape");
+}
+
 async function checkLauncher(page, errors) {
   const launcher = page.getByRole("region", { name: "Try Foundry" });
   const search = launcher.getByRole("combobox");
@@ -84,6 +100,7 @@ async function capture(base, out, config) {
       violations = result.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length, help: v.help }));
       writeFileSync(join(out, `axe-${name.replace(".png", ".json")}`), JSON.stringify(result.violations, null, 2));
     }
+    if (shot.path === "/faq") await checkPalette(page, errors);
     if (shot.path === "/" && shot.stop === 0) await checkLauncher(page, errors);
     report.push({ name, status: response?.status(), expectedStatus: shot.status, errors, violations, ...facts, expectsScene: shot.width >= 900 && shot.height > 740 });
     await context.close();

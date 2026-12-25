@@ -13,6 +13,7 @@ export function PaletteButton() {
 
 export default function Palette() {
   const dialog = useRef<HTMLDialogElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -31,6 +32,7 @@ export default function Palette() {
       setSelected(0);
       setCopied(false);
       element.showModal();
+      list.current!.scrollTop = 0;
       input.current?.focus();
     };
     const key = (event: globalThis.KeyboardEvent) => {
@@ -63,7 +65,10 @@ export default function Palette() {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
-      setSelected((active + step + results.length) % results.length);
+      if (!results.length) return;
+      const next = (active + step + results.length) % results.length;
+      setSelected(next);
+      list.current?.children[next]?.scrollIntoView({ block: "nearest" });
     } else if (event.key === "Enter") {
       event.preventDefault();
       run(results[active]);
@@ -91,7 +96,7 @@ export default function Palette() {
         autoComplete="off"
         spellCheck={false}
       />
-      <div className="palette-list" role="listbox" id={`${id}-list`} aria-label="Results">
+      <div ref={list} className="palette-list" role="listbox" id={`${id}-list`} aria-label="Results">
         {results.map((command, index) => (
           <div key={command.id} id={`${id}-${index}`} role="option" aria-selected={index === active} className="palette-row" onPointerMove={() => setSelected(index)} onClick={() => run(command)}>
             <span className="palette-name">{command.name}</span>
