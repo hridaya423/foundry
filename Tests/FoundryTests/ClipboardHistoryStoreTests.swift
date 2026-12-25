@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import Foundry
 
@@ -103,5 +104,98 @@ final class ClipboardHistoryStoreTests: XCTestCase {
         let permissions = { (url: URL) in (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue }
         XCTAssertEqual(try permissions(store.databaseURL), 0o600)
         XCTAssertEqual(try permissions(store.imagesURL), 0o700)
+    }
+
+    func testMigratesLegacySchemaWithoutByteCountAndAscendingPositions() throws {
+        let dir = root.appendingPathComponent("data")
+        let imagesDir = dir.appendingPathComponent("clipboard-images", isDirectory: true)
+        try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+        let dbURL = dir.appendingPathComponent("clipboard.sqlite")
+        let imgItem = ClipboardHistoryItem(payload: .image(image))
+        try image.write(to: imagesDir.appendingPathComponent(imgItem.signature))
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let createSQL = """
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY, created_at REAL NOT NULL, kind TEXT NOT NULL, text TEXT, files TEXT,
+                signature TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, source TEXT, position INTEGER NOT NULL
+            );
+            INSERT INTO items VALUES ('a', 100.0, 'text', 'newest-old', NULL, 'sig-a', 0, NULL, 0);
+            INSERT INTO items VALUES ('\(imgItem.id)', 90.0, 'image', NULL, NULL, '\(imgItem.signature)', 0, NULL, 1);
+            INSERT INTO items VALUES ('c', 80.0, 'text', 'oldest-old', NULL, 'sig-c', 0, NULL, 2);
+            """
+        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
+
+        let migrated = store()
+        var loaded = try migrated.load()
+        XCTAssertEqual(loaded.map(\.id), ["a", imgItem.id, "c"])
+        XCTAssertEqual(loaded[1].storedByteCount, image.count)
+
+        let brandNew = ClipboardHistoryItem(payload: .text("prepended"))
+        loaded.insert(brandNew, at: 0)
+        loaded.removeLast()
+        try migrated.save(loaded)
+
+        let reopened = try store().load()
+        XCTAssertEqual(reopened.map(\.id), [brandNew.id, "a", imgItem.id])
+        XCTAssertEqual(reopened[2].storedByteCount, image.count)
+    }
+
+    func testFastPathPrependMovePinDeleteReorderAndClear() throws {
+        let store = store()
+        let a = ClipboardHistoryItem(payload: .text("a"))
+        let b = ClipboardHistoryItem(payload: .text("b"))
+        let c = ClipboardHistoryItem(payload: .text("c"))
+        let d = ClipboardHistoryItem(payload: .text("d"))
+        try store.save([a, b, c])
+        XCTAssertEqual(try self.store().load().map(\.id), [a.id, b.id, c.id])
+
+        // Prepend 1 + prune tail
+        try store.save([d, a, b])
+        XCTAssertEqual(try self.store().load().map(\.id), [d.id, a.id, b.id])
+
+        // Move existing to front + toggle pin
+        var bPinned = b
+        bPinned.isPinned = true
+        try store.save([bPinned, d, a])
+        let afterMove = try self.store().load()
+        XCTAssertEqual(afterMove.map(\.id), [b.id, d.id, a.id])
+        XCTAssertTrue(afterMove[0].isPinned)
+
+        // Toggle pin in middle
+        var dPinned = d
+        dPinned.isPinned = true
+        try store.save([bPinned, dPinned, a])
+        let afterPin = try self.store().load()
+        XCTAssertEqual(afterPin.map(\.isPinned), [true, true, false])
+
+        // Delete middle + prepend batch
+        let e = ClipboardHistoryItem(payload: .text("e"))
+        let f = ClipboardHistoryItem(payload: .text("f"))
+        try store.save([f, e, bPinned, a])
+        XCTAssertEqual(try self.store().load().map(\.id), [f.id, e.id, b.id, a.id])
+
+        // Arbitrary reorder (fallback path)
+        try store.save([a, f, bPinned, e])
+        XCTAssertEqual(try self.store().load().map(\.id), [a.id, f.id, b.id, e.id])
+
+        // Clear all
+        try store.save([])
+        XCTAssertTrue(try self.store().load().isEmpty)
+    }
+
+    func testPersistsByteCountInDatabaseAndReadsImagesLockFree() throws {
+        let store = store()
+        let picture = ClipboardHistoryItem(payload: .image(image))
+        try store.save([picture])
+        XCTAssertEqual(try store.imageData(signature: picture.signature), image)
+
+        // Removing the backing file proves `load()` uses the persisted `byte_count` column.
+        try FileManager.default.removeItem(at: store.imagesURL.appendingPathComponent(picture.signature))
+        let reloaded = try self.store().load()
+        XCTAssertEqual(reloaded.count, 1)
+        XCTAssertEqual(reloaded[0].storedByteCount, image.count)
     }
 }
