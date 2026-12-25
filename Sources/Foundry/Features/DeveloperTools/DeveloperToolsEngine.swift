@@ -44,36 +44,103 @@ enum DeveloperToolsEngine {
         value.data(using: .utf8)?.base64EncodedString()
     }
 
+    struct JSONError: Error {
+        let detail: String
+    }
+
     static func base64Decode(_ value: String) -> String? {
-        var sanitized = value
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
+        var needsSanitize = false
+        var count = 0
+        for byte in value.utf8 {
+            if byte == 0x20 || byte == 0x2D || byte == 0x5F {
+                needsSanitize = true
+            } else if !((byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+                || (byte >= 0x30 && byte <= 0x39) || byte == 0x2B || byte == 0x2F || byte == 0x3D) {
+                return nil
+            }
+            count += 1
+        }
+        guard count > 0 else { return "" }
+        if needsSanitize == false && count % 4 == 0 {
+            guard let data = Data(base64Encoded: value) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        var sanitized = Data()
+        sanitized.reserveCapacity(count + 3)
+        for byte in value.utf8 {
+            switch byte {
+            case 0x20: continue
+            case 0x2D: sanitized.append(0x2B)
+            case 0x5F: sanitized.append(0x2F)
+            default: sanitized.append(byte)
+            }
+        }
         let remainder = sanitized.count % 4
-        if remainder > 0 { sanitized += String(repeating: "=", count: 4 - remainder) }
+        if remainder > 0 {
+            for _ in 0..<(4 - remainder) { sanitized.append(0x3D) }
+        }
         guard let data = Data(base64Encoded: sanitized) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
-    static func formatJSON(_ value: String) -> String? {
+    static func formatJSONResult(_ value: String) -> Result<String, JSONError> {
         let input = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = input.data(using: .utf8) else { return nil }
+        guard input.isEmpty == false else { return .failure(JSONError(detail: "")) }
+        let data = Data(input.utf8)
         let object: Any
         do {
-            object = try JSONSerialization.jsonObject(with: data)
-        } catch {
-            if let decoded = base64Decode(input), let decodedData = decoded.data(using: .utf8),
-                let nested = try? JSONSerialization.jsonObject(with: decodedData) {
+            let parsed = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+            if parsed is [Any] || parsed is [String: Any] {
+                object = parsed
+            } else if let decoded = base64Decode(input),
+                      let nested = try? JSONSerialization.jsonObject(with: Data(decoded.utf8)) {
                 object = nested
             } else {
-                return nil
+                return .failure(JSONError(detail: ""))
+            }
+        } catch {
+            let firstByte = input.utf8.first
+            let startsLikeJSONContainer = firstByte == 0x7B || firstByte == 0x5B
+            if startsLikeJSONContainer == false,
+               let decoded = base64Decode(input),
+               let nested = try? JSONSerialization.jsonObject(with: Data(decoded.utf8)) {
+                object = nested
+            } else {
+                return .failure(JSONError(detail: jsonErrorDetail(from: error) ?? ""))
             }
         }
-        guard let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) else { return nil }
-        return String(data: pretty, encoding: .utf8)
+        guard let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+              let output = String(data: pretty, encoding: .utf8) else {
+            return .failure(JSONError(detail: ""))
+        }
+        return .success(output)
+    }
+
+    static func jsonProblem(in input: String) -> String? {
+        do {
+            _ = try JSONSerialization.jsonObject(with: Data(input.utf8), options: [.fragmentsAllowed])
+            return nil
+        } catch {
+            return jsonErrorDetail(from: error)
+        }
+    }
+
+    private static func jsonErrorDetail(from error: Error) -> String? {
+        guard let detail = (error as NSError).userInfo[NSDebugDescriptionErrorKey] as? String, detail.isEmpty == false else { return nil }
+        return detail.prefix(1).lowercased() + detail.dropFirst().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
+    static func formatJSON(_ value: String) -> String? {
+        switch formatJSONResult(value) {
+        case let .success(output): return output
+        case .failure: return nil
+        }
     }
 
     static func caseVariants(for value: String) -> [CaseVariant] {
+        if let asciiVariants = asciiCaseVariants(for: value) {
+            return asciiVariants
+        }
         let words = splitWords(in: value)
         guard words.isEmpty == false else { return [] }
 
@@ -91,24 +158,169 @@ enum DeveloperToolsEngine {
         ]
     }
 
+    private static func asciiCaseVariants(for value: String) -> [CaseVariant]? {
+        var str = value
+        return str.withUTF8 { buf -> [CaseVariant]? in
+            var ranges: [(start: Int, end: Int)] = []
+            var wordStart = -1
+            var prevByte: UInt8 = 0
+            var totalBytes = 0
+
+            for i in 0..<buf.count {
+                let b = buf[i]
+                if b >= 0x80 { return nil }
+                let isUpper = b >= 0x41 && b <= 0x5A
+                let isLower = b >= 0x61 && b <= 0x7A
+                let isDigit = b >= 0x30 && b <= 0x39
+                if isUpper || isLower || isDigit {
+                    if wordStart == -1 {
+                        wordStart = i
+                    } else if isUpper && ((prevByte >= 0x61 && prevByte <= 0x7A) || (prevByte >= 0x30 && prevByte <= 0x39)) {
+                        ranges.append((wordStart, i))
+                        totalBytes += i - wordStart
+                        wordStart = i
+                    }
+                } else if wordStart != -1 {
+                    ranges.append((wordStart, i))
+                    totalBytes += i - wordStart
+                    wordStart = -1
+                }
+                prevByte = b
+            }
+            if wordStart != -1 {
+                ranges.append((wordStart, buf.count))
+                totalBytes += buf.count - wordStart
+            }
+            guard ranges.isEmpty == false else { return [] }
+
+            let sepTotal = totalBytes + ranges.count - 1
+            var camel: [UInt8] = []; camel.reserveCapacity(totalBytes)
+            var pascal: [UInt8] = []; pascal.reserveCapacity(totalBytes)
+            var snake: [UInt8] = []; snake.reserveCapacity(sepTotal)
+            var kebab: [UInt8] = []; kebab.reserveCapacity(sepTotal)
+            var constant: [UInt8] = []; constant.reserveCapacity(sepTotal)
+            var title: [UInt8] = []; title.reserveCapacity(sepTotal)
+            var dot: [UInt8] = []; dot.reserveCapacity(sepTotal)
+            var path: [UInt8] = []; path.reserveCapacity(sepTotal)
+
+            for (wordIndex, range) in ranges.enumerated() {
+                if wordIndex > 0 {
+                    snake.append(0x5F)
+                    kebab.append(0x2D)
+                    constant.append(0x5F)
+                    title.append(0x20)
+                    dot.append(0x2E)
+                    path.append(0x2F)
+                }
+                for j in range.start..<range.end {
+                    let raw = buf[j]
+                    let lower: UInt8 = (raw >= 0x41 && raw <= 0x5A) ? (raw | 0x20) : raw
+                    let upper: UInt8 = (raw >= 0x61 && raw <= 0x7A) ? (raw & ~0x20) : raw
+                    let isFirstChar = (j == range.start)
+                    let cap = isFirstChar ? upper : lower
+                    camel.append(wordIndex == 0 ? lower : cap)
+                    pascal.append(cap)
+                    snake.append(lower)
+                    kebab.append(lower)
+                    constant.append(upper)
+                    title.append(cap)
+                    dot.append(lower)
+                    path.append(lower)
+                }
+            }
+
+            return [
+                CaseVariant(style: "camelCase", value: String(decoding: camel, as: UTF8.self)),
+                CaseVariant(style: "PascalCase", value: String(decoding: pascal, as: UTF8.self)),
+                CaseVariant(style: "snake_case", value: String(decoding: snake, as: UTF8.self)),
+                CaseVariant(style: "kebab-case", value: String(decoding: kebab, as: UTF8.self)),
+                CaseVariant(style: "CONSTANT_CASE", value: String(decoding: constant, as: UTF8.self)),
+                CaseVariant(style: "Title Case", value: String(decoding: title, as: UTF8.self)),
+                CaseVariant(style: "dot.case", value: String(decoding: dot, as: UTF8.self)),
+                CaseVariant(style: "path/case", value: String(decoding: path, as: UTF8.self))
+            ]
+        }
+    }
+
     static func timestampConversions(for value: String) -> [TimestampConversion] {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased() == "now" {
-            return conversions(for: Date())
+        let utf8 = trimmed.utf8
+        guard let first = utf8.first else { return [] }
+
+        if utf8.count == 3 {
+            var it = utf8.makeIterator()
+            let b0 = (it.next() ?? 0) | 0x20
+            let b1 = (it.next() ?? 0) | 0x20
+            let b2 = (it.next() ?? 0) | 0x20
+            if b0 == 0x6E && b1 == 0x6F && b2 == 0x77 {
+                return conversions(for: Date())
+            }
         }
 
-        if let numeric = Double(trimmed.replacingOccurrences(of: ",", with: "")), numeric.isFinite {
+        let isNumericStart = (first >= 0x30 && first <= 0x39) || first == 0x2D || first == 0x2B || first == 0x2E
+        guard isNumericStart else { return [] }
+
+        let numericCandidate = utf8.contains(0x2C) ? trimmed.replacingOccurrences(of: ",", with: "") : trimmed
+        if let numeric = Double(numericCandidate), numeric.isFinite {
             let date = abs(numeric) >= 1e12 ? Date(timeIntervalSince1970: numeric / 1000) : Date(timeIntervalSince1970: numeric)
             return conversions(for: date)
         }
 
-        if let date = iso8601Parsers.withLockUnchecked({ parsers in parsers.lazy.compactMap { $0.date(from: trimmed) }.first }) {
+        guard let dateShape = inspectDateShape(trimmed) else { return [] }
+
+        if dateShape.hasTimeZoneIndicator {
+            if let date = iso8601Parsers.withLockUnchecked({ parsers in parsers.lazy.compactMap { $0.date(from: trimmed) }.first }) {
+                return inputConversions(for: date)
+            }
+        }
+        if let date = timestampInputFormatters.withLockUnchecked({ formatters -> Date? in
+            let indices = dateShape.usesSlash ? (5..<8) : (0..<5)
+            for idx in indices {
+                if let date = formatters[idx].date(from: trimmed) { return date }
+            }
+            return nil
+        }) {
             return inputConversions(for: date)
         }
-        for formatter in timestampInputFormatters {
-            if let date = formatter.date(from: trimmed) { return inputConversions(for: date) }
-        }
         return []
+    }
+
+    private struct DateShape {
+        let usesSlash: Bool
+        let hasTimeZoneIndicator: Bool
+    }
+
+    private static func inspectDateShape(_ value: String) -> DateShape? {
+        var str = value
+        return str.withUTF8 { buf -> DateShape? in
+            let count = buf.count
+            guard count >= 8 else { return nil }
+            for i in 0..<4 {
+                guard buf[i] >= 0x30 && buf[i] <= 0x39 else { return nil }
+            }
+            let sep = buf[4]
+            guard sep == 0x2D || sep == 0x2F || sep == 0x2E || sep == 0x20 else { return nil }
+            var secondSepIndex = -1
+            for i in 5..<count {
+                if buf[i] == sep {
+                    secondSepIndex = i
+                    break
+                }
+            }
+            guard secondSepIndex > 5, secondSepIndex + 1 < count else { return nil }
+            let dayFirst = buf[secondSepIndex + 1]
+            guard dayFirst >= 0x30 && dayFirst <= 0x39 else { return nil }
+            var hasT = false
+            var hasTZ = false
+            if sep == 0x2D && count >= 19 {
+                for i in (secondSepIndex + 2)..<count {
+                    let b = buf[i]
+                    if b == 0x54 || b == 0x74 { hasT = true }
+                    else if hasT && (b == 0x5A || b == 0x7A || b == 0x2B || b == 0x2D) { hasTZ = true }
+                }
+            }
+            return DateShape(usesSlash: sep == 0x2F, hasTimeZoneIndicator: hasT && hasTZ)
+        }
     }
 
     private static func inputConversions(for date: Date) -> [TimestampConversion] {
@@ -120,14 +332,121 @@ enum DeveloperToolsEngine {
     }
 
     static func wordCount(_ value: String) -> WordCount {
+        if let ascii = asciiWordCount(value) {
+            return ascii
+        }
         let text = value.trimmingCharacters(in: .newlines)
-        let words = text.split { $0.isWhitespace || $0.isNewline }.count
-        let lines = max(text.isEmpty ? 0 : text.components(separatedBy: .newlines).count, 1)
-        let paragraphs = text
-            .components(separatedBy: CharacterSet.newlines)
-            .split { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .count
-        return WordCount(words: words, characters: value.count, lines: lines, paragraphs: paragraphs)
+        var words = 0
+        var inWord = false
+        for ch in text {
+            if ch.isWhitespace || ch.isNewline {
+                inWord = false
+            } else if inWord == false {
+                words += 1
+                inWord = true
+            }
+        }
+        var lines = text.isEmpty ? 0 : 1
+        var paragraphs = 0
+        var lineHasNonWhitespace = false
+        var inParagraph = false
+        let newlineSet = CharacterSet.newlines
+        let wsSet = CharacterSet.whitespacesAndNewlines
+        for scalar in text.unicodeScalars {
+            if newlineSet.contains(scalar) {
+                lines += 1
+                if lineHasNonWhitespace {
+                    if inParagraph == false {
+                        paragraphs += 1
+                        inParagraph = true
+                    }
+                } else {
+                    inParagraph = false
+                }
+                lineHasNonWhitespace = false
+            } else if wsSet.contains(scalar) == false {
+                lineHasNonWhitespace = true
+            }
+        }
+        if lineHasNonWhitespace && inParagraph == false {
+            paragraphs += 1
+        }
+        return WordCount(words: words, characters: value.count, lines: max(lines, 1), paragraphs: paragraphs)
+    }
+
+    private static func asciiWordCount(_ value: String) -> WordCount? {
+        var str = value
+        return str.withUTF8 { buf -> WordCount? in
+            let count = buf.count
+            guard count > 0 else { return WordCount(words: 0, characters: 0, lines: 1, paragraphs: 0) }
+            var start = 0
+            var chars = 0
+            var prev: UInt8 = 0
+            while start < count {
+                let b = buf[start]
+                if b >= 0x80 { return nil }
+                guard b >= 0x0A && b <= 0x0D else { break }
+                if !(b == 0x0A && prev == 0x0D) { chars += 1 }
+                prev = b
+                start += 1
+            }
+            var end = count
+            while end > start {
+                let b = buf[end - 1]
+                if b >= 0x80 { return nil }
+                guard b >= 0x0A && b <= 0x0D else { break }
+                end -= 1
+            }
+
+            var words = 0
+            var lines = start < end ? 1 : 0
+            var paragraphs = 0
+            var inWord = false
+            var lineHasNonWhitespace = false
+            var inParagraph = false
+
+            var i = start
+            while i < end {
+                let b = buf[i]
+                if b >= 0x80 { return nil }
+                if !(b == 0x0A && prev == 0x0D) { chars += 1 }
+                prev = b
+
+                if b >= 0x0A && b <= 0x0D {
+                    lines += 1
+                    inWord = false
+                    if lineHasNonWhitespace {
+                        if inParagraph == false {
+                            paragraphs += 1
+                            inParagraph = true
+                        }
+                    } else {
+                        inParagraph = false
+                    }
+                    lineHasNonWhitespace = false
+                } else if b == 0x20 || b == 0x09 {
+                    inWord = false
+                } else {
+                    if inWord == false {
+                        words += 1
+                        inWord = true
+                    }
+                    lineHasNonWhitespace = true
+                }
+                i += 1
+            }
+            if lineHasNonWhitespace && inParagraph == false {
+                paragraphs += 1
+            }
+            while i < count {
+                let b = buf[i]
+                if b >= 0x80 { return nil }
+                if !(b == 0x0A && prev == 0x0D) { chars += 1 }
+                prev = b
+                i += 1
+            }
+            return WordCount(words: words, characters: chars, lines: max(lines, 1), paragraphs: paragraphs)
+        }
     }
 
     static func bitwiseOperation(from value: String) -> BitwiseOperation? {
@@ -289,8 +608,17 @@ enum DeveloperToolsEngine {
         let digest: @Sendable (Data) -> String
     }
 
+    private static let hexLowerDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let urlAllowedCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
     private static func hex<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
-        digest.map { String(format: "%02x", $0) }.joined()
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(digest.underestimatedCount * 2)
+        for byte in digest {
+            bytes.append(hexLowerDigits[Int(byte >> 4)])
+            bytes.append(hexLowerDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static let hashAlgorithms = [
@@ -302,7 +630,7 @@ enum DeveloperToolsEngine {
     ]
 
     static func urlEncode(_ value: String) -> String? {
-        value.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~")))
+        value.addingPercentEncoding(withAllowedCharacters: urlAllowedCharacters)
     }
 
     private static let hexColor = try! NSRegularExpression(pattern: "^#([0-9a-f]{3}|[0-9a-f]{6})$", options: .caseInsensitive)
@@ -355,7 +683,7 @@ enum DeveloperToolsEngine {
 
     private static func conversions(for date: Date) -> [TimestampConversion] {
         [
-            TimestampConversion(label: "Local", value: localDateFormatter.string(from: date)),
+            TimestampConversion(label: "Local", value: localDateFormatter.withLockUnchecked { $0.string(from: date) }),
             TimestampConversion(label: "ISO 8601", value: iso8601Formatter.withLockUnchecked { $0.string(from: date) }),
             TimestampConversion(label: "Unix seconds", value: integerText(date.timeIntervalSince1970)),
             TimestampConversion(label: "Unix milliseconds", value: integerText(date.timeIntervalSince1970 * 1000))
@@ -406,14 +734,14 @@ enum DeveloperToolsEngine {
         return formatter
     })
 
-    private static let localDateFormatter: DateFormatter = {
+    private static let localDateFormatter = OSAllocatedUnfairLock<DateFormatter>(uncheckedState: {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .medium
         return formatter
-    }()
+    }())
 
-    private static let timestampInputFormatters: [DateFormatter] = [
+    private static let timestampInputFormatters = OSAllocatedUnfairLock<[DateFormatter]>(uncheckedState: [
         "yyyy-MM-dd HH:mm:ss",
         "yyyy-MM-dd HH:mm",
         "yyyy-MM-dd'T'HH:mm:ss",
@@ -427,5 +755,5 @@ enum DeveloperToolsEngine {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = pattern
         return formatter
-    }
+    })
 }

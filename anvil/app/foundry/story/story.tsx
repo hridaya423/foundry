@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type CSSProperties, type FocusEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FocusEvent, type MouseEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { animate, motion, useMotionValue, useMotionValueEvent, useScroll, useSpring, useTransform, type MotionStyle } from "motion/react";
@@ -40,6 +40,11 @@ export default function ShelfStory({ inspect, initialProgress, appSize }: { insp
   const toolPrevious = useMotionValue(Math.max(0, toolBeat(initialProgress).selected - 1));
   const toolReveal = useSpring(toolBeat(initialProgress).reveal, { stiffness: 500, damping: 30 });
   const [animated, setAnimated] = useState(false);
+  const [wordmarkRetired, setWordmarkRetired] = useState(false);
+  const handleModeChange = useCallback((next: boolean) => {
+    setAnimated(next);
+    if (!next) setWordmarkRetired(false);
+  }, []);
   const [position, setPosition] = useState(initialProgress);
   const [step, setStep] = useState(initialProgress < 0.615 ? 0 : initialProgress < 0.875 ? 1 : 2);
   const [zone, setZone] = useState(zoneAt(initialProgress));
@@ -102,6 +107,12 @@ export default function ShelfStory({ inspect, initialProgress, appSize }: { insp
   useEffect(() => {
     delete document.documentElement.dataset.arriving;
   }, []);
+
+  useEffect(() => {
+    if (!animated) return;
+    const timer = window.setTimeout(() => setWordmarkRetired(true), 180);
+    return () => window.clearTimeout(timer);
+  }, [animated]);
 
   useEffect(() => {
     if (zone === "after") router.prefetch("/methodology");
@@ -184,9 +195,9 @@ export default function ShelfStory({ inspect, initialProgress, appSize }: { insp
       <div ref={track} id="content" className="story-track">
         <div className="story-stage">
           <motion.div className="foundry-stage story-hero" style={{ transform: heroTransform, "--story-copy-opacity": copyOpacity } as MotionStyle} data-stop="0" data-active={!animated || zone === "hero"}>
-            <FoundryHeroContent onOpen={openExample} />
+            <FoundryHeroContent onOpen={openExample} hideWordmark={animated && wordmarkRetired} />
           </motion.div>
-          <ShelfCanvas progress={progress} departure={departure} clipboardBelt={clipboardSelection} toolSelection={toolSelection} toolReveal={toolReveal} toolTransition={toolTransition} toolPrevious={toolPrevious} onModeChange={setAnimated} />
+          <ShelfCanvas progress={progress} departure={departure} clipboardBelt={clipboardSelection} toolSelection={toolSelection} toolReveal={toolReveal} toolTransition={toolTransition} toolPrevious={toolPrevious} onModeChange={handleModeChange} />
           <motion.section style={{ opacity: shelfOpacity, transform: shelfTransform }} className="story-shelf" id="file-shelf" tabIndex={-1} aria-labelledby="shelf-heading" data-stop={shelfStops[1].progress} data-active={!animated || zone === "shelf"}>
             <motion.header className="shelf-heading" style={{ opacity: headingOpacity, transform: headingTransform }}>
               <h2 id="shelf-heading">Convert files<br />without opening another&nbsp;app.</h2>

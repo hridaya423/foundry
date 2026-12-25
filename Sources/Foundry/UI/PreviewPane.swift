@@ -142,7 +142,7 @@ struct FilePreview: View {
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                 } else {
-                    FileIcon(path: path) {
+                    PreviewFileIcon(path: path) {
                         Image(systemName: "doc")
                             .font(FoundryTheme.Glyph.hero)
                             .foregroundStyle(FoundryTheme.textQuaternary)
@@ -170,6 +170,38 @@ struct FilePreview: View {
             thumbnail = await BestEffort.attempt("generate thumbnail \(url.lastPathComponent)") {
                 try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
             }
+        }
+    }
+}
+
+private struct PreviewFileIcon<Placeholder: View>: View {
+    let path: String
+    @ViewBuilder var placeholder: () -> Placeholder
+
+    @State private var image: NSImage?
+
+    init(path: String, @ViewBuilder placeholder: @escaping () -> Placeholder) {
+        self.path = path
+        self.placeholder = placeholder
+        _image = State(initialValue: CommandIconRepository.shared.cachedPreviewImage(for: path))
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: path) {
+            if let cached = CommandIconRepository.shared.cachedPreviewImage(for: path) {
+                image = cached
+                return
+            }
+            image = await CommandIconRepository.shared.previewImage(for: path)
         }
     }
 }

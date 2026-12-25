@@ -234,4 +234,44 @@ final class TimeConversionTests: XCTestCase {
         XCTAssertFalse(withSuffix.isEmpty)
         XCTAssertEqual(withSuffix, convert("9am pacific").map(\.title))
     }
+
+    func testGregorianFormattingMatchesDateFormatterAcrossLeapYearsAndDST() {
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = Locale(identifier: "en_US_POSIX")
+        timeFormatter.calendar = Calendar(identifier: .gregorian)
+        timeFormatter.dateFormat = "h:mm a"
+
+        let isoFormatter = ISO8601DateFormatter()
+        let dates = [
+            "2024-02-29T23:30:00Z", // leap day
+            "2026-01-01T00:15:00Z", // year boundary
+            "2026-03-08T07:30:00Z", // US spring forward
+            "2026-11-01T06:30:00Z", // US fall back
+            "2026-12-31T23:45:00Z"  // New Year's Eve
+        ].compactMap { isoFormatter.date(from: $0) }
+        let zones = [
+            TimeZone(identifier: "America/Los_Angeles")!,
+            TimeZone(identifier: "Asia/Kolkata")!,
+            TimeZone(identifier: "Pacific/Auckland")!,
+            TimeZone(identifier: "Etc/UTC")!
+        ]
+        for date in dates {
+            for zone in zones {
+                timeFormatter.timeZone = zone
+                let rows = TimeConversionEngine.conversions(for: "now", now: date, local: zone)
+                let expectedLocal = timeFormatter.string(from: date)
+                XCTAssertEqual(rows.first?.source.time, expectedLocal)
+                XCTAssertEqual(rows.first?.isoText, date.formatted(.iso8601))
+            }
+        }
+    }
+
+    func testTimeZoneResolverNormalizationHandlesASCIIAndUnicode() {
+        XCTAssertEqual(TimeZoneResolver.resolve("tokyo")?.zone.identifier, "Asia/Tokyo")
+        XCTAssertEqual(TimeZoneResolver.resolve("  New_York.  ")?.zone.identifier, "America/New_York")
+        XCTAssertEqual(TimeZoneResolver.resolve("U.S. Eastern")?.zone.identifier, nil)
+        XCTAssertEqual(TimeZoneResolver.resolve("  E.S.T.  ")?.zone.identifier, "America/New_York")
+        XCTAssertEqual(TimeZoneResolver.resolve("Sao_Paulo")?.zone.identifier, "America/Sao_Paulo")
+        XCTAssertNil(TimeZoneResolver.resolve("São Paulo"))
+    }
 }

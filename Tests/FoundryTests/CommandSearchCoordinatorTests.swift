@@ -68,6 +68,56 @@ final class CommandSearchCoordinatorTests: XCTestCase {
         XCTAssertEqual(completedResults, ["Slow result"])
     }
 
+    func testRapidBurstAgainstNonCooperativeProviderDeliversFinalQueryWithoutBusyDrop() async throws {
+        let provider = NonCooperativeDelayedProvider(delay: .milliseconds(200))
+        let scheduler = CommandProviderScheduler(diagnostics: DiagnosticsService())
+
+        var previousTask: Task<([RankCandidate], [ProviderSearchTiming]), Never>?
+        for index in 1...10 {
+            previousTask?.cancel()
+            let query = "query-\(index)"
+            previousTask = Task {
+                await scheduler.search(
+                    query: query,
+                    providers: [provider],
+                    aliases: [:],
+                    sensitivity: .medium,
+                    timeout: .milliseconds(500)
+                )
+            }
+            if index < 10 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+
+        let (candidates, timings) = await previousTask!.value
+        XCTAssertEqual(timings.first?.status, .success)
+        XCTAssertEqual(candidates.map(\.result.title), ["query-10"])
+    }
+
+    private struct NonCooperativeDelayedProvider: CommandProvider {
+        let id = "test.non-cooperative-delayed"
+        let delay: Duration
+
+        func search(_ request: CommandSearchRequest) async -> [CommandResult] {
+            let milliseconds = Int(delay.components.seconds * 1_000 + delay.components.attoseconds / 1_000_000_000_000_000)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(milliseconds)) {
+                    continuation.resume()
+                }
+            }
+            return [CommandResult(
+                id: "delayed.\(request.query)",
+                title: request.query,
+                subtitle: nil,
+                icon: CommandIcon(fallback: "D"),
+                payload: .command,
+                primaryAction: CommandAction(id: "delayed.\(request.query).open", title: "Open", behavior: OpenHomeAction()),
+                secondaryActions: []
+            )]
+        }
+    }
+
     private struct QueryProvider: CommandProvider {
         let id = "test.query-provider"
 

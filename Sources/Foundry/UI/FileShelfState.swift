@@ -52,6 +52,10 @@ final class FileShelfState {
     private(set) var isSettingUpBEN2 = false
 
     private let backgroundRemovalServices: [BackgroundRemovalEngine: any BackgroundRemoving]
+    @ObservationIgnored private let assessBEN2: @Sendable () -> BEN2Assessment
+    @ObservationIgnored private var hasRequestedBEN2Assessment = false
+    @ObservationIgnored private var hasCompletedBEN2Assessment = false
+    @ObservationIgnored private var ben2AssessmentTask: Task<BEN2Assessment, Never>?
     private var backgroundRemovalTask: Task<Void, Never>?
     private var ben2SetupTask: Task<Void, Never>?
     private var backgroundRemovalGeneration = 0
@@ -59,27 +63,72 @@ final class FileShelfState {
 
     init(
         backgroundRemovalService: any BackgroundRemoving = VisionBackgroundRemovalService(),
-        ben2Service: any BackgroundRemoving = BEN2BackgroundRemovalService()
+        ben2Service: any BackgroundRemoving = BEN2BackgroundRemovalService(),
+        assessBEN2: @escaping @Sendable () -> BEN2Assessment = { BEN2BackgroundRemovalService.assess() }
     ) {
         self.backgroundRemovalServices = [
             .vision: backgroundRemovalService,
             .ben2: ben2Service
         ]
+        self.assessBEN2 = assessBEN2
         backgroundRemovalFileID = nil
         backgroundRemovalEngine = nil
         ben2Assessment = BEN2Assessment(modelState: .missing, runtimeState: .missing, setupPlan: nil)
-        Task { [weak self] in
-            let assessment = await Task.detached(priority: .utility) { BEN2BackgroundRemovalService.assess() }.value
-            self?.ben2Assessment = assessment
-        }
     }
 
-    var isDetailedModelReady: Bool { ben2Assessment.modelState == .ready && ben2Assessment.runtimeState == .ready }
+    @discardableResult
+    func refreshBackgroundRemovalStatus(force: Bool = false) -> Task<BEN2Assessment, Never>? {
+        if force {
+            ben2AssessmentTask?.cancel()
+            ben2AssessmentTask = nil
+            hasRequestedBEN2Assessment = false
+            hasCompletedBEN2Assessment = false
+        }
+        if let existing = ben2AssessmentTask {
+            return existing
+        }
+        guard hasRequestedBEN2Assessment == false else { return nil }
+        hasRequestedBEN2Assessment = true
+        let assess = assessBEN2
+        let task = Task { [weak self] in
+            let assessment = await Task.detached(priority: .utility) { assess() }.value
+            guard Task.isCancelled == false, let self else { return assessment }
+            self.ben2Assessment = assessment
+            self.hasCompletedBEN2Assessment = true
+            self.ben2AssessmentTask = nil
+            return assessment
+        }
+        ben2AssessmentTask = task
+        return task
+    }
 
-    var hasDetailedModelData: Bool { ben2Assessment.modelState != .missing || ben2Assessment.runtimeState != .missing }
+    var isDetailedModelReady: Bool {
+        let assessment = ben2Assessment
+        if hasRequestedBEN2Assessment == false {
+            refreshBackgroundRemovalStatus()
+        }
+        return assessment.modelState == .ready && assessment.runtimeState == .ready
+    }
+
+    var hasDetailedModelData: Bool {
+        let assessment = ben2Assessment
+        if hasRequestedBEN2Assessment == false {
+            refreshBackgroundRemovalStatus()
+        }
+        return assessment.modelState != .missing || assessment.runtimeState != .missing
+    }
 
     func removeBackgroundDetailed() {
-        isDetailedModelReady ? removeBackgroundWithBEN2() : setUpBEN2(thenRun: true)
+        if hasCompletedBEN2Assessment {
+            isDetailedModelReady ? removeBackgroundWithBEN2() : setUpBEN2(thenRun: true)
+            return
+        }
+        let task = refreshBackgroundRemovalStatus()
+        Task { [weak self] in
+            _ = await task?.value
+            guard let self else { return }
+            self.isDetailedModelReady ? self.removeBackgroundWithBEN2() : self.setUpBEN2(thenRun: true)
+        }
     }
 
     var experimentalEngines: [BackgroundRemovalEngine] {
@@ -157,6 +206,7 @@ final class FileShelfState {
             )
         }
         files.append(contentsOf: newFiles)
+        refreshBackgroundRemovalStatus()
         if selectedIDs.isEmpty, selectedID == nil {
             selectFirst()
         }
@@ -195,10 +245,13 @@ final class FileShelfState {
     }
 
     func shutdown() {
+        ben2AssessmentTask?.cancel()
+        ben2AssessmentTask = nil
         cancelBackgroundRemoval()
     }
 
     func select(id: String) {
+        refreshBackgroundRemovalStatus()
         guard files.contains(where: { $0.id == id }) else { return }
         selectedIDs = [id]
         selectedID = id
@@ -244,6 +297,7 @@ final class FileShelfState {
     }
 
     func selectFirst() {
+        refreshBackgroundRemovalStatus()
         guard let firstID = files.first?.id else {
             selectedID = nil
             selectedIDs = []
@@ -309,7 +363,13 @@ final class FileShelfState {
                 try await BEN2BackgroundRemovalService.setup { [weak self] message in
                     self?.backgroundRemovalStatus = message
                 }
-                self?.ben2Assessment = BEN2BackgroundRemovalService.assess()
+                let assess = self?.assessBEN2
+                let assessment = await Task.detached(priority: .utility) { assess?() }.value
+                if let assessment {
+                    self?.ben2Assessment = assessment
+                    self?.hasRequestedBEN2Assessment = true
+                    self?.hasCompletedBEN2Assessment = true
+                }
                 self?.backgroundRemovalStatus = String(localized: "Detailed model is ready")
                 if thenRun { self?.removeBackgroundWithBEN2() }
             } catch is CancellationError {
@@ -330,7 +390,9 @@ final class FileShelfState {
     func removeBEN2Data() {
         do {
             try BEN2BackgroundRemovalService.removeData()
-            ben2Assessment = BEN2BackgroundRemovalService.assess()
+            ben2Assessment = assessBEN2()
+            hasRequestedBEN2Assessment = true
+            hasCompletedBEN2Assessment = true
             backgroundRemovalStatus = String(localized: "Model data removed")
         } catch { backgroundRemovalError = error.localizedDescription }
     }

@@ -21,6 +21,10 @@ public struct DependencyProvisioner: Sendable {
         guard approvedFingerprint == plan.fingerprint else { throw ProvisioningError.consentRequired }
         guard plan.commands.isEmpty == false else { throw ProvisioningError.emptyPlan }
         var events = [ProvisioningEvent.started]
+        var executedAny = false
+        defer {
+            if executedAny { ExecutableLocator.invalidateCache() }
+        }
         onEvent?(.started)
         do {
             let total = plan.commands.count
@@ -29,12 +33,15 @@ public struct DependencyProvisioner: Sendable {
             for command in plan.commands {
                 try Task.checkCancellation()
                 emit(.command(command), &events, onEvent)
+                executedAny = true
                 try await executor.execute(command)
                 try Task.checkCancellation()
                 items += 1
                 emit(.progress(.items(completed: items, total: total)), &events, onEvent)
             }
             try Task.checkCancellation()
+            ExecutableLocator.invalidateCache()
+            executedAny = false
             emit(.completed, &events, onEvent)
             return events
         } catch is CancellationError {

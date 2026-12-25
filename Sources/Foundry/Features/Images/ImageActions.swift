@@ -3,6 +3,7 @@ import CoreImage
 import Foundation
 import FoundryDomain
 import FoundryServices
+import ImageIO
 import UniformTypeIdentifiers
 import os
 
@@ -45,8 +46,13 @@ private func stageTextPreview(_ text: String, named name: String) throws -> URL 
     return true
 }
 
-private func cgImage(from data: Data) -> CGImage? {
-    NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+func cgImage(from data: Data) -> CGImage? {
+    if let source = CGImageSourceCreateWithData(data as CFData, nil),
+       (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyOrientation] as? Int ?? 1 == 1,
+       let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+        return image
+    }
+    return NSImage(data: data)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
 }
 
 /// Clipboard/shelf image entry points — Vision OCR or barcode decode staged
@@ -323,9 +329,7 @@ struct GenerateQRCodeAction: ResultAction, Equatable {
         panel.nameFieldStringValue = "QR Code.png"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let destination = panel.url,
-              let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else { return }
+              let png = Self.encodePNGData(from: image) else { return }
         do {
             try png.write(to: destination)
         } catch {
@@ -337,12 +341,27 @@ struct GenerateQRCodeAction: ResultAction, Equatable {
             ))
         }
     }
+
+    static func encodePNGData(from image: NSImage) -> Data? {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return encodePNGData(from: cgImage)
+    }
+
+    static func encodePNGData(from cgImage: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
+    }
 }
 
 @MainActor private let qrContext = CIContext()
 
 @MainActor
-private func qrImage(for content: String) -> NSImage? {
+func qrImage(for content: String) -> NSImage? {
     guard let data = content.data(using: .utf8),
           let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
     filter.setValue(data, forKey: "inputMessage")

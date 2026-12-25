@@ -50,20 +50,125 @@ struct ClipboardHistoryItem: Identifiable, Codable, Hashable {
     }
     var memoryCost: Int { max(payload.byteCount, storedByteCount ?? 0) }
     static func isLink(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.contains(where: \.isWhitespace) == false, let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() else { return false }
-        return (scheme == "http" || scheme == "https") && url.host != nil
+        let utf8 = text.utf8
+        var start = utf8.startIndex
+        let utf8End = utf8.endIndex
+        while start < utf8End {
+            let byte = utf8[start]
+            if byte < 0x80 {
+                if isASCIIWhitespace(byte) {
+                    utf8.formIndex(after: &start)
+                    continue
+                }
+                break
+            }
+            guard text[start].isWhitespace else { break }
+            start = text.index(after: start)
+        }
+        let remaining = utf8.distance(from: start, to: utf8End)
+        guard remaining >= 8 else { return false }
+        guard hasHTTPPrefix(utf8, at: start) else { return false }
+        var end = utf8End
+        while end > start {
+            let prev = utf8.index(before: end)
+            let byte = utf8[prev]
+            if byte < 0x80 {
+                if isASCIIWhitespace(byte) {
+                    end = prev
+                    continue
+                }
+                break
+            }
+            let charStart = text.index(before: end)
+            guard text[charStart].isWhitespace else { break }
+            end = charStart
+        }
+        var cursor = start
+        var hasNonASCII = false
+        while cursor < end {
+            let byte = utf8[cursor]
+            if byte < 0x80 {
+                if isASCIIWhitespace(byte) { return false }
+            } else {
+                hasNonASCII = true
+            }
+            utf8.formIndex(after: &cursor)
+        }
+        let slice = text[start..<end]
+        if hasNonASCII, slice.contains(where: \.isWhitespace) { return false }
+        guard let url = URL(string: String(slice)) else { return false }
+        return url.host != nil
     }
     var title: String {
         switch payload {
         case .text(let value):
-            let firstLine = value.components(separatedBy: .newlines).first ?? value
-            return firstLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? firstLine : "Text"
+            return Self.firstLineTitle(of: value)
         case .files(let urls):
             return urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) files"
         case .image:
             return "Image"
         }
+    }
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
+    }
+    private static func hasHTTPPrefix(_ utf8: String.UTF8View, at start: String.Index) -> Bool {
+        var idx = start
+        @inline(__always) func next() -> UInt8 {
+            let byte = utf8[idx]
+            utf8.formIndex(after: &idx)
+            return byte
+        }
+        guard (next() | 0x20) == 0x68, (next() | 0x20) == 0x74,
+              (next() | 0x20) == 0x74, (next() | 0x20) == 0x70 else { return false }
+        var byte = next()
+        if (byte | 0x20) == 0x73 {
+            guard idx < utf8.endIndex else { return false }
+            byte = next()
+        }
+        guard byte == 0x3A else { return false }
+        guard idx < utf8.endIndex, next() == 0x2F else { return false }
+        guard idx < utf8.endIndex, next() == 0x2F else { return false }
+        return idx < utf8.endIndex
+    }
+    private static func firstLineTitle(of value: String) -> String {
+        let utf8 = value.utf8
+        let maxBytes = 1024
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        var scanned = 0
+        var hasVisibleASCII = false
+        var hasNonASCII = false
+        while idx < end, scanned < maxBytes {
+            let byte = utf8[idx]
+            if byte == 0x0A || byte == 0x0D || byte == 0x0B || byte == 0x0C { break }
+            if byte == 0xC2 {
+                let nextIdx = utf8.index(after: idx)
+                if nextIdx < end, utf8[nextIdx] == 0x85 { break }
+                hasNonASCII = true
+            } else if byte == 0xE2 {
+                let n1 = utf8.index(after: idx)
+                if n1 < end, utf8[n1] == 0x80 {
+                    let n2 = utf8.index(after: n1)
+                    if n2 < end, utf8[n2] == 0xA8 || utf8[n2] == 0xA9 { break }
+                }
+                hasNonASCII = true
+            } else if byte >= 0x80 {
+                hasNonASCII = true
+            } else if byte != 0x20 && byte != 0x09 {
+                hasVisibleASCII = true
+            }
+            utf8.formIndex(after: &idx)
+            scanned += 1
+        }
+        while idx > utf8.startIndex, idx < end, (utf8[idx] & 0xC0) == 0x80 {
+            utf8.formIndex(before: &idx)
+        }
+        guard idx > utf8.startIndex else { return "Text" }
+        if hasVisibleASCII { return String(value[value.startIndex..<idx]) }
+        if !hasNonASCII { return "Text" }
+        let slice = value[value.startIndex..<idx]
+        return slice.contains { !$0.isWhitespace } ? String(slice) : "Text"
     }
     var subtitle: String {
         switch payload {
@@ -95,9 +200,47 @@ struct ClipboardHistoryPolicy: Equatable {
     var maxAge: TimeInterval = 90 * 86_400
 
     static func looksLikeSecret(_ text: String) -> Bool {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value.count >= 20, value.count <= 512, value.contains(where: \.isWhitespace) == false else { return false }
-        return value.range(of: secretPattern, options: .regularExpression) != nil
+        let utf8 = text.utf8
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end {
+            let byte = utf8[start]
+            if byte < 0x80 {
+                if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+                    utf8.formIndex(after: &start)
+                    continue
+                }
+                break
+            }
+            guard text[start].isWhitespace else { break }
+            start = text.index(after: start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            let byte = utf8[prev]
+            if byte < 0x80 {
+                if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+                    end = prev
+                    continue
+                }
+                break
+            }
+            let charStart = text.index(before: end)
+            guard text[charStart].isWhitespace else { break }
+            end = charStart
+        }
+        let byteCount = utf8.distance(from: start, to: end)
+        guard byteCount >= 20, byteCount <= 512 else { return false }
+        let first = utf8[start]
+        guard first == 0x73 || first == 0x67 || first == 0x78 || first == 0x41 || first == 0x65 else { return false }
+        var cursor = start
+        while cursor < end {
+            let byte = utf8[cursor]
+            guard byte > 0x20 && byte < 0x7F else { return false }
+            utf8.formIndex(after: &cursor)
+        }
+        let candidate = String(text[start..<end])
+        return secretRegex.firstMatch(in: candidate, range: NSRange(location: 0, length: byteCount)) != nil
     }
 
     private static let secretPattern = "^(" + [
@@ -110,6 +253,8 @@ struct ClipboardHistoryPolicy: Equatable {
         #"glpat-[A-Za-z0-9_-]{20,}"#,
         #"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#
     ].joined(separator: "|") + ")$"
+
+    private static let secretRegex: NSRegularExpression = try! NSRegularExpression(pattern: secretPattern)
     func bounded(_ input: [ClipboardHistoryItem], relativeTo now: Date = Date()) -> [ClipboardHistoryItem] {
         var seen = Set<String>()
         var result: [ClipboardHistoryItem] = []

@@ -31,13 +31,16 @@ public final class ArtifactStore: Sendable {
         let stagedName = ".\(stem).foundry-\(UUID().uuidString)\(suffix)"
         let url = directory.appendingPathComponent(stagedName)
         let reservation = UUID()
+        let key = destination.standardizedFileURL.path
         try Self.reservations.withLock {
-            let key = destination.standardizedFileURL.path
             guard $0[key] == nil else { throw ArtifactStoreError.destinationExists }
-            guard fileManager.createFile(atPath: url.path, contents: nil) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
             $0[key] = reservation
+        }
+        guard fileManager.createFile(atPath: url.path, contents: nil) else {
+            Self.reservations.withLock {
+                if $0[key] == reservation { $0.removeValue(forKey: key) }
+            }
+            throw CocoaError(.fileWriteUnknown)
         }
         return StagedArtifact(url: url, destination: destination, reservation: reservation)
     }
@@ -46,14 +49,31 @@ public final class ArtifactStore: Sendable {
     public func commit(_ staged: StagedArtifact, to destination: URL? = nil, validating validator: ((URL) throws -> Bool)? = nil) throws -> URL {
         let destination = destination ?? staged.destination
         defer { discard(staged) }
+        let stagedKey = staged.destination.standardizedFileURL.path
+        let targetKey = destination.standardizedFileURL.path
+        var extraReservation: UUID?
+        if targetKey != stagedKey {
+            let token = UUID()
+            try Self.reservations.withLock {
+                guard $0[targetKey] == nil else { throw ArtifactStoreError.destinationExists }
+                $0[targetKey] = token
+            }
+            extraReservation = token
+        }
+        defer {
+            if let extraReservation {
+                Self.reservations.withLock {
+                    if $0[targetKey] == extraReservation { $0.removeValue(forKey: targetKey) }
+                }
+            }
+        }
         guard fileManager.fileExists(atPath: staged.url.path) else { throw CocoaError(.fileNoSuchFile) }
         if let validator, try validator(staged.url) == false { throw ArtifactStoreError.validationFailed }
         do {
-            try Self.reservations.withLock { _ in
-                try fileManager.moveItem(at: staged.url, to: destination)
-            }
+            try fileManager.moveItem(at: staged.url, to: destination)
+        } catch CocoaError.fileWriteFileExists {
+            throw ArtifactStoreError.destinationExists
         }
-        catch CocoaError.fileWriteFileExists { throw ArtifactStoreError.destinationExists }
         return destination
     }
 

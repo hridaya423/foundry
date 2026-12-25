@@ -34,11 +34,14 @@ struct CodexResponsesStreamDecoder: Sendable {
     var text: String { textParts.joined() }
 
     mutating func decode(line: String) -> CodexResponsesStreamFrame? {
-        let value = line.hasPrefix("data:") ? String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces) : line.trimmingCharacters(in: .whitespaces)
+        decode(utf8Bytes: line.utf8)
+    }
+
+    mutating func decode<C: BidirectionalCollection>(utf8Bytes rawLine: C) -> CodexResponsesStreamFrame? where C.Element == UInt8 {
+        let value = AITransportSupport.stripDataPrefix(rawLine)
         guard value.isEmpty == false else { return nil }
-        if value == "[DONE]" { return finish() }
-        guard let data = value.data(using: .utf8),
-              let root = (BestEffort.attempt("Codex transport JSON") { try JSONSerialization.jsonObject(with: data) }) as? [String: Any] else { return nil }
+        if AITransportSupport.isDoneMarker(value) { return finish() }
+        guard let root = AITransportSupport.parseJSONObject(utf8Bytes: value) else { return nil }
         let type = root["type"] as? String ?? ""
         switch type {
         case "response.output_text.delta":
@@ -94,7 +97,13 @@ struct CodexResponsesStreamDecoder: Sendable {
 enum OpenAICodexTransport {
     private static let tokenManager = OpenAICodexTokenManager.shared
 
-    static func respond(profile: AIProviderProfile, messages: [[String: Any]], tools: [AgentTool], sessionID: String?) async -> AgentModelResponse {
+    static func respond(
+        profile: AIProviderProfile,
+        messages: [[String: Any]],
+        tools: [AgentTool],
+        sessionID: String?,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async -> AgentModelResponse {
         guard CodexModelPolicy.contains(profile.model) else { return .failure(
             "The selected model is not available through the ChatGPT subscription connection.", .configuration) }
         do {
@@ -129,15 +138,13 @@ enum OpenAICodexTransport {
                     continue
                 }
                 if let error = AITransportSupport.classify(http) { return .failure(error.message, error.failureKind) }
-                return try await decode(bytes: bytes)
+                return try await decode(bytes: bytes, onTextDelta: onTextDelta)
             }
             return .failure("Codex authentication failed after refreshing the subscription credential.", .configuration)
         } catch let error as OpenAICodexOAuthError {
             return .failure(error.localizedDescription, error == .cancelled ? .cancelled : .configuration)
-        } catch is CancellationError {
-            return .failure("Cancelled", .cancelled)
         } catch {
-            return .failure("Codex request failed: \(error.localizedDescription)", .transient)
+            return AITransportSupport.makeFailure(error)
         }
     }
 
@@ -152,20 +159,64 @@ enum OpenAICodexTransport {
         }
     }
 
-    private static func decode(bytes: URLSession.AsyncBytes) async throws -> AgentModelResponse {
+    static func decodeStream<Lines: AsyncSequence>(
+        lines: Lines,
+        requireCompletionMarker: Bool = true,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AgentModelResponse where Lines.Element == String {
         var decoder = CodexResponsesStreamDecoder()
-        for try await line in bytes.lines {
+        var emitter = LiveTextStreamEmitter(onTextDelta: onTextDelta)
+        for try await line in lines {
             guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
-            guard let frame = decoder.decode(line: line) else { continue }
-            if let failure = frame.failureMessage { return .failure(failure, .transient) }
-            if frame.isDone {
-                if let toolCall = frame.toolCall { return .toolCalls([toolCall], assistantText: decoder.text) }
-                return .final(AgentProtocolDecoder.displayContent(from: decoder.text))
-            }
+            if let early = processLine(line.utf8, decoder: &decoder, emitter: &emitter) { return early }
         }
+        guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
+        if requireCompletionMarker { return .failure(AITransportError.interruptedStream.message, .transient) }
         let frame = decoder.finish()
         if let toolCall = frame.toolCall { return .toolCalls([toolCall], assistantText: decoder.text) }
         return .final(AgentProtocolDecoder.displayContent(from: decoder.text))
+    }
+
+    private static func decode(bytes: URLSession.AsyncBytes, onTextDelta: (@Sendable (String) -> Void)? = nil) async throws -> AgentModelResponse {
+        var decoder = CodexResponsesStreamDecoder()
+        var emitter = LiveTextStreamEmitter(onTextDelta: onTextDelta)
+        var finished: AgentModelResponse?
+        try await AITransportSupport.forEachUTF8Line(in: bytes) { line in
+            if Task.isCancelled {
+                finished = .failure("Cancelled", .cancelled)
+                return false
+            }
+            if let early = processLine(line, decoder: &decoder, emitter: &emitter) {
+                finished = early
+                return false
+            }
+            return true
+        }
+        if let finished { return finished }
+        guard Task.isCancelled == false else { return .failure("Cancelled", .cancelled) }
+        return .failure(AITransportError.interruptedStream.message, .transient)
+    }
+
+    private static func processLine<C: BidirectionalCollection>(
+        _ line: C,
+        decoder: inout CodexResponsesStreamDecoder,
+        emitter: inout LiveTextStreamEmitter
+    ) -> AgentModelResponse? where C.Element == UInt8 {
+        guard let frame = decoder.decode(utf8Bytes: line) else {
+            if decoder.toolName != nil { emitter.disableLiveEmission() }
+            return nil
+        }
+        if let failure = frame.failureMessage { return .failure(failure, .transient) }
+        if decoder.toolName != nil {
+            emitter.disableLiveEmission()
+        } else if frame.contentDelta.isEmpty == false {
+            emitter.append(frame.contentDelta)
+        }
+        if frame.isDone {
+            if let toolCall = frame.toolCall { return .toolCalls([toolCall], assistantText: decoder.text) }
+            return .final(AgentProtocolDecoder.displayContent(from: decoder.text))
+        }
+        return nil
     }
 
     private static func codexInput(_ messages: [[String: Any]]) -> [[String: Any]] {

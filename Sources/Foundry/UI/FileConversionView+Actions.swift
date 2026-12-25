@@ -92,13 +92,14 @@ extension FileConversionView {
 
     @ViewBuilder
     func sizeDelta(source: URL, output: URL) -> some View {
-        let inSize = Self.byteCount(of: source)
-        let outSize = Self.byteCount(of: output)
+        let inSize = state.byteCount(for: source)
+        let outSize = state.byteCount(for: output)
         if let inSize, let outSize, inSize > 0 {
             let ratio = Double(outSize) / Double(inSize)
             let delta = ratio - 1
             let color: Color = delta < -0.02 ? FoundryTheme.success : (delta > 0.05 ? FoundryTheme.warning : FoundryTheme.textQuaternary)
-            Text("\(Self.formatBytes(outSize)) (\(delta >= 0 ? "+" : "")\(Int((delta * 100).rounded()))%)")
+            let formattedOut = state.formattedFileSize(for: output) ?? Self.formatBytes(outSize)
+            Text("\(formattedOut) (\(delta >= 0 ? "+" : "")\(Int((delta * 100).rounded()))%)")
                 .font(FoundryTheme.caption)
                 .foregroundStyle(color)
         }
@@ -320,13 +321,23 @@ extension FileConversionView {
     var filteredTargets: [FileConversionTarget.Category: [FileConversionTarget]] {
         let query = formatFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard query.isEmpty == false else { return groupedTargets }
-        return groupedTargets.mapValues { targets in
-            targets.filter { $0.title.lowercased().contains(query) || $0.outputExtension.lowercased().contains(query) }
+        let matching = state.availableTargets.filter {
+            $0.title.localizedCaseInsensitiveContains(query) || $0.outputExtension.localizedCaseInsensitiveContains(query)
         }
+        return Dictionary(grouping: matching, by: \.category)
     }
 
     var filteredTargetCategories: [FileConversionTarget.Category] {
-        FileConversionTarget.Category.allCases.filter { filteredTargets[$0]?.isEmpty == false }
+        let targets = filteredTargets
+        return FileConversionTarget.Category.allCases.filter { targets[$0]?.isEmpty == false }
+    }
+
+    var filteredTargetSections: [(category: FileConversionTarget.Category, targets: [FileConversionTarget])] {
+        let targets = filteredTargets
+        return FileConversionTarget.Category.allCases.compactMap { category in
+            guard let list = targets[category], list.isEmpty == false else { return nil }
+            return (category, list)
+        }
     }
 
     func fieldLabel(_ text: String) -> some View {
@@ -344,15 +355,17 @@ extension FileConversionView {
             )
     }
 
+    private static let cachedHomeDirectoryPath = FileManager.default.homeDirectoryForCurrentUser.path
+
     func prettyFolder(_ url: URL?) -> String {
         guard let url else { return "Choose folder" }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = Self.cachedHomeDirectoryPath
         let path = url.path
         return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
     }
 
     static func byteCount(of url: URL) -> Int64? {
-        url.fileResourceValues([.fileSizeKey])?.fileSize.map { Int64($0) }
+        FileConversionState.readByteCount(of: url)
     }
 
     static func fileSize(of url: URL) -> String? {
@@ -360,7 +373,7 @@ extension FileConversionView {
     }
 
     static func formatBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        FileConversionState.formatBytes(bytes)
     }
 
 }

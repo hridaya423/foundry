@@ -5,25 +5,11 @@ struct AgentShelfView: View {
     var openSettings: () -> Void = {}
     var open: (AgentSessionCard) -> Void = { _ in }
 
-    private var providerTabs: [AgentProviderKind] { Self.tabs(for: agents.sessions) }
-
     nonisolated static func tabs(for sessions: [AgentSessionCard]) -> [AgentProviderKind] {
         let preferred: [AgentProviderKind] = [.claude, .codex, .cursor, .opencode]
         let present = Set(sessions.map(\.provider))
         let others = present.subtracting(preferred).sorted { $0.rawValue < $1.rawValue }
         return preferred.filter(present.contains) + others
-    }
-
-    private var active: [AgentSessionCard] {
-        filteredSessions.filter { $0.status.isActive }
-    }
-
-    private var recent: [AgentSessionCard] {
-        filteredSessions.filter { $0.status.isActive == false }
-    }
-
-    private var filteredSessions: [AgentSessionCard] {
-        Self.sessions(for: agents.selectedProvider, in: agents.sessions)
     }
 
     static func canOpen(_ session: AgentSessionCard) -> Bool {
@@ -42,66 +28,30 @@ struct AgentShelfView: View {
                     .padding(.horizontal, 18)
                     .padding(.top, 10)
             }
-            providerTabsView
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        Color.clear
-                            .frame(height: .zero)
-                            .id("agent-shelf-top")
-                        if active.isEmpty == false {
-                            section(title: "Active", sessions: active)
-                        }
-                        if recent.isEmpty == false {
-                            section(title: "Recent", sessions: recent)
-                        }
-                        if filteredSessions.isEmpty && agents.hasLoaded == false {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Looking for agent sessions…")
-                                    .font(FoundryTheme.bodySecondary)
-                                    .foregroundStyle(FoundryTheme.textTertiary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 38)
-                        } else if filteredSessions.isEmpty {
-                            FoundryEmptyState(
-                                symbol: "sparkles.rectangle.stack",
-                                title: "No agent sessions yet",
-                                message: "Install a bridge in Settings › Agents to see Claude Code, Codex, Cursor and OpenCode here.",
-                                actionTitle: "Open Agent Settings",
-                                action: openSettings
-                            )
-                            .padding(.vertical, 38)
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                }
-                .scrollIndicators(.never)
-                .id(agents.selectedProvider?.rawValue ?? "all")
-                .onChange(of: agents.selectedProvider) { _, _ in
-                    proxy.scrollTo("agent-shelf-top", anchor: .top)
-                }
-                .onChange(of: agents.selectedSessionID) { _, id in
-                    guard let id else { return }
-                    proxy.scrollTo(id, anchor: .center)
-                }
-            }
+            AgentProviderTabsBar(agents: agents)
+            AgentShelfList(agents: agents, openSettings: openSettings, open: open)
         }
     }
+}
 
-    private var providerTabsView: some View {
-        HStack(spacing: 8) {
+private struct AgentProviderTabsBar: View {
+    var agents: AgentMonitorState
+
+    var body: some View {
+        let tabs = AgentShelfView.tabs(for: agents.sessions)
+        var counts: [AgentProviderKind: Int] = [:]
+        for session in agents.sessions {
+            counts[session.provider, default: 0] += 1
+        }
+        return HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     providerTab(title: "All", provider: nil, count: agents.sessions.count)
-                    ForEach(providerTabs, id: \.self) { provider in
+                    ForEach(tabs, id: \.self) { provider in
                         providerTab(
                             title: provider.rawValue,
                             provider: provider,
-                            count: agents.sessions.count(where: { $0.provider == provider })
+                            count: counts[provider, default: 0]
                         )
                     }
                 }
@@ -149,37 +99,113 @@ struct AgentShelfView: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func section(title: String, sessions: [AgentSessionCard]) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            FoundrySectionHeader(title: title, count: "\(sessions.count)")
-            VStack(spacing: 0) {
-                ForEach(Array(sessions.enumerated()), id: \.element.id) { index, session in
-                    AgentShelfRow(session: session, isSelected: agents.selectedSessionID == session.id) { open(session) }
-                        .id(session.id)
-                    if index < sessions.count - 1 {
+private struct AgentShelfList: View {
+    var agents: AgentMonitorState
+    var openSettings: () -> Void
+    var open: (AgentSessionCard) -> Void
+
+    var body: some View {
+        let filtered = AgentShelfView.sessions(for: agents.selectedProvider, in: agents.sessions)
+        let activeSessions = filtered.filter { $0.status.isActive }
+        let recentSessions = filtered.filter { $0.status.isActive == false }
+        let selectedID = agents.selectedSessionID
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    Color.clear
+                        .frame(height: .zero)
+                        .id("agent-shelf-top")
+                    if activeSessions.isEmpty == false {
+                        flatSection(title: "Active", sessions: activeSessions, selectedID: selectedID, topPadding: 0)
+                    }
+                    if recentSessions.isEmpty == false {
+                        flatSection(title: "Recent", sessions: recentSessions, selectedID: selectedID, topPadding: activeSessions.isEmpty ? 0 : 14)
+                    }
+                    if filtered.isEmpty && agents.hasLoaded == false {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Looking for agent sessions…")
+                                .font(FoundryTheme.bodySecondary)
+                                .foregroundStyle(FoundryTheme.textTertiary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 38)
+                    } else if filtered.isEmpty {
+                        FoundryEmptyState(
+                            symbol: "sparkles.rectangle.stack",
+                            title: "No agent sessions yet",
+                            message: "Install a bridge in Settings › Agents to see Claude Code, Codex, Cursor and OpenCode here.",
+                            actionTitle: "Open Agent Settings",
+                            action: openSettings
+                        )
+                        .padding(.vertical, 38)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+            }
+            .scrollIndicators(.never)
+            .id(agents.selectedProvider?.rawValue ?? "all")
+            .onChange(of: agents.selectedProvider) { _, _ in
+                proxy.scrollTo("agent-shelf-top", anchor: .top)
+            }
+            .onChange(of: agents.selectedSessionID) { _, id in
+                guard let id else { return }
+                proxy.scrollTo(id, anchor: .center)
+            }
+        }
+    }
+
+    private func age(of session: AgentSessionCard) -> String? {
+        session.updatedAt.map { RelativeDateTimeFormatter.abbreviated.localizedString(for: $0, relativeTo: Date()) }
+    }
+
+    @ViewBuilder
+    private func flatSection(title: String, sessions: [AgentSessionCard], selectedID: String?, topPadding: CGFloat) -> some View {
+        let firstID = sessions.first?.id
+        let lastID = sessions.last?.id
+        FoundrySectionHeader(title: title, count: "\(sessions.count)")
+            .padding(.top, topPadding)
+            .padding(.bottom, 7)
+        ForEach(sessions) { session in
+            let isFirst = session.id == firstID
+            let isLast = session.id == lastID
+            let shape = UnevenRoundedRectangle(
+                topLeadingRadius: isFirst ? FoundryTheme.Radius.row : .zero,
+                bottomLeadingRadius: isLast ? FoundryTheme.Radius.row : .zero,
+                bottomTrailingRadius: isLast ? FoundryTheme.Radius.row : .zero,
+                topTrailingRadius: isFirst ? FoundryTheme.Radius.row : .zero,
+                style: .continuous
+            )
+            AgentShelfRow(session: session, age: age(of: session), isSelected: selectedID == session.id) { open(session) }
+                .equatable()
+                .background(FoundryTheme.fillSubtle)
+                .clipShape(shape)
+                .overlay(alignment: .bottom) {
+                    if !isLast {
                         Rectangle()
                             .fill(FoundryTheme.fillHover)
                             .frame(height: FoundryTheme.hairline)
                             .padding(.leading, 48)
                     }
                 }
-            }
-            .background(FoundryTheme.fillSubtle)
-            .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.row, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: FoundryTheme.Radius.row, style: .continuous)
-                    .stroke(FoundryTheme.fillHover, lineWidth: 1)
-            )
+                .id(session.id)
         }
     }
 }
 
-private struct AgentShelfRow: View {
+private struct AgentShelfRow: View, Equatable {
     let session: AgentSessionCard
+    let age: String?
     let isSelected: Bool
     let open: () -> Void
     @State private var hovering = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.session == rhs.session && lhs.age == rhs.age && lhs.isSelected == rhs.isSelected
+    }
 
     var body: some View {
         Button(action: open) {
@@ -205,8 +231,8 @@ private struct AgentShelfRow: View {
                             .font(FoundryTheme.micro)
                             .foregroundStyle(statusColor)
                     }
-                    if let updatedAt = session.updatedAt {
-                        Text(RelativeDateTimeFormatter.abbreviated.localizedString(for: updatedAt, relativeTo: Date()))
+                    if let age {
+                        Text(age)
                             .font(FoundryTheme.caption)
                             .foregroundStyle(FoundryTheme.textQuaternary)
                     }

@@ -211,4 +211,90 @@ final class CalculatorTests: XCTestCase {
         XCTAssertEqual(alone, ["0.5"])
         XCTAssertEqual(modulo, ["1"])
     }
+
+    func testCurrencyFetchesCoalesceShareBaseCacheAndNegativelyCacheFailures() async {
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        let coalescedProvider = CalculatorProvider(
+            rateSource: { _ in
+                requests.withLock { $0 += 1 }
+                try? await Task.sleep(for: .milliseconds(40))
+                return [
+                    FrankfurterRate(quote: "EUR", rate: 0.9, date: "2026-11-09"),
+                    FrankfurterRate(quote: "GBP", rate: 0.8, date: "2026-11-09")
+                ]
+            },
+            rateCache: CurrencyRateCache()
+        )
+
+        await withTaskGroup(of: [CommandResult].self) { group in
+            for _ in 0..<10 {
+                group.addTask {
+                    await coalescedProvider.search(CommandSearchRequest(query: "100 usd"))
+                }
+            }
+            for await results in group {
+                XCTAssertFalse(results.isEmpty)
+            }
+        }
+        XCTAssertEqual(requests.withLock { $0 }, 1, "10 concurrent queries for the same base must coalesce into 1 fetch")
+
+        let specific = await coalescedProvider.search(CommandSearchRequest(query: "100 usd to eur"))
+        XCTAssertEqual(specific.map(\.title), ["€90 Euro"])
+        XCTAssertEqual(requests.withLock { $0 }, 1, "base rate table must be reused across quote filters")
+
+        let failedRequests = OSAllocatedUnfairLock(initialState: 0)
+        let failingProvider = CalculatorProvider(
+            rateSource: { _ in
+                failedRequests.withLock { $0 += 1 }
+                return nil
+            },
+            rateCache: CurrencyRateCache()
+        )
+        let firstFailure = await failingProvider.search(CommandSearchRequest(query: "100 usd to eur"))
+        let secondFailure = await failingProvider.search(CommandSearchRequest(query: "100 usd to gbp"))
+        XCTAssertTrue(firstFailure.isEmpty)
+        XCTAssertTrue(secondFailure.isEmpty)
+        XCTAssertEqual(failedRequests.withLock { $0 }, 1, "failed base lookups must be negatively cached")
+    }
+
+    func testDigitlessConstantAndUnicodeExpressionsStillEvaluate() async {
+        let piTimesTwo = await titles(for: "pi * 2")
+        let unicodePi = await titles(for: "π * 2")
+        let explicitConstant = await titles(for: "calc pi")
+        let equalsConstant = await titles(for: "=e")
+        XCTAssertTrue(piTimesTwo.first?.hasPrefix("6.28") == true)
+        XCTAssertTrue(unicodePi.first?.hasPrefix("6.28") == true)
+        XCTAssertTrue(explicitConstant.first?.hasPrefix("3.14") == true)
+        XCTAssertTrue(equalsConstant.first?.hasPrefix("2.71") == true)
+    }
+
+    func testUnitConversionHandlesPathologicalAndUnicodeQueries() {
+        let pathological = "10 km " + String(repeating: "to ", count: 200)
+        XCTAssertTrue(CalculatorProvider.convert(pathological).isEmpty)
+        XCTAssertTrue(CalculatorProvider.convert("safari").isEmpty)
+        XCTAssertEqual(CalculatorProvider.convert("5′10″ to cm").first?.result, "177.8 cm")
+        XCTAssertEqual(CalculatorProvider.convert("1000 µm to mm").first?.result, "1 mm")
+        XCTAssertEqual(CalculatorProvider.convert("10 m² to ft²").first?.result, "107.64 ft²")
+        XCTAssertEqual(CalculatorProvider.convert("1000 Ω to kΩ").first?.result, "1 kΩ")
+    }
+
+    func testCalculatorParserHandlesTenThousandTermsAndGuardsRecursionDepth() throws {
+        let terms = (1...10_000).map(String.init).joined(separator: ",")
+        var sumParser = CalculatorParser(expression: "sum(\(terms))")
+        XCTAssertEqual(try sumParser.parse(), 50_005_000, accuracy: 0.0001)
+
+        var implicitE = CalculatorParser(expression: "2e")
+        XCTAssertEqual(try implicitE.parse(), 2 * M_E, accuracy: 1e-12)
+
+        var radical = CalculatorParser(expression: "2√9 + 1_000.25")
+        XCTAssertEqual(try radical.parse(), 1006.25, accuracy: 1e-12)
+
+        let deepParens = String(repeating: "(", count: 500) + "1" + String(repeating: ")", count: 500)
+        var deepParser = CalculatorParser(expression: deepParens)
+        XCTAssertThrowsError(try deepParser.parse())
+
+        let deepUnary = String(repeating: "-", count: 500) + "1"
+        var unaryParser = CalculatorParser(expression: deepUnary)
+        XCTAssertThrowsError(try unaryParser.parse())
+    }
 }

@@ -70,4 +70,29 @@ final class OperationCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.update(id: provisioning, phase: .provisioning, progress: nil))
         XCTAssertTrue(coordinator.update(id: provisioning, phase: .processing, progress: nil))
     }
+
+    func testTerminalOperationsAreBoundedWhileActiveOperationsStayRetained() {
+        let coordinator = OperationCoordinator()
+        let activeIDs = (0..<5).map { _ in coordinator.start() }
+        var terminalIDs: [UUID] = []
+        terminalIDs.reserveCapacity(300)
+        for index in 0..<300 {
+            let id = coordinator.start()
+            let phase: OperationPhase = index % 3 == 0 ? .failed : (index % 3 == 1 ? .cancelled : .completed)
+            if phase == .completed {
+                XCTAssertTrue(coordinator.update(id: id, phase: .processing, progress: nil))
+            }
+            XCTAssertTrue(coordinator.update(id: id, phase: phase, progress: nil))
+            terminalIDs.append(id)
+        }
+        for id in activeIDs {
+            XCTAssertEqual(coordinator.snapshot(id: id)?.phase, .assessing)
+        }
+        for id in terminalIDs.prefix(44) {
+            XCTAssertNil(coordinator.snapshot(id: id))
+        }
+        for id in terminalIDs.suffix(256) {
+            XCTAssertNotNil(coordinator.snapshot(id: id))
+        }
+    }
 }

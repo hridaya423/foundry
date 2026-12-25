@@ -13,15 +13,20 @@ struct MediaDownloadsView: View {
     var siteIcons = true
 
     @State private var notice: MediaDownloadItem?
-    @State private var noticedCompletions: Set<UUID> = []
+    @State private var noticeFiles: [URL] = []
     @State private var noticeDismissTask: Task<Void, Never>?
     @State private var isDropTargeted = false
 
     static func statusText(for manager: MediaDownloadManager) -> String? {
-        let active = manager.items.filter { $0.status == .active }
-        guard active.isEmpty == false else { return nil }
-        let speed = active.compactMap(\.progress.speedBytesPerSecond).reduce(0, +)
-        let count = String(localized: "\(active.count) downloading")
+        let activeIDs = manager.activeIDs
+        guard activeIDs.isEmpty == false else { return nil }
+        var speed = 0.0
+        for id in activeIDs {
+            if let itemSpeed = manager.entry(for: id)?.item.progress.speedBytesPerSecond {
+                speed += itemSpeed
+            }
+        }
+        let count = String(localized: "\(activeIDs.count) downloading")
         guard speed > 0 else { return count }
         return count + " · " + ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .binary) + "/s"
     }
@@ -37,14 +42,6 @@ struct MediaDownloadsView: View {
         }
     }
 
-    private var activeItems: [MediaDownloadItem] {
-        manager.items.filter { $0.status == .active }
-    }
-
-    private var recentItems: [MediaDownloadItem] {
-        manager.items.filter { $0.status != .active }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             if let message = manager.composerMessage {
@@ -53,7 +50,7 @@ struct MediaDownloadsView: View {
                     .padding(.top, 12)
             }
 
-            if manager.items.isEmpty {
+            if manager.hasItems == false {
                 emptyState
             } else {
                 queue
@@ -77,26 +74,26 @@ struct MediaDownloadsView: View {
         .onDrop(of: [.url, .plainText], isTargeted: $isDropTargeted) { providers in
             receiveDroppedLinks(providers)
         }
-        .onAppear {
-            noticedCompletions = Set(manager.items.filter { $0.status == .completed }.map(\.id))
-        }
-        .onChange(of: manager.items) { _, items in
-            if let newest = items.first(where: { $0.status == .completed && noticedCompletions.contains($0.id) == false }) {
-                noticedCompletions.insert(newest.id)
-                showNotice(newest)
-            }
-            noticedCompletions = noticedCompletions.intersection(Set(items.map(\.id)))
+        .onChange(of: manager.completionSequence) { _, _ in
+            guard let id = manager.lastCompletedID,
+                  let item = manager.item(for: id),
+                  item.status == .completed else { return }
+            showNotice(item)
         }
     }
 
     private func showNotice(_ item: MediaDownloadItem) {
         noticeDismissTask?.cancel()
+        noticeFiles = item.progress.outputURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
         notice = item
         performHaptic()
         noticeDismissTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(6))
             guard Task.isCancelled == false else { return }
-            withAnimation(FoundryTheme.Motion.overlayOut) { notice = nil }
+            withAnimation(FoundryTheme.Motion.overlayOut) {
+                notice = nil
+                noticeFiles = []
+            }
         }
     }
 
@@ -116,11 +113,10 @@ struct MediaDownloadsView: View {
                     .foregroundStyle(FoundryTheme.textTertiary)
             }
             Spacer(minLength: 8)
-            let files = item.progress.outputURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
-            if files.isEmpty == false {
-                Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting(files); notice = nil }
+            if noticeFiles.isEmpty == false {
+                Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting(noticeFiles); notice = nil }
                     .buttonStyle(FoundryQuietButtonStyle())
-                if files.count == 1, let file = files.first {
+                if noticeFiles.count == 1, let file = noticeFiles.first {
                     Button("Open") { NSWorkspace.shared.open(file); notice = nil }
                         .buttonStyle(FoundryQuietButtonStyle())
                 }
@@ -151,13 +147,56 @@ struct MediaDownloadsView: View {
     private var queue: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 18) {
-                    if activeItems.isEmpty == false {
-                        downloadSection(title: "Active", items: activeItems)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    let activeIDs = manager.activeIDs
+                    let recentIDs = manager.recentIDs
+                    if activeIDs.isEmpty == false {
+                        sectionHeader(title: "Active", count: activeIDs.count, canClear: false)
+                        let firstActive = activeIDs.last
+                        let lastActive = activeIDs.first
+                        ForEach(activeIDs.reversed(), id: \.self) { id in
+                            if let entry = manager.entry(for: id) {
+                                MediaDownloadRow(
+                                    entry: entry,
+                                    isSelected: manager.selectedID == id,
+                                    siteIcons: siteIcons,
+                                    isFirst: id == firstActive,
+                                    isLast: id == lastActive,
+                                    select: { manager.selectedID = manager.selectedID == id ? nil : id },
+                                    cancel: cancel,
+                                    retry: retry,
+                                    redownload: { _ = start(entry.item.sourceURL) },
+                                    notify: notify,
+                                    remove: { manager.remove(id: id) }
+                                )
+                                .id(id)
+                            }
+                        }
                     }
 
-                    if recentItems.isEmpty == false {
-                        downloadSection(title: "Recent", items: recentItems, canClear: true)
+                    if recentIDs.isEmpty == false {
+                        sectionHeader(title: "Recent", count: recentIDs.count, canClear: true)
+                            .padding(.top, activeIDs.isEmpty ? 0 : 18)
+                        let firstRecent = recentIDs.last
+                        let lastRecent = recentIDs.first
+                        ForEach(recentIDs.reversed(), id: \.self) { id in
+                            if let entry = manager.entry(for: id) {
+                                MediaDownloadRow(
+                                    entry: entry,
+                                    isSelected: manager.selectedID == id,
+                                    siteIcons: siteIcons,
+                                    isFirst: id == firstRecent,
+                                    isLast: id == lastRecent,
+                                    select: { manager.selectedID = manager.selectedID == id ? nil : id },
+                                    cancel: cancel,
+                                    retry: retry,
+                                    redownload: { _ = start(entry.item.sourceURL) },
+                                    notify: notify,
+                                    remove: { manager.remove(id: id) }
+                                )
+                                .id(id)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 20)
@@ -170,54 +209,28 @@ struct MediaDownloadsView: View {
         }
     }
 
-    private func downloadSection(title: String, items: [MediaDownloadItem], canClear: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(title)
-                    .font(FoundryTheme.micro)
-                    .foregroundStyle(FoundryTheme.textQuaternary)
+    private func sectionHeader(title: String, count: Int, canClear: Bool) -> some View {
+        HStack {
+            Text(title)
+                .font(FoundryTheme.micro)
+                .foregroundStyle(FoundryTheme.textQuaternary)
 
-                Text("\(items.count)")
-                    .font(FoundryTheme.mono)
-                    .foregroundStyle(FoundryTheme.textQuaternary)
+            Text("\(count)")
+                .font(FoundryTheme.mono)
+                .foregroundStyle(FoundryTheme.textQuaternary)
 
-                Spacer()
+            Spacer()
 
-                if canClear {
-                    Button("Clear List") { manager.clearFinished() }
-                        .font(FoundryTheme.caption)
-                        .foregroundStyle(FoundryTheme.textTertiary)
-                        .buttonStyle(FoundryQuietButtonStyle())
-                        .help("Clear finished, failed and cancelled downloads from this list. The files stay on disk.")
-                }
+            if canClear {
+                Button("Clear List") { manager.clearFinished() }
+                    .font(FoundryTheme.caption)
+                    .foregroundStyle(FoundryTheme.textTertiary)
+                    .buttonStyle(FoundryQuietButtonStyle())
+                    .help("Clear finished, failed and cancelled downloads from this list. The files stay on disk.")
             }
-            .padding(.horizontal, 2)
-
-            VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    MediaDownloadRow(item: item, isSelected: manager.selectedID == item.id,
-                        faviconURL: Self.faviconURL(for: item.sourceURL, siteIcons: siteIcons),
-                        cancel: cancel, retry: retry, redownload: { _ = start(item.sourceURL) }, notify: notify) {
-                        manager.remove(id: item.id)
-                    }
-                    .id(item.id)
-                    .onTapGesture { manager.selectedID = manager.selectedID == item.id ? nil : item.id }
-                    .accessibilityHint(item.status == .active ? "" : "Command-Delete removes this row")
-                    if index < items.count - 1 {
-                        Rectangle()
-                            .fill(FoundryTheme.fillHover)
-                            .frame(height: FoundryTheme.hairline)
-                            .padding(.leading, 48)
-                    }
-                }
-            }
-            .background(FoundryTheme.fillHover)
-            .clipShape(RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: FoundryTheme.Radius.overlay, style: .continuous)
-                    .stroke(FoundryTheme.fillTint, lineWidth: 1)
-            )
         }
+        .padding(.horizontal, 2)
+        .padding(.bottom, 8)
     }
 
     private var emptyState: some View {
@@ -293,9 +306,12 @@ struct MediaDownloadsView: View {
 }
 
 private struct MediaDownloadRow: View {
-    let item: MediaDownloadItem
+    let entry: MediaDownloadEntry
     let isSelected: Bool
-    let faviconURL: URL?
+    let siteIcons: Bool
+    let isFirst: Bool
+    let isLast: Bool
+    let select: () -> Void
     let cancel: (UUID) -> Void
     let retry: (MediaDownloadItem) -> Void
     let redownload: () -> Void
@@ -305,71 +321,104 @@ private struct MediaDownloadRow: View {
     @State private var fileError: String?
     @State private var isHovering = false
 
+    private var item: MediaDownloadItem { entry.item }
+    private var faviconURL: URL? { siteIcons ? item.faviconURL : nil }
+
+    private var rowShape: UnevenRoundedRectangle {
+        let top = isFirst ? FoundryTheme.Radius.overlay : 0
+        let bottom = isLast ? FoundryTheme.Radius.overlay : 0
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top,
+            bottomLeadingRadius: bottom,
+            bottomTrailingRadius: bottom,
+            topTrailingRadius: top,
+            style: .continuous
+        )
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
-            leadingIcon
+        let item = entry.item
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                leadingIcon
 
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 8) {
-                    Text(item.progress.title)
-                        .font(FoundryTheme.body)
-                        .foregroundStyle(FoundryTheme.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(item.progress.title)
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 8) {
+                        Text(item.progress.title)
+                            .font(FoundryTheme.body)
+                            .foregroundStyle(FoundryTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(item.progress.title)
 
-                    if let current = item.progress.currentItem, let total = item.progress.totalItems {
-                        Text("\(current) of \(total)")
-                            .font(FoundryTheme.mono)
-                            .foregroundStyle(FoundryTheme.textSecondary)
-                            .padding(.horizontal, 6)
-                            .frame(height: FoundryTheme.Control.glyph)
-                            .background(FoundryTheme.fillTint)
-                            .clipShape(Capsule())
+                        if let current = item.progress.currentItem, let total = item.progress.totalItems {
+                            Text("\(current) of \(total)")
+                                .font(FoundryTheme.mono)
+                                .foregroundStyle(FoundryTheme.textSecondary)
+                                .padding(.horizontal, 6)
+                                .frame(height: FoundryTheme.Control.glyph)
+                                .background(FoundryTheme.fillTint)
+                                .clipShape(Capsule())
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text(statusLabel)
+                            .font(FoundryTheme.micro)
+                            .foregroundStyle(statusColor)
+                            .contentTransition(.numericText())
                     }
 
-                    Spacer(minLength: 4)
-
-                    Text(statusLabel)
-                        .font(FoundryTheme.micro)
-                        .foregroundStyle(statusColor)
-                        .contentTransition(.numericText())
-                }
-
-                if item.status == .active, let fraction = item.progress.fractionCompleted {
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(FoundryTheme.fillTint)
-                        Capsule()
-                            .fill(FoundryTheme.accent)
-                            .scaleEffect(x: max(fraction, 0.01), y: 1, anchor: .leading)
-                            .animation(reduceMotion ? nil : FoundryTheme.Motion.progress, value: fraction)
+                    if item.status == .active, let fraction = item.progress.fractionCompleted {
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(FoundryTheme.fillTint)
+                            Capsule()
+                                .fill(FoundryTheme.accent)
+                                .scaleEffect(x: max(fraction, 0.01), y: 1, anchor: .leading)
+                                .animation(reduceMotion ? nil : FoundryTheme.Motion.progress, value: fraction)
+                        }
+                        .frame(height: FoundryTheme.Control.track)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Download progress")
+                        .accessibilityValue("\(Int(fraction * 100)) percent")
                     }
-                    .frame(height: FoundryTheme.Control.track)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Download progress")
-                    .accessibilityValue("\(Int(fraction * 100)) percent")
-                }
 
-                HStack(spacing: 5) {
-                    Text(fileError ?? detailText)
-                        .font(FoundryTheme.caption)
-                        .foregroundStyle(FoundryTheme.textTertiary)
-                        .lineLimit(item.status == .failed ? 3 : 1)
-                        .textSelection(.enabled)
-                        .help(fileError ?? detailText)
+                    HStack(spacing: 5) {
+                        Text(fileError ?? item.detailText)
+                            .font(FoundryTheme.caption)
+                            .foregroundStyle(FoundryTheme.textTertiary)
+                            .lineLimit(item.status == .failed ? 3 : 1)
+                            .textSelection(.enabled)
+                            .help(fileError ?? item.detailText)
 
-                    Spacer(minLength: 6)
+                        Spacer(minLength: 6)
 
-                    actionButton
+                        actionButton
+                    }
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(RowBackground(isSelected: isSelected, isHovering: isHovering))
+            .animation(reduceMotion ? nil : FoundryTheme.Motion.hover, value: isHovering)
+            .onHover { isHovering = $0 }
+            .onTapGesture(perform: select)
+            .accessibilityHint(item.status == .active ? "" : "Command-Delete removes this row")
+            .contextMenu { rowMenu }
+
+            if isLast == false {
+                Rectangle()
+                    .fill(FoundryTheme.fillHover)
+                    .frame(height: FoundryTheme.hairline)
+                    .padding(.leading, 48)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
-        .background(RowBackground(isSelected: isSelected, isHovering: isHovering))
-        .animation(reduceMotion ? nil : FoundryTheme.Motion.hover, value: isHovering)
-        .onHover { isHovering = $0 }
-        .contextMenu { rowMenu }
+        .background(FoundryTheme.fillHover)
+        .clipShape(rowShape)
+        .overlay(
+            MediaSectionRowBorder(isFirst: isFirst, isLast: isLast, radius: FoundryTheme.Radius.overlay)
+                .stroke(FoundryTheme.fillTint, lineWidth: 1)
+        )
     }
 
     private var leadingIcon: some View {
@@ -453,7 +502,7 @@ private struct MediaDownloadRow: View {
             }
             Button("Redownload") { redownload() }
         }
-        if let url = URL(string: item.sourceURL) {
+        if let url = item.sourcePageURL {
             Button("Open Source Page") { NSWorkspace.shared.open(url) }
             Button("Copy URL") {
                 NSPasteboard.general.copy(item.sourceURL)
@@ -533,42 +582,43 @@ private struct MediaDownloadRow: View {
         case .cancelled: return "Cancelled"
         }
     }
+}
 
-    private var detailText: String {
-        let progress = item.progress
-        if item.status == .completed {
-            return "\(sourceHost)  ·  Saved to \(progress.outputURLs.first?.deletingLastPathComponent().lastPathComponent ?? "download folder")"
-        }
-        if item.status == .cancelled { return "\(sourceHost)  ·  Download cancelled" }
-        if item.status == .failed { return progress.message }
+private struct MediaSectionRowBorder: Shape {
+    let isFirst: Bool
+    let isLast: Bool
+    let radius: CGFloat
 
-        var parts: [String] = []
-        if progress.totalBytes != nil || progress.bytesReceived > 0 {
-            let received = formatBytes(progress.bytesReceived)
-            parts.append(progress.totalBytes.map { "\(received) of \(formatBytes($0))" } ?? received)
+    func path(in rect: CGRect) -> Path {
+        if isFirst && isLast {
+            return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect)
         }
-        if let speed = progress.speedBytesPerSecond, speed > 0 {
-            parts.append("\(formatBytes(Int64(speed)))/s")
+        var path = Path()
+        let r = min(radius, min(rect.width, rect.height) / 2)
+        if isFirst {
+            path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+            path.addArc(center: CGPoint(x: rect.minX + r, y: rect.minY + r), radius: r,
+                        startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+            path.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+            path.addArc(center: CGPoint(x: rect.maxX - r, y: rect.minY + r), radius: r,
+                        startAngle: .degrees(270), endAngle: .degrees(0), clockwise: false)
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        } else if isLast {
+            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+            path.addArc(center: CGPoint(x: rect.maxX - r, y: rect.maxY - r), radius: r,
+                        startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+            path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+            path.addArc(center: CGPoint(x: rect.minX + r, y: rect.maxY - r), radius: r,
+                        startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+        } else {
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
         }
-        if let eta = progress.estimatedTimeRemaining, eta.isFinite {
-            parts.append("\(formatDuration(eta)) remaining")
-        }
-        return parts.isEmpty ? progress.message : parts.joined(separator: "  ·  ")
-    }
-
-    private var sourceHost: String {
-        URL(string: item.sourceURL)?.host?.replacingOccurrences(of: "www.", with: "") ?? "Media"
-    }
-
-    private func formatBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: max(bytes, 0), countStyle: .file)
-    }
-
-    private func formatDuration(_ duration: TimeInterval) -> String {
-        let seconds = max(Int(duration.rounded()), 0)
-        if seconds >= 3_600 {
-            return String(format: "%d:%02d:%02d", seconds / 3_600, (seconds / 60) % 60, seconds % 60)
-        }
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+        return path
     }
 }

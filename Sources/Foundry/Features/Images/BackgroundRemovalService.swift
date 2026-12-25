@@ -195,10 +195,11 @@ struct VisionBackgroundRemovalService: BackgroundRemoving, Sendable {
         return outputURL
     }
 
+    private static let ciContext = CIContext()
+
     private static func writePNG(_ pixelBuffer: CVPixelBuffer, to url: URL) throws {
         let image = CIImage(cvPixelBuffer: pixelBuffer)
-        let context = CIContext()
-        guard let outputImage = context.createCGImage(image, from: image.extent) else {
+        guard let outputImage = ciContext.createCGImage(image, from: image.extent) else {
             throw BackgroundRemovalError.processingFailed("Foundry could not encode the transparent image.")
         }
         guard let destination = CGImageDestinationCreateWithURL(

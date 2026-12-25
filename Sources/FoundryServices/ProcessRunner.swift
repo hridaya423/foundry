@@ -136,8 +136,8 @@ public enum ProcessRunner {
         let stderrPipe = Pipe()
         let stdoutBuffer = LimitedDataBuffer(limit: outputLimit)
         let stderrBuffer = LimitedDataBuffer(limit: outputLimit)
-        let stdoutLines = ProcessOutputLineBuffer(stream: .stdout, limit: outputLimit, handler: onOutput)
-        let stderrLines = ProcessOutputLineBuffer(stream: .stderr, limit: outputLimit, handler: onOutput)
+        let stdoutLines = onOutput.map { ProcessOutputLineBuffer(stream: .stdout, limit: outputLimit, handler: $0) }
+        let stderrLines = onOutput.map { ProcessOutputLineBuffer(stream: .stderr, limit: outputLimit, handler: $0) }
         let termination = DispatchSemaphore(value: 0)
 
         process.executableURL = URL(fileURLWithPath: path)
@@ -148,17 +148,21 @@ public enum ProcessRunner {
         process.standardError = stderrPipe
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if data.isEmpty == false {
-                stdoutBuffer.append(data)
-                stdoutLines.append(data)
+            guard data.isEmpty == false else {
+                handle.readabilityHandler = nil
+                return
             }
+            stdoutBuffer.append(data)
+            stdoutLines?.append(data)
         }
         stderrPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            if data.isEmpty == false {
-                stderrBuffer.append(data)
-                stderrLines.append(data)
+            guard data.isEmpty == false else {
+                handle.readabilityHandler = nil
+                return
             }
+            stderrBuffer.append(data)
+            stderrLines?.append(data)
         }
         process.terminationHandler = { _ in termination.signal() }
 
@@ -191,14 +195,10 @@ public enum ProcessRunner {
         }
 
         clearHandlers(stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
-        let stdoutRemainder = drainWithoutWaiting(stdoutPipe.fileHandleForReading)
-        let stderrRemainder = drainWithoutWaiting(stderrPipe.fileHandleForReading)
-        stdoutBuffer.append(stdoutRemainder)
-        stderrBuffer.append(stderrRemainder)
-        stdoutLines.append(stdoutRemainder)
-        stderrLines.append(stderrRemainder)
-        stdoutLines.finish()
-        stderrLines.finish()
+        drainWithoutWaiting(stdoutPipe.fileHandleForReading, into: stdoutBuffer, lines: stdoutLines, limit: outputLimit)
+        drainWithoutWaiting(stderrPipe.fileHandleForReading, into: stderrBuffer, lines: stderrLines, limit: outputLimit)
+        stdoutLines?.finish()
+        stderrLines?.finish()
 
         let flags = control.flags
         return ProcessResult(
@@ -210,16 +210,33 @@ public enum ProcessRunner {
         )
     }
 
-    /// Reads what is already in the pipe: a background child the command left behind may hold it open for much longer.
-    private static func drainWithoutWaiting(_ handle: FileHandle) -> Data {
+    /// Reads what is already in the pipe without exceeding `limit`: a background child the command left behind may hold it open for much longer.
+    private static func drainWithoutWaiting(_ handle: FileHandle, into buffer: LimitedDataBuffer, lines: ProcessOutputLineBuffer?, limit: Int) {
+        let maxBytes = lines == nil ? buffer.remaining : max(limit, 1)
+        guard maxBytes > 0 else { return }
         let descriptor = handle.fileDescriptor
-        _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
-            let count = read(descriptor, &buffer, buffer.count)
-            guard count > 0 else { return data }
-            data.append(buffer, count: count)
+        let flags = fcntl(descriptor, F_GETFL)
+        if flags >= 0 {
+            _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)
+        }
+        var scratch = [UInt8](repeating: 0, count: min(64 * 1024, maxBytes))
+        var totalRead = 0
+        while totalRead < maxBytes {
+            let toRead = min(scratch.count, maxBytes - totalRead)
+            let count = read(descriptor, &scratch, toRead)
+            if count < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            guard count > 0 else { break }
+            totalRead += count
+            if let lines {
+                let chunk = Data(bytes: scratch, count: count)
+                buffer.append(chunk)
+                lines.append(chunk)
+            } else {
+                buffer.append(scratch, count: count)
+            }
         }
     }
 
@@ -312,10 +329,23 @@ private final class LimitedDataBuffer: Sendable {
         storage.withLock { $0 }
     }
 
+    var remaining: Int {
+        storage.withLock { max(limit - $0.count, 0) }
+    }
+
     func append(_ data: Data) {
         storage.withLock { storage in
             guard storage.count < limit else { return }
             storage.append(data.prefix(limit - storage.count))
+        }
+    }
+
+    func append(_ bytes: [UInt8], count: Int) {
+        storage.withLock { storage in
+            guard storage.count < limit else { return }
+            let accepted = min(count, limit - storage.count)
+            guard accepted > 0 else { return }
+            storage.append(bytes, count: accepted)
         }
     }
 }
@@ -328,10 +358,10 @@ private final class ProcessOutputLineBuffer: Sendable {
 
     private let stream: ProcessOutputLine.Stream
     private let limit: Int
-    private let handler: (@Sendable (ProcessOutputLine) -> Void)?
+    private let handler: @Sendable (ProcessOutputLine) -> Void
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    init(stream: ProcessOutputLine.Stream, limit: Int, handler: (@Sendable (ProcessOutputLine) -> Void)?) {
+    init(stream: ProcessOutputLine.Stream, limit: Int, handler: @escaping @Sendable (ProcessOutputLine) -> Void) {
         self.stream = stream
         self.limit = max(limit, 1)
         self.handler = handler
@@ -356,9 +386,18 @@ private final class ProcessOutputLineBuffer: Sendable {
     }
 
     private func emitCompleteLines(_ state: inout State) {
-        while let newline = state.pending.firstIndex(of: UInt8(ascii: "\n")) {
-            emitLine(state.pending[..<newline])
-            state.pending.removeSubrange(...newline)
+        var lineStart = state.pending.startIndex
+        let end = state.pending.endIndex
+        while lineStart < end, let newline = state.pending[lineStart..<end].firstIndex(of: UInt8(ascii: "\n")) {
+            emitLine(state.pending[lineStart..<newline])
+            lineStart = state.pending.index(after: newline)
+        }
+        if lineStart > state.pending.startIndex {
+            if lineStart == end {
+                state.pending.removeAll(keepingCapacity: true)
+            } else {
+                state.pending.removeSubrange(state.pending.startIndex..<lineStart)
+            }
         }
     }
 
@@ -372,6 +411,6 @@ private final class ProcessOutputLineBuffer: Sendable {
         var line = data
         if line.last == UInt8(ascii: "\r") { line = line.dropLast() }
         guard line.isEmpty == false else { return }
-        handler?(ProcessOutputLine(stream: stream, line: String(decoding: line, as: UTF8.self)))
+        handler(ProcessOutputLine(stream: stream, line: String(decoding: line, as: UTF8.self)))
     }
 }

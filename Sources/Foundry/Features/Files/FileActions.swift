@@ -37,16 +37,21 @@ struct CompressFileAction: ResultAction, Equatable {
         }
     }
 
-    private static func uniqueArchiveDestination(for source: URL) -> URL {
+    static func uniqueArchiveDestination(for source: URL) -> URL {
         let folder = source.deletingLastPathComponent()
         let base = source.lastPathComponent
-        var candidate = folder.appendingPathComponent("\(base).zip")
+        let first = folder.appendingPathComponent("\(base).zip")
+        if FileManager.default.fileExists(atPath: first.path) == false { return first }
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)).map(Set.init)
         var counter = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
-            candidate = folder.appendingPathComponent("\(base) \(counter).zip")
+        while true {
+            let name = "\(base) \(counter).zip"
+            if existing?.contains(name) != true {
+                let candidate = folder.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: candidate.path) == false { return candidate }
+            }
             counter += 1
         }
-        return candidate
     }
 }
 

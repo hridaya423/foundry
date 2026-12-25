@@ -5,25 +5,25 @@ export function createChalkMaterial() {
   const surfaceNormals = new Uint8Array(resolution * resolution * 4);
   const roughness = new Uint8Array(resolution * resolution * 4);
   for (let y = 0; y < resolution; y++) {
+    const v = ((y + 0.5) / resolution - 0.5) * 2;
+    const oneMinusV2 = 1 - v * v;
+    const rowOffset = y * resolution;
     for (let x = 0; x < resolution; x++) {
       const u = ((x + 0.5) / resolution - 0.5) * 2;
-      const v = ((y + 0.5) / resolution - 0.5) * 2;
-      const dx = -0.2 * u * (1 - v * v);
-      const dy = -0.2 * v * (1 - u * u);
-      const normal = new THREE.Vector3(-dx, -dy, 1).normalize();
-      const index = (y * resolution + x) * 4;
-      surfaceNormals.set(
-        [
-          (normal.x * 0.5 + 0.5) * 255,
-          (normal.y * 0.5 + 0.5) * 255,
-          (normal.z * 0.5 + 0.5) * 255,
-          255,
-        ],
-        index,
-      );
+      const nx = 0.2 * u * oneMinusV2;
+      const ny = 0.2 * v * (1 - u * u);
+      const invLen = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+      const index = (rowOffset + x) * 4;
+      surfaceNormals[index] = (nx * invLen * 0.5 + 0.5) * 255;
+      surfaceNormals[index + 1] = (ny * invLen * 0.5 + 0.5) * 255;
+      surfaceNormals[index + 2] = (invLen * 0.5 + 0.5) * 255;
+      surfaceNormals[index + 3] = 255;
       const grain = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
       const value = 235 + (grain - Math.floor(grain)) * 20;
-      roughness.set([value, value, value, 255], index);
+      roughness[index] = value;
+      roughness[index + 1] = value;
+      roughness[index + 2] = value;
+      roughness[index + 3] = 255;
     }
   }
   const normalMap = new THREE.DataTexture(

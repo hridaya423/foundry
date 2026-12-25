@@ -234,20 +234,53 @@ final class PanelSession {
         }
     }
 
+    struct ActionListSnapshot {
+        let selected: [CommandAction]
+        let visible: [CommandAction]
+        let shortcuts: [String: ActionShortcut]
+        let primaryActionID: String?
+        let firstDestructiveActionID: String?
+    }
+
+    func actionListSnapshot() -> ActionListSnapshot {
+        let selected = selectedActions
+        let visible = filteredActions(from: selected)
+        let shortcuts = actionShortcuts(for: selected)
+        let primaryActionID = selected.first?.id
+        let firstDestructiveActionID = visible.contains(where: { $0.isDestructive == false })
+            ? visible.first(where: \.isDestructive)?.id
+            : nil
+        return ActionListSnapshot(
+            selected: selected,
+            visible: visible,
+            shortcuts: shortcuts,
+            primaryActionID: primaryActionID,
+            firstDestructiveActionID: firstDestructiveActionID
+        )
+    }
+
     var visibleActions: [CommandAction] {
+        filteredActions(from: selectedActions)
+    }
+
+    var actionShortcuts: [String: ActionShortcut] {
+        actionShortcuts(for: selectedActions)
+    }
+
+    private func filteredActions(from actions: [CommandAction]) -> [CommandAction] {
         let tokens = actionFilter.lowercased().split(separator: " ")
-        guard tokens.isEmpty == false else { return selectedActions }
-        return selectedActions.filter { action in
+        guard tokens.isEmpty == false else { return actions }
+        return actions.filter { action in
             let title = action.title.lowercased()
             return tokens.allSatisfy { title.contains($0) }
         }
     }
 
-    var actionShortcuts: [String: ActionShortcut] {
+    private func actionShortcuts(for actions: [CommandAction]) -> [String: ActionShortcut] {
         if let featureActions {
             return Dictionary(uniqueKeysWithValues: featureActions.compactMap { action in action.behavior.shortcut.map { (action.id, $0) } })
         }
-        return ActionShortcut.assign(to: selectedActions)
+        return ActionShortcut.assign(to: actions)
     }
 
     func orderedActions(for result: CommandResult) -> [CommandAction] {

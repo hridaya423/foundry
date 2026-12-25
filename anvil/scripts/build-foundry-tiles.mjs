@@ -196,6 +196,7 @@ function simplify(points) {
   }
   return furthest ? [...simplify(points.slice(0, furthest + 1)).slice(0, -1), ...simplify(points.slice(furthest))] : [first, last];
 }
+const round1 = (value) => +value.toFixed(1);
 const tiles = [];
 for (const { name, rings } of contours) {
   const grid = grids[name];
@@ -232,14 +233,14 @@ for (const { name, rings } of contours) {
           letter: name,
           row,
           column,
-          x: x + width / 2,
-          y: y + height / 2,
-          width,
-          height,
-          area,
+          x: round1(x + width / 2),
+          y: round1(y + height / 2),
+          width: round1(width),
+          height: round1(height),
+          area: round1(area),
           full: area > (width - 0.4) * (height - 0.4) - 0.5,
           polygons: polygon.map((ring) =>
-            simplify(ring).map((p) => p.map((v) => +v.toFixed(3))),
+            simplify(ring).map((p) => p.map(round1)),
           ),
         });
       }

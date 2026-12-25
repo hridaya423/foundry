@@ -12,6 +12,13 @@ final class SnippetStateTests: XCTestCase {
         return state
     }
 
+    func testImportBeforeTheLibraryLoadsKeepsExistingSnippets() {
+        let store = InMemorySnippetStore(snippets: [StoredSnippet(title: "Mine", content: "keep")])
+        let state = SnippetState(store: store)
+        XCTAssertEqual(state.add([StoredSnippet(title: "Imported", content: "new")]), 1)
+        XCTAssertEqual(Set(state.items.map(\.title)), ["Mine", "Imported"])
+    }
+
     func testNewSnippetWithAFilterActiveIsTheOneShownAndEdited() {
         let state = makeState([StoredSnippet(title: "Mail", content: "hi", tags: ["work"], updatedAt: Date(timeIntervalSince1970: 1))])
         state.query = "mail"
@@ -60,6 +67,76 @@ final class SnippetStateTests: XCTestCase {
     func testRowSubtitleIsTheFirstNonBlankLine() {
         XCTAssertEqual(SnippetsView.firstLine(of: "\n  Dear team,\nThanks"), "Dear team,")
         XCTAssertEqual(SnippetsView.firstLine(of: ""), "")
+        XCTAssertEqual(SnippetsView.firstLine(of: "   \t \r\n\n"), "")
+        XCTAssertEqual(SnippetsView.firstLine(of: "  hello   \r\nworld"), "hello")
+        XCTAssertEqual(SnippetsView.firstLine(of: "\u{00A0}  trimmed\u{00A0}\u{2028}second"), "trimmed")
+        let huge = "\n  First line   \n" + String(repeating: "abcdef0123456789\n", count: 2_000)
+        XCTAssertEqual(SnippetsView.firstLine(of: huge), "First line")
+    }
+
+    func testResetSkipsUnchangedFileAndReloadsAfterAtomicReplace() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-stamp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("snippets.json")
+        let fileStore = FileSnippetStore(url: url)
+        try fileStore.save([StoredSnippet(id: "s1", title: "Alpha", content: "One")]).get()
+
+        final class TrackingFileStore: SnippetStore, Sendable {
+            let inner: FileSnippetStore
+            let loads = OSAllocatedUnfairLock(initialState: 0)
+            var url: URL { inner.url }
+            init(_ inner: FileSnippetStore) { self.inner = inner }
+            func load() -> [StoredSnippet] {
+                loads.withLock { $0 += 1 }
+                return inner.load()
+            }
+            @discardableResult func save(_ snippets: [StoredSnippet]) -> Result<Void, Error> { inner.save(snippets) }
+        }
+
+        let tracked = TrackingFileStore(fileStore)
+        let state = SnippetState(store: tracked)
+        state.reset()
+        XCTAssertEqual(tracked.loads.withLock { $0 }, 1)
+        XCTAssertEqual(state.items.map(\.title), ["Alpha"])
+
+        state.reset()
+        XCTAssertEqual(tracked.loads.withLock { $0 }, 1, "unchanged file skips reload")
+
+        try fileStore.save([StoredSnippet(id: "s2", title: "Beta", content: "Two")]).get()
+        state.reset()
+        XCTAssertEqual(tracked.loads.withLock { $0 }, 2, "atomic replacement invalidates stamp")
+        XCTAssertEqual(state.items.map(\.title), ["Beta"])
+    }
+
+    func testPanelResetForOpenSkipsSnippetDiskLoad() {
+        final class CountingStore: SnippetStore, Sendable {
+            let url = URL(fileURLWithPath: "/tmp/panel-open-snippets-\(UUID().uuidString).json")
+            let loads = OSAllocatedUnfairLock(initialState: 0)
+            func load() -> [StoredSnippet] {
+                loads.withLock { $0 += 1 }
+                return []
+            }
+            @discardableResult func save(_ snippets: [StoredSnippet]) -> Result<Void, Error> { .success(()) }
+        }
+
+        let diagnostics = DiagnosticsService()
+        let config = ConfigService(diagnostics: diagnostics,
+            url: FileManager.default.temporaryDirectory.appendingPathComponent("foundry-open-\(UUID().uuidString).json"))
+        let store = CountingStore()
+        let state = CommandPanelState.isolated(
+            registry: CommandRegistry(providers: [], usageRanking: UsageRankingStore.scratch(diagnostics), diagnostics: diagnostics,
+                configService: config),
+            actionRunner: ActionRunner.isolated(diagnostics: diagnostics), diagnostics: diagnostics, config: config,
+            snippetStore: store
+        )
+
+        state.resetForOpen()
+        XCTAssertEqual(store.loads.withLock { $0 }, 0)
+
+        state.router.openSnippets()
+        XCTAssertEqual(store.loads.withLock { $0 }, 1)
+        state.shutdown()
     }
 
     func testBrowsingASnippetDoesNotChangeItOrMoveIt() {

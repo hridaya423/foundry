@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import Foundry
 
@@ -67,9 +68,88 @@ final class MediaNetworkPolicyTests: XCTestCase {
         XCTAssertEqual(first.lastPathComponent, "--evil--video-.mp4")
         XCTAssertNotEqual(first, second)
     }
+
+    func testPinnedURLAndRedirectResolveDNSOncePerHop() throws {
+        let locator = CountingMediaNetworkLocator(addresses: ["93.184.216.34"])
+        let policy = MediaNetworkPolicy(locator: locator)
+        let url = URL(string: "https://media.example/video.mp4")!
+
+        let pinned = try policy.pinnedURL(for: url)
+        XCTAssertEqual(pinned.url.host, "93.184.216.34")
+        XCTAssertEqual(pinned.host, "media.example")
+        XCTAssertEqual(locator.count, 1)
+
+        let redirected = try policy.pinnedRedirectURL(from: url, to: URL(string: "https://cdn.example/video.mp4")!, count: 0)
+        XCTAssertEqual(redirected.url.host, "93.184.216.34")
+        XCTAssertEqual(redirected.host, "cdn.example")
+        XCTAssertEqual(locator.count, 2)
+    }
+
+    func testRejectsMixedPublicAndPrivateAddressesAndIPv6PrivateRanges() throws {
+        let mixed = MediaNetworkPolicy(locator: StaticMediaNetworkLocator(addresses: ["93.184.216.34", "127.0.0.1"]))
+        XCTAssertThrowsError(try mixed.pinnedURL(for: URL(string: "https://rebind.example/video.mp4")!)) { error in
+            XCTAssertEqual(error as? MediaNetworkPolicyFailure, .blockedDestination)
+        }
+        for v6 in ["::1", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "::ffff:192.168.1.1"] {
+            let policy = MediaNetworkPolicy(locator: StaticMediaNetworkLocator(addresses: [v6]))
+            XCTAssertThrowsError(try policy.pinnedURL(for: URL(string: "https://ipv6.example/video.mp4")!)) { error in
+                XCTAssertEqual(error as? MediaNetworkPolicyFailure, .blockedDestination)
+            }
+        }
+    }
+
+    func testAsyncDNSResolutionRunsOffMainThreadAndReturnsPinnedURL() async throws {
+        let locator = ThreadRecordingMediaNetworkLocator(addresses: ["93.184.216.34"])
+        let policy = MediaNetworkPolicy(locator: locator)
+        let url = URL(string: "https://media.example/video.mp4")!
+
+        let pinned = try await policy.pinnedURLAsync(for: url)
+
+        XCTAssertEqual(pinned.url.host, "93.184.216.34")
+        XCTAssertEqual(pinned.host, "media.example")
+        XCTAssertEqual(locator.count, 1)
+        XCTAssertFalse(locator.ranOnMainThread)
+    }
 }
 
 private struct StaticMediaNetworkLocator: MediaNetworkAddressLocating {
     let addresses: [String]
     func addresses(for _: String) -> [String] { addresses }
+}
+
+private final class CountingMediaNetworkLocator: MediaNetworkAddressLocating {
+    private let addressesList: [String]
+    private let calls = OSAllocatedUnfairLock(initialState: 0)
+
+    init(addresses: [String]) {
+        self.addressesList = addresses
+    }
+
+    var count: Int { calls.withLock { $0 } }
+
+    func addresses(for _: String) -> [String] {
+        calls.withLock { $0 += 1 }
+        return addressesList
+    }
+}
+
+private final class ThreadRecordingMediaNetworkLocator: MediaNetworkAddressLocating {
+    private let addressesList: [String]
+    private let state = OSAllocatedUnfairLock(initialState: (count: 0, onMain: false))
+
+    init(addresses: [String]) {
+        self.addressesList = addresses
+    }
+
+    var count: Int { state.withLock { $0.count } }
+    var ranOnMainThread: Bool { state.withLock { $0.onMain } }
+
+    func addresses(for _: String) -> [String] {
+        let isMain = Thread.isMainThread
+        state.withLock {
+            $0.count += 1
+            if isMain { $0.onMain = true }
+        }
+        return addressesList
+    }
 }

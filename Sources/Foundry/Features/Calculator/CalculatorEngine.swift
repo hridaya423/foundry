@@ -90,16 +90,24 @@ struct CalculatorParser {
         case trailingInput
         case divisionByZero
         case invalidFactorial
+        case expressionTooDeep
     }
 
-    private let characters: [Character]
+    private static let maxDepth = 128
+    private static let powersOfTen: [Double] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+    ]
+
+    private let bytes: [UInt8]
     private let variables: [String: Double]
     private var index = 0
+    private var depth = 0
     private var lastWasPercent = false
     private var termIsPercent = false
 
     init(expression: String, variables: [String: Double] = [:]) {
-        self.characters = Array(expression)
+        self.bytes = Array(expression.utf8)
         self.variables = variables
     }
 
@@ -115,13 +123,17 @@ struct CalculatorParser {
     }
 
     private mutating func parseExpression() throws -> Double {
+        depth += 1
+        defer { depth -= 1 }
+        guard depth <= Self.maxDepth else { throw ParseError.expressionTooDeep }
+
         var value = try parseTerm()
         while true {
             skipSpaces()
-            if consume("+") {
+            if consumeByte(0x2B) { // '+'
                 let term = try parseTerm()
                 value += termIsPercent ? value * term : term
-            } else if consume("-") {
+            } else if consumeByte(0x2D) { // '-'
                 let term = try parseTerm()
                 value -= termIsPercent ? value * term : term
             } else {
@@ -135,13 +147,13 @@ struct CalculatorParser {
         var isPercent = lastWasPercent
         while true {
             skipSpaces()
-            if consume("*") {
+            if consumeByte(0x2A) { // '*'
                 value *= try parseUnary()
-            } else if consume("/") {
+            } else if consumeByte(0x2F) { // '/'
                 let divisor = try parseUnary()
                 guard divisor != 0 else { throw ParseError.divisionByZero }
                 value /= divisor
-            } else if consume("%") {
+            } else if consumeByte(0x25) { // '%'
                 let divisor = try parseUnary()
                 guard divisor != 0 else { throw ParseError.divisionByZero }
                 value = value.truncatingRemainder(dividingBy: divisor)
@@ -157,15 +169,25 @@ struct CalculatorParser {
 
     private mutating func parseUnary() throws -> Double {
         skipSpaces()
-        if consume("+") { return try parseUnary() }
-        if consume("-") { return -(try parseUnary()) }
+        if consumeByte(0x2B) { // '+'
+            depth += 1
+            defer { depth -= 1 }
+            guard depth <= Self.maxDepth else { throw ParseError.expressionTooDeep }
+            return try parseUnary()
+        }
+        if consumeByte(0x2D) { // '-'
+            depth += 1
+            defer { depth -= 1 }
+            guard depth <= Self.maxDepth else { throw ParseError.expressionTooDeep }
+            return -(try parseUnary())
+        }
         return try parsePower()
     }
 
     private mutating func parsePower() throws -> Double {
         var value = try parseRadical()
         skipSpaces()
-        if consume("^") {
+        if consumeByte(0x5E) { // '^'
             value = pow(value, try parseUnary())
             lastWasPercent = false
         }
@@ -174,7 +196,10 @@ struct CalculatorParser {
 
     private mutating func parseRadical() throws -> Double {
         skipSpaces()
-        if consume("√") {
+        if consumeRadical() {
+            depth += 1
+            defer { depth -= 1 }
+            guard depth <= Self.maxDepth else { throw ParseError.expressionTooDeep }
             let value = sqrt(try parseRadical())
             lastWasPercent = false
             return value
@@ -187,7 +212,7 @@ struct CalculatorParser {
         lastWasPercent = false
         while true {
             skipSpaces()
-            if consume("!") {
+            if consumeByte(0x21) { // '!'
                 value = try factorial(value)
                 lastWasPercent = false
             } else if consumePostfixPercent() {
@@ -202,17 +227,17 @@ struct CalculatorParser {
     private mutating func parsePrimary() throws -> Double {
         skipSpaces()
 
-        if consume("(") {
+        if consumeByte(0x28) { // '('
             let value = try parseExpression()
             skipSpaces()
-            guard consume(")") else { throw ParseError.expectedClosingParenthesis }
+            guard consumeByte(0x29) else { throw ParseError.expectedClosingParenthesis }
             return value
         }
 
         if currentIsLetter {
-            let identifier = parseIdentifier().lowercased()
+            let identifier = parseIdentifierLowercased()
             skipSpaces()
-            if consume("(") {
+            if consumeByte(0x28) { // '('
                 let arguments = try parseArguments()
                 return try evaluateFunction(identifier, arguments)
             }
@@ -224,14 +249,14 @@ struct CalculatorParser {
 
     private mutating func parseArguments() throws -> [Double] {
         skipSpaces()
-        if consume(")") { return [] }
+        if consumeByte(0x29) { return [] } // ')'
 
         var arguments: [Double] = []
         while true {
             arguments.append(try parseExpression())
             skipSpaces()
-            if consume(")") { return arguments }
-            guard consume(",") else { throw ParseError.expectedClosingParenthesis }
+            if consumeByte(0x29) { return arguments } // ')'
+            guard consumeByte(0x2C) else { throw ParseError.expectedClosingParenthesis } // ','
         }
     }
 
@@ -239,48 +264,117 @@ struct CalculatorParser {
         skipSpaces()
         let start = index
         var hasDecimalPoint = false
+        var hasDigit = false
+        var hasUnderscore = false
+        var hasExponent = false
+        var significand: UInt64 = 0
+        var totalDigits = 0
+        var fracDigits = 0
+        var nonZeroSeen = false
 
-        while isAtEnd == false {
-            let character = characters[index]
-            if character == ".", hasDecimalPoint == false {
+        while index < bytes.count {
+            let b = bytes[index]
+            if b >= 0x30 && b <= 0x39 {
+                hasDigit = true
+                let digit = UInt64(b - 0x30)
+                if digit != 0 || nonZeroSeen {
+                    nonZeroSeen = true
+                    totalDigits += 1
+                    if totalDigits <= 15 {
+                        significand = significand &* 10 &+ digit
+                    }
+                }
+                if hasDecimalPoint { fracDigits += 1 }
+                index += 1
+            } else if b == 0x2E && hasDecimalPoint == false { // '.'
                 hasDecimalPoint = true
                 index += 1
-            } else if character.isNumber || character == "_" {
+            } else if b == 0x5F { // '_'
+                hasUnderscore = true
                 index += 1
             } else {
                 break
             }
         }
 
-        if isAtEnd == false, characters[index].lowercased() == "e", index > start {
+        if index < bytes.count, (bytes[index] | 0x20) == 0x65, index > start { // 'e'/'E'
             let exponentStart = index
             index += 1
-            if isAtEnd == false, characters[index] == "+" || characters[index] == "-" {
+            if index < bytes.count, bytes[index] == 0x2B || bytes[index] == 0x2D {
                 index += 1
             }
-
             let digitsStart = index
-            while isAtEnd == false, characters[index].isNumber {
+            while index < bytes.count, bytes[index] >= 0x30 && bytes[index] <= 0x39 {
                 index += 1
             }
-
             if digitsStart == index {
                 index = exponentStart
+            } else {
+                hasExponent = true
             }
         }
 
-        guard index > start else { throw ParseError.expectedNumber }
-        let number = String(characters[start..<index]).replacingOccurrences(of: "_", with: "")
-        guard let value = Double(number) else { throw ParseError.expectedNumber }
+        guard index > start, hasDigit else { throw ParseError.expectedNumber }
+
+        if hasExponent == false && totalDigits <= 15 && fracDigits <= 15 {
+            if fracDigits == 0 {
+                return Double(significand)
+            }
+            return Double(significand) / Self.powersOfTen[fracDigits]
+        }
+
+        let numberString: String
+        if hasUnderscore {
+            var filtered: [UInt8] = []
+            filtered.reserveCapacity(index - start)
+            for i in start..<index where bytes[i] != 0x5F {
+                filtered.append(bytes[i])
+            }
+            numberString = String(decoding: filtered, as: UTF8.self)
+        } else {
+            numberString = String(decoding: bytes[start..<index], as: UTF8.self)
+        }
+        guard let value = Double(numberString) else { throw ParseError.expectedNumber }
         return value
     }
 
-    private mutating func parseIdentifier() -> String {
+    private mutating func parseIdentifierLowercased() -> String {
         let start = index
-        while isAtEnd == false, characters[index].isLetter || characters[index].isNumber || characters[index] == "_" {
-            index += 1
+        var hasUpper = false
+        var hasNonASCII = false
+        while index < bytes.count {
+            let b = bytes[index]
+            if b < 0x80 {
+                if (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F {
+                    index += 1
+                } else if b >= 0x41 && b <= 0x5A {
+                    hasUpper = true
+                    index += 1
+                } else {
+                    break
+                }
+            } else {
+                guard let (scalar, len) = decodeScalar(at: index),
+                      scalar.properties.isAlphabetic || scalar.properties.numericType != nil else {
+                    break
+                }
+                hasNonASCII = true
+                index += len
+            }
         }
-        return String(characters[start..<index])
+        if hasNonASCII {
+            return String(decoding: bytes[start..<index], as: UTF8.self).lowercased()
+        }
+        if hasUpper == false {
+            return String(decoding: bytes[start..<index], as: UTF8.self)
+        }
+        var lower: [UInt8] = []
+        lower.reserveCapacity(index - start)
+        for i in start..<index {
+            let b = bytes[i]
+            lower.append((b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b)
+        }
+        return String(decoding: lower, as: UTF8.self)
     }
 
     private func constant(_ identifier: String) throws -> Double {
@@ -373,18 +467,30 @@ struct CalculatorParser {
 
     private func factorial(_ value: Double) throws -> Double {
         guard value >= 0, value <= 170, value.rounded() == value else { throw ParseError.invalidFactorial }
-        if value == 0 { return 1 }
-        return (1...Int(value)).map(Double.init).reduce(1, *)
+        let n = Int(value)
+        if n <= 1 { return 1 }
+        var result = 1.0
+        for i in 2...n {
+            result *= Double(i)
+        }
+        return result
     }
 
-    private mutating func consume(_ character: Character) -> Bool {
-        guard isAtEnd == false, characters[index] == character else { return false }
+    private mutating func consumeByte(_ byte: UInt8) -> Bool {
+        guard index < bytes.count, bytes[index] == byte else { return false }
         index += 1
         return true
     }
 
+    private mutating func consumeRadical() -> Bool {
+        guard index + 2 < bytes.count,
+              bytes[index] == 0xE2, bytes[index + 1] == 0x88, bytes[index + 2] == 0x9A else { return false }
+        index += 3
+        return true
+    }
+
     private mutating func consumePostfixPercent() -> Bool {
-        guard isAtEnd == false, characters[index] == "%" else { return false }
+        guard index < bytes.count, bytes[index] == 0x25 else { return false }
         let nextIndex = nextNonSpaceIndex(after: index)
         guard canStartFactor(at: nextIndex) == false else { return false }
         index += 1
@@ -392,23 +498,47 @@ struct CalculatorParser {
     }
 
     private mutating func skipSpaces() {
-        while isAtEnd == false, characters[index].isWhitespace {
-            index += 1
+        while index < bytes.count {
+            let b = bytes[index]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                index += 1
+            } else if b >= 0x80, let (scalar, len) = decodeScalar(at: index), scalar.properties.isWhitespace {
+                index += len
+            } else {
+                break
+            }
         }
     }
 
     private func nextNonSpaceIndex(after position: Int) -> Int {
         var nextIndex = position + 1
-        while nextIndex < characters.count, characters[nextIndex].isWhitespace {
-            nextIndex += 1
+        while nextIndex < bytes.count {
+            let b = bytes[nextIndex]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                nextIndex += 1
+            } else if b >= 0x80, let (scalar, len) = decodeScalar(at: nextIndex), scalar.properties.isWhitespace {
+                nextIndex += len
+            } else {
+                break
+            }
         }
         return nextIndex
     }
 
     private func canStartFactor(at position: Int) -> Bool {
-        guard position < characters.count else { return false }
-        let character = characters[position]
-        return character == "(" || character == "√" || character == "." || character.isNumber || character.isLetter
+        guard position < bytes.count else { return false }
+        let b = bytes[position]
+        if b < 0x80 {
+            return b == 0x28 || b == 0x2E || (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+        }
+        if position + 2 < bytes.count && b == 0xE2 && bytes[position + 1] == 0x88 && bytes[position + 2] == 0x9A {
+            return true
+        }
+        if let (scalar, _) = decodeScalar(at: position) {
+            return scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+        }
+        return false
     }
 
     private var canStartImplicitFactor: Bool {
@@ -416,11 +546,42 @@ struct CalculatorParser {
     }
 
     private var currentIsLetter: Bool {
-        isAtEnd == false && characters[index].isLetter
+        guard index < bytes.count else { return false }
+        let b = bytes[index]
+        if b < 0x80 {
+            return (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+        }
+        if let (scalar, _) = decodeScalar(at: index) {
+            return scalar.properties.isAlphabetic
+        }
+        return false
     }
 
     private var isAtEnd: Bool {
-        index >= characters.count
+        index >= bytes.count
+    }
+
+    private func decodeScalar(at pos: Int) -> (Unicode.Scalar, Int)? {
+        guard pos < bytes.count else { return nil }
+        let b0 = bytes[pos]
+        if b0 < 0x80 { return (Unicode.Scalar(b0), 1) }
+        var decoder = UTF8()
+        var i = pos
+        struct SliceIter: IteratorProtocol {
+            let bytes: [UInt8]
+            var idx: Int
+            mutating func next() -> UInt8? {
+                guard idx < bytes.count else { return nil }
+                defer { idx += 1 }
+                return bytes[idx]
+            }
+        }
+        var iter = SliceIter(bytes: bytes, idx: i)
+        if case let .scalarValue(scalar) = decoder.decode(&iter) {
+            i = iter.idx
+            return (scalar, i - pos)
+        }
+        return nil
     }
 }
 
