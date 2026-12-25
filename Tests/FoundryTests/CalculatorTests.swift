@@ -211,4 +211,60 @@ final class CalculatorTests: XCTestCase {
         XCTAssertEqual(alone, ["0.5"])
         XCTAssertEqual(modulo, ["1"])
     }
+
+    func testCurrencyFetchesCoalesceShareBaseCacheAndNegativelyCacheFailures() async {
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        let coalescedProvider = CalculatorProvider(
+            rateSource: { _ in
+                requests.withLock { $0 += 1 }
+                try? await Task.sleep(for: .milliseconds(40))
+                return [
+                    FrankfurterRate(quote: "EUR", rate: 0.9, date: "2026-11-09"),
+                    FrankfurterRate(quote: "GBP", rate: 0.8, date: "2026-11-09")
+                ]
+            },
+            rateCache: CurrencyRateCache()
+        )
+
+        await withTaskGroup(of: [CommandResult].self) { group in
+            for _ in 0..<10 {
+                group.addTask {
+                    await coalescedProvider.search(CommandSearchRequest(query: "100 usd"))
+                }
+            }
+            for await results in group {
+                XCTAssertFalse(results.isEmpty)
+            }
+        }
+        XCTAssertEqual(requests.withLock { $0 }, 1, "10 concurrent queries for the same base must coalesce into 1 fetch")
+
+        let specific = await coalescedProvider.search(CommandSearchRequest(query: "100 usd to eur"))
+        XCTAssertEqual(specific.map(\.title), ["€90 Euro"])
+        XCTAssertEqual(requests.withLock { $0 }, 1, "base rate table must be reused across quote filters")
+
+        let failedRequests = OSAllocatedUnfairLock(initialState: 0)
+        let failingProvider = CalculatorProvider(
+            rateSource: { _ in
+                failedRequests.withLock { $0 += 1 }
+                return nil
+            },
+            rateCache: CurrencyRateCache()
+        )
+        let firstFailure = await failingProvider.search(CommandSearchRequest(query: "100 usd to eur"))
+        let secondFailure = await failingProvider.search(CommandSearchRequest(query: "100 usd to gbp"))
+        XCTAssertTrue(firstFailure.isEmpty)
+        XCTAssertTrue(secondFailure.isEmpty)
+        XCTAssertEqual(failedRequests.withLock { $0 }, 1, "failed base lookups must be negatively cached")
+    }
+
+    func testDigitlessConstantAndUnicodeExpressionsStillEvaluate() async {
+        let piTimesTwo = await titles(for: "pi * 2")
+        let unicodePi = await titles(for: "π * 2")
+        let explicitConstant = await titles(for: "calc pi")
+        let equalsConstant = await titles(for: "=e")
+        XCTAssertTrue(piTimesTwo.first?.hasPrefix("6.28") == true)
+        XCTAssertTrue(unicodePi.first?.hasPrefix("6.28") == true)
+        XCTAssertTrue(explicitConstant.first?.hasPrefix("3.14") == true)
+        XCTAssertTrue(equalsConstant.first?.hasPrefix("2.71") == true)
+    }
 }

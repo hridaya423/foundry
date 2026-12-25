@@ -17,14 +17,22 @@ final class TimeConversionProvider: CommandProvider {
     }
 
     private func dateAnswer(for query: String) -> DateMath.Answer? {
+        guard Self.couldBeDateMath(query) else { return nil }
         var calendar = Calendar.current
         calendar.timeZone = localZone()
         return DateMath.answer(for: query, now: now(), calendar: calendar)
     }
 
+    private static func couldBeDateMath(_ query: String) -> Bool {
+        guard query.count >= 6 else { return false }
+        let lowered = query.lowercased()
+        return lowered.contains("day") || lowered.contains("week") || lowered.contains("month") || lowered.contains("year")
+    }
+
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
+        let normalizedQuery = SearchScoring.normalize(request.query)
         if let answer = dateAnswer(for: request.query) {
-            let resultID = "date.\(SearchScoring.normalize(request.query))"
+            let resultID = "date.\(normalizedQuery)"
             return [CommandResult(
                 id: resultID,
                 title: answer.to.value,
@@ -40,8 +48,9 @@ final class TimeConversionProvider: CommandProvider {
             )]
         }
         let conversions = TimeConversionEngine.conversions(for: request.query, now: now(), local: localZone())
+        guard conversions.isEmpty == false else { return [] }
         return conversions.enumerated().map { index, conversion in
-            let resultID = "time.\(index).\(SearchScoring.normalize(request.query))"
+            let resultID = "time.\(index).\(normalizedQuery)"
             var actions: [CommandAction] = []
             if let copyLine = conversion.copyLine {
                 actions.append(CommandAction(id: "\(resultID).copy-line", title: "Copy Conversion", behavior: CopyToClipboardAction(copyLine)))

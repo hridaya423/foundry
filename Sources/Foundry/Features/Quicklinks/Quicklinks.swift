@@ -38,17 +38,22 @@ struct Quicklink: Codable, Identifiable, Hashable, Sendable {
 }
 
 enum QuicklinkTemplate {
-    private static let argumentPattern = #"\{(argument[^}]*|query)\}"#
+    private static let argumentRegex = try! NSRegularExpression(pattern: #"\{(argument[^}]*|query)\}"#, options: .caseInsensitive)
 
     static func argumentRange(in link: String) -> Range<String.Index>? {
-        link.range(of: argumentPattern, options: [.regularExpression, .caseInsensitive])
+        guard link.utf8.contains(123) else { return nil } // '{'
+        let whole = NSRange(link.startIndex..<link.endIndex, in: link)
+        guard let match = argumentRegex.firstMatch(in: link, range: whole) else { return nil }
+        return Range(match.range, in: link)
     }
 
     static func replacingArguments(in link: String, with replacement: String) -> String {
-        link.replacingOccurrences(
-            of: argumentPattern,
-            with: NSRegularExpression.escapedTemplate(for: replacement),
-            options: [.regularExpression, .caseInsensitive]
+        guard link.utf8.contains(123) else { return link } // '{'
+        let whole = NSRange(link.startIndex..<link.endIndex, in: link)
+        return argumentRegex.stringByReplacingMatches(
+            in: link,
+            range: whole,
+            withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
         )
     }
 
@@ -110,17 +115,64 @@ enum QuicklinkTemplate {
     }
 }
 
+struct IndexedQuicklink: Sendable {
+    let link: Quicklink
+    let resultID: String
+    let takesArgument: Bool
+    let isFileSearch: Bool
+    let faviconURL: URL?
+    let normalizedName: String
+    let normalizedKeyword: String
+    let normalizedAliases: [String]
+    let lowerKeywordPrefix: String?
+    let lowerNamePrefix: String?
+    let searchableMask: UInt64
+
+    init(link: Quicklink) {
+        self.link = link
+        self.resultID = "quicklink.\(link.id)"
+        self.takesArgument = link.takesArgument
+        self.isFileSearch = link.link.hasPrefix(QuicklinkProvider.fileSearchLinkPrefix)
+        self.faviconURL = QuicklinkProvider.faviconURL(for: link.link)
+        let normName = SearchScoring.normalize(link.name)
+        let normKeyword = link.keyword.isEmpty ? "" : SearchScoring.normalize(link.keyword)
+        self.normalizedName = normName
+        self.normalizedKeyword = normKeyword
+        self.normalizedAliases = normKeyword.isEmpty ? [] : [normKeyword]
+        self.lowerKeywordPrefix = link.keyword.isEmpty ? nil : link.keyword.lowercased() + " "
+        self.lowerNamePrefix = link.name.isEmpty ? nil : link.name.lowercased() + " "
+        var mask = SearchScoring.characterMask(normName)
+        if normKeyword.isEmpty == false {
+            mask |= SearchScoring.characterMask(normKeyword)
+        }
+        self.searchableMask = mask
+    }
+}
+
 final class QuicklinkStore: Sendable {
     static let shared = QuicklinkStore()
 
+    private struct Cache {
+        let links: [Quicklink]
+        let enabledIndexed: [IndexedQuicklink]
+    }
+
     let url: URL
-    private let cached = OSAllocatedUnfairLock<[Quicklink]?>(initialState: nil)
+    private let cached = OSAllocatedUnfairLock<Cache?>(initialState: nil)
 
     init(url: URL = ConfigService.configURL.deletingLastPathComponent().appendingPathComponent("quicklinks.json")) {
         self.url = url
     }
 
     func load() -> [Quicklink] {
+        loadCache().links
+    }
+
+    func loadEnabledIndexed() -> [IndexedQuicklink] {
+        loadCache().enabledIndexed
+    }
+
+    private func loadCache() -> Cache {
         cached.withLock { cached in
             if let cached { return cached }
             let loaded: [Quicklink]
@@ -134,8 +186,9 @@ final class QuicklinkStore: Sendable {
             } else {
                 loaded = QuicklinkTemplate.defaults
             }
-            cached = loaded
-            return loaded
+            let entry = Cache(links: loaded, enabledIndexed: loaded.filter(\.isEnabled).map(IndexedQuicklink.init))
+            cached = entry
+            return entry
         }
     }
 
@@ -144,12 +197,13 @@ final class QuicklinkStore: Sendable {
     }
 
     func save(_ links: [Quicklink]) throws {
-        guard cached.withLock({ $0 }) != links else { return }
+        guard cached.withLock({ $0?.links }) != links else { return }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(links).write(to: url, options: .atomic)
-        cached.withLock { $0 = links }
+        let entry = Cache(links: links, enabledIndexed: links.filter(\.isEnabled).map(IndexedQuicklink.init))
+        cached.withLock { $0 = entry }
     }
 }
 
@@ -176,51 +230,93 @@ final class QuicklinkProvider: CommandProvider, Sendable {
         secondaryActions: []
     )
 
+    private static let createNormalizedTitle = SearchScoring.normalize(createCommand.title)
+    private static let createNormalizedKeywords = ["new quicklink", "add quicklink"]
+    private static let createSearchableMask: UInt64 = (
+        [createNormalizedTitle] + createNormalizedKeywords
+    ).reduce(0) { $0 | SearchScoring.characterMask($1) }
+
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
         let query = request.query.trimmingCharacters(in: .whitespaces)
         guard query.isEmpty == false else { return [] }
         let prepared = SearchScoring.PreparedQuery(query: query)
-        let create = SearchScoring.match(query: prepared, title: Self.createCommand.title, subtitle: nil, keywords: ["new quicklink", "add quicklink"],
-            aliases: [], sensitivity: request.sensitivity) != nil ? [Self.createCommand] : []
-        return create + store.load().filter(\.isEnabled).compactMap { link in
-            if link.takesArgument, let argument = argument(in: query, for: link) {
-                return result(for: link, argument: argument, aliases: request.customAliases["quicklink.\(link.id)"] ?? [])
-            }
-            let aliases = request.customAliases["quicklink.\(link.id)"] ?? []
-            guard SearchScoring.match(query: prepared, title: link.name, subtitle: nil, keywords: [],
-                aliases: aliases + [link.keyword].filter { !$0.isEmpty }, sensitivity: request.sensitivity) != nil else { return nil }
-            return result(for: link, argument: nil, aliases: aliases)
+        let loweredQuery = query.lowercased()
+        var results: [CommandResult] = []
+        if SearchScoring.matches(
+            prepared,
+            searchableMask: Self.createSearchableMask,
+            normalizedTitle: Self.createNormalizedTitle,
+            normalizedSubtitle: nil,
+            normalizedKeywords: Self.createNormalizedKeywords,
+            normalizedAliases: [],
+            customAliases: [],
+            sensitivity: request.sensitivity
+        ) {
+            results.append(Self.createCommand)
         }
+
+        let enabledEntries = store.loadEnabledIndexed()
+        let hasCustomAliases = request.customAliases.isEmpty == false
+        for entry in enabledEntries {
+            let aliases = hasCustomAliases ? (request.customAliases[entry.resultID] ?? []) : []
+            if entry.takesArgument, let argument = argument(in: query, loweredQuery: loweredQuery, for: entry) {
+                results.append(result(for: entry, argument: argument, aliases: aliases))
+                continue
+            }
+            guard SearchScoring.matches(
+                prepared,
+                searchableMask: entry.searchableMask,
+                normalizedTitle: entry.normalizedName,
+                normalizedSubtitle: nil,
+                normalizedKeywords: [],
+                normalizedAliases: entry.normalizedAliases,
+                customAliases: aliases,
+                sensitivity: request.sensitivity
+            ) else { continue }
+            results.append(result(for: entry, argument: nil, aliases: aliases))
+        }
+        return results
     }
 
     func defaultResults() async -> [CommandResult] { [Self.createCommand] }
 
     func fallbackResults(matching query: String, sensitivity _: SearchSensitivity) async -> [CommandResult] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard query.isEmpty == false, let google = store.load().first(where: { $0.id == "google" && $0.takesArgument && $0.isEnabled }) else { return [] }
+        guard query.isEmpty == false, let google = store.loadEnabledIndexed().first(where: { $0.link.id == "google" && $0.takesArgument }) else {
+            return []
+        }
         return [result(for: google, argument: query, aliases: [])]
     }
 
-    private func argument(in query: String, for link: Quicklink) -> String? {
-        for prefix in [link.keyword, link.name] where prefix.isEmpty == false {
-            guard query.count > prefix.count, query.lowercased().hasPrefix(prefix.lowercased() + " ") else { continue }
-            let argument = query.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+    private func argument(in query: String, loweredQuery: String, for entry: IndexedQuicklink) -> String? {
+        if let prefix = entry.lowerKeywordPrefix, query.count > entry.link.keyword.count, loweredQuery.hasPrefix(prefix) {
+            let argument = query.dropFirst(entry.link.keyword.count).trimmingCharacters(in: .whitespaces)
+            if argument.isEmpty == false { return argument }
+        }
+        if let prefix = entry.lowerNamePrefix, query.count > entry.link.name.count, loweredQuery.hasPrefix(prefix) {
+            let argument = query.dropFirst(entry.link.name.count).trimmingCharacters(in: .whitespaces)
             if argument.isEmpty == false { return argument }
         }
         return nil
     }
 
+    private static let faviconHostRegex = try! NSRegularExpression(pattern: #"https?://[^/{}\s]+"#)
+
     static func faviconURL(for template: String) -> URL? {
-        guard let match = template.range(of: #"https?://[^/{}\s]+"#, options: .regularExpression) else { return nil }
-        return URL(string: "\(template[match])/favicon.ico")
+        guard template.hasPrefix("http") else { return nil }
+        let whole = NSRange(template.startIndex..<template.endIndex, in: template)
+        guard let match = faviconHostRegex.firstMatch(in: template, range: whole),
+              let range = Range(match.range, in: template) else { return nil }
+        return URL(string: "\(template[range])/favicon.ico")
     }
 
     static let fileSearchLinkPrefix = "foundry://files/"
 
-    private func result(for link: Quicklink, argument: String?, aliases: [String]) -> CommandResult {
-        let id = "quicklink.\(link.id)"
+    private func result(for entry: IndexedQuicklink, argument: String?, aliases: [String]) -> CommandResult {
+        let link = entry.link
+        let id = entry.resultID
         let prefix = link.keyword.isEmpty ? link.name : link.keyword
-        let isFileSearch = link.link.hasPrefix(Self.fileSearchLinkPrefix)
+        let isFileSearch = entry.isFileSearch
         let primary: CommandAction
         let title: String
         if isFileSearch {
@@ -231,7 +327,7 @@ final class QuicklinkProvider: CommandProvider, Sendable {
             let expanded = QuicklinkTemplate.target(QuicklinkTemplate.expand(link.link, argument: argument, context: context()))
             let behavior: any ResultAction = link.openWithBundleID.map { OpenURLWithAppAction(url: expanded, bundleID: $0) } ?? OpenURLAction(expanded)
             primary = CommandAction(id: "\(id).open", title: "Open", behavior: behavior)
-        } else if link.takesArgument {
+        } else if entry.takesArgument {
             title = link.name
             primary = CommandAction(id: "\(id).fill", title: "Enter Query", behavior: FillQueryAction("\(prefix) "))
         } else {
@@ -240,15 +336,24 @@ final class QuicklinkProvider: CommandProvider, Sendable {
             let behavior: any ResultAction = link.openWithBundleID.map { OpenURLWithAppAction(url: expanded, bundleID: $0) } ?? OpenURLAction(expanded)
             primary = CommandAction(id: "\(id).open", title: "Open", behavior: behavior)
         }
+        let subtitle = isFileSearch ? "Spotlight file search" : (entry.takesArgument && argument
+            == nil ? "Type \(prefix) then your query" : Self.displayURL(link.link, argument: argument))
+        let searchAliases = link.keyword.isEmpty ? aliases : aliases + [link.keyword]
+        let normalizedAliases = aliases.isEmpty
+            ? entry.normalizedAliases
+            : aliases.map(SearchScoring.normalize) + entry.normalizedAliases
         return CommandResult(
             id: id,
             title: title,
-            subtitle: isFileSearch ? "Spotlight file search" : (link.takesArgument && argument
-                == nil ? "Type \(prefix) then your query" : Self.displayURL(link.link, argument: argument)),
+            subtitle: subtitle,
             icon: CommandIcon(fallback: String(link.name.prefix(2)).uppercased(), systemName: isFileSearch ? "doc.text.magnifyingglass" : "link",
-                remoteIconURL: link.useFavicon == false || siteIcons() == false ? nil : Self.faviconURL(for: link.link)),
-            searchAliases: aliases + [link.keyword].filter { $0.isEmpty == false },
+                remoteIconURL: link.useFavicon == false || siteIcons() == false ? nil : entry.faviconURL),
+            searchAliases: searchAliases,
             searchKeywords: [],
+            normalizedSearchTitle: argument == nil ? entry.normalizedName : SearchScoring.normalize(title),
+            normalizedSearchSubtitle: SearchScoring.normalize(subtitle),
+            normalizedSearchAliases: normalizedAliases,
+            normalizedSearchKeywords: [],
             payload: .quicklink(id: link.id),
             primaryAction: primary,
             secondaryActions: [
