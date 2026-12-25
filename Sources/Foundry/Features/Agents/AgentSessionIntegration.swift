@@ -1,5 +1,120 @@
 import Foundation
 
+enum AgentTimestampParser {
+    private final class LockedISO8601Formatter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter = ISO8601DateFormatter()
+
+        func date(from string: String) -> Date? {
+            lock.withLock { formatter.date(from: string) }
+        }
+    }
+
+    private static let fallbackFormatter = LockedISO8601Formatter()
+
+    static func parseISO8601(_ string: String) -> Date? {
+        if let fast = parseRFC3339ASCII(string) {
+            return fast
+        }
+        return fallbackFormatter.date(from: string)
+    }
+
+    private static func parseRFC3339ASCII(_ string: String) -> Date? {
+        let parsed: Date? = string.utf8.withContiguousStorageIfAvailable { bytes in
+            parseRFC3339Bytes(bytes)
+        } ?? {
+            let array = Array(string.utf8)
+            return array.withUnsafeBufferPointer { parseRFC3339Bytes($0) }
+        }()
+        return parsed
+    }
+
+    private static func parseRFC3339Bytes(_ b: UnsafeBufferPointer<UInt8>) -> Date? {
+        let count = b.count
+        guard count == 20 || count == 24 || count == 25 else { return nil }
+        guard b[4] == 0x2D, b[7] == 0x2D, b[10] == 0x54, b[13] == 0x3A, b[16] == 0x3A else { return nil }
+
+        guard let year = parseDigits4(b[0], b[1], b[2], b[3]),
+              let month = parseDigits2(b[5], b[6]),
+              let day = parseDigits2(b[8], b[9]),
+              let hour = parseDigits2(b[11], b[12]),
+              let minute = parseDigits2(b[14], b[15]),
+              let second = parseDigits2(b[17], b[18]) else {
+            return nil
+        }
+
+        guard (1...12).contains(month),
+              (1...daysInMonth(year: year, month: month)).contains(day),
+              hour <= 23, minute <= 59, second <= 59 else {
+            return nil
+        }
+
+        let offsetSeconds: Int
+        let tzMarker = b[19]
+        if count == 20 && (tzMarker == 0x5A || tzMarker == 0x7A) {
+            offsetSeconds = 0
+        } else if tzMarker == 0x2B || tzMarker == 0x2D {
+            let sign = tzMarker == 0x2B ? 1 : -1
+            let tzHour: Int
+            let tzMinute: Int
+            if count == 25, b[22] == 0x3A,
+               let h = parseDigits2(b[20], b[21]),
+               let m = parseDigits2(b[23], b[24]) {
+                tzHour = h
+                tzMinute = m
+            } else if count == 24,
+                      let h = parseDigits2(b[20], b[21]),
+                      let m = parseDigits2(b[22], b[23]) {
+                tzHour = h
+                tzMinute = m
+            } else {
+                return nil
+            }
+            guard tzHour <= 23, tzMinute <= 59 else { return nil }
+            offsetSeconds = sign * (tzHour * 3_600 + tzMinute * 60)
+        } else {
+            return nil
+        }
+
+        let days = daysFromCivil(year: year, month: month, day: day)
+        let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offsetSeconds
+        return Date(timeIntervalSince1970: TimeInterval(seconds))
+    }
+
+    @inline(__always)
+    private static func parseDigits2(_ d0: UInt8, _ d1: UInt8) -> Int? {
+        guard d0 >= 0x30, d0 <= 0x39, d1 >= 0x30, d1 <= 0x39 else { return nil }
+        return Int(d0 - 0x30) * 10 + Int(d1 - 0x30)
+    }
+
+    @inline(__always)
+    private static func parseDigits4(_ d0: UInt8, _ d1: UInt8, _ d2: UInt8, _ d3: UInt8) -> Int? {
+        guard let hi = parseDigits2(d0, d1), let lo = parseDigits2(d2, d3) else { return nil }
+        return hi * 100 + lo
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2:
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return leap ? 29 : 28
+        default:
+            return 0
+        }
+    }
+
+    private static func daysFromCivil(year y0: Int, month m: Int, day d: Int) -> Int {
+        let y = m <= 2 ? y0 - 1 : y0
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
+    }
+}
+
 struct AgentSessionKey: Codable, Equatable, Hashable, Sendable {
     let provider: AgentProviderKind
     let rawSessionID: String
@@ -181,7 +296,7 @@ struct AgentEventEnvelope: Codable, Equatable, Sendable {
         if let date = try? container.decode(Date.self, forKey: key) { return date }
         if let seconds = try? container.decode(Double.self, forKey: key) { return Date(timeIntervalSince1970: seconds) }
         if let string = try? container.decode(String.self, forKey: key),
-           let date = ISO8601DateFormatter().date(from: string) {
+           let date = AgentTimestampParser.parseISO8601(string) {
             return date
         }
         throw DecodingError.dataCorruptedError(forKey: key, in: container, debugDescription: "Expected an ISO 8601 date or Unix timestamp")
@@ -253,14 +368,27 @@ struct AgentStoreUpdate: Sendable {
     let cards: [AgentSessionCard]
     let accepted: Bool
     let error: String?
+    let revision: UInt64
+
+    init(cards: [AgentSessionCard], accepted: Bool, error: String?, revision: UInt64 = 0) {
+        self.cards = cards
+        self.accepted = accepted
+        self.error = error
+        self.revision = revision
+    }
 }
 
 actor AgentSessionStore {
+    private static let replayLimit = 2_048
+
     private var sessions: [AgentSessionKey: AgentSessionCard] = [:]
     private var observedKeys: Set<AgentSessionKey> = []
     private var recentEventIDs: Set<String> = []
-    private var recentEventOrder: [String] = []
-    private let replayLimit = 2_048
+    private var recentEventRing: [String?] = Array(repeating: nil, count: replayLimit)
+    private var recentEventHead = 0
+    private var cachedSortedCards: [AgentSessionCard] = []
+    private var cardsDirty = false
+    private var revision: UInt64 = 0
 
     func reconcileObserved(_ cards: [AgentSessionCard]) -> [AgentSessionCard] {
         let nextObservedKeys = Set(cards.map { key(for: $0) })
@@ -290,32 +418,34 @@ actor AgentSessionStore {
         }
 
         observedKeys = nextObservedKeys
-        return sortedCards()
+        markMutated()
+        return currentSortedCards()
     }
 
     func apply(_ envelope: AgentEventEnvelope) -> AgentStoreUpdate {
         do {
             _ = try envelope.validated()
         } catch {
-            return AgentStoreUpdate(cards: sortedCards(), accepted: false, error: error.localizedDescription)
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: error.localizedDescription, revision: revision)
         }
 
         let replayID = "\(envelope.provider.rawValue):\(envelope.sessionID):\(envelope.eventID ?? envelope.requestID)"
         guard recentEventIDs.insert(replayID).inserted else {
-            return AgentStoreUpdate(cards: sortedCards(), accepted: false, error: "Duplicate agent event")
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: "Duplicate agent event", revision: revision)
         }
-        recentEventOrder.append(replayID)
-        if recentEventOrder.count > replayLimit {
-            let removed = recentEventOrder.removeFirst()
-            recentEventIDs.remove(removed)
+        if let evicted = recentEventRing[recentEventHead] {
+            recentEventIDs.remove(evicted)
         }
+        recentEventRing[recentEventHead] = replayID
+        recentEventHead += 1
+        if recentEventHead == Self.replayLimit { recentEventHead = 0 }
 
         let key = AgentSessionKey(provider: envelope.provider, rawSessionID: envelope.sessionID)
         if let existing = sessions[key],
            let timestamp = envelope.timestamp,
            let updatedAt = existing.updatedAt,
            timestamp < updatedAt {
-            return AgentStoreUpdate(cards: sortedCards(), accepted: false, error: "Out-of-order agent event")
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: false, error: "Out-of-order agent event", revision: revision)
         }
 
         var card = sessions[key] ?? makeCard(for: envelope, key: key)
@@ -334,15 +464,17 @@ actor AgentSessionStore {
         if case .sessionEnd = envelope.event {
             removeSessionTree(key)
             observedKeys.remove(key)
-            return AgentStoreUpdate(cards: sortedCards(), accepted: true, error: nil)
+            markMutated()
+            return AgentStoreUpdate(cards: currentSortedCards(), accepted: true, error: nil, revision: revision)
         }
         sessions[key] = card
         observedKeys.remove(key)
-        return AgentStoreUpdate(cards: sortedCards(), accepted: true, error: nil)
+        markMutated()
+        return AgentStoreUpdate(cards: currentSortedCards(), accepted: true, error: nil, revision: revision)
     }
 
     func snapshot() -> [AgentSessionCard] {
-        sortedCards()
+        currentSortedCards()
     }
 
     func updateTitle(_ title: String, for key: AgentSessionKey) {
@@ -351,6 +483,23 @@ actor AgentSessionStore {
         card.needsTitleGeneration = false
         card.isGeneratedTitle = true
         sessions[key] = card
+        markMutated()
+    }
+
+    private func markMutated() {
+        cardsDirty = true
+        revision &+= 1
+    }
+
+    private func currentSortedCards() -> [AgentSessionCard] {
+        if cardsDirty {
+            cachedSortedCards = sessions.values.sorted { lhs, rhs in
+                if lhs.status.sortPriority != rhs.status.sortPriority { return lhs.status.sortPriority < rhs.status.sortPriority }
+                return (lhs.updatedAt ?? lhs.startedAt ?? .distantPast) > (rhs.updatedAt ?? rhs.startedAt ?? .distantPast)
+            }
+            cardsDirty = false
+        }
+        return cachedSortedCards
     }
 
     private func key(for card: AgentSessionCard) -> AgentSessionKey {
@@ -436,24 +585,21 @@ actor AgentSessionStore {
         return card
     }
 
-    private func sortedCards() -> [AgentSessionCard] {
-        sessions.values.sorted { lhs, rhs in
-            if lhs.status.sortPriority != rhs.status.sortPriority { return lhs.status.sortPriority < rhs.status.sortPriority }
-            return (lhs.updatedAt ?? lhs.startedAt ?? .distantPast) > (rhs.updatedAt ?? rhs.startedAt ?? .distantPast)
-        }
-    }
-
     private func removeSessionTree(_ key: AgentSessionKey) {
-        var pending = [key.rawSessionID]
-        var removedKeys: Set<AgentSessionKey> = []
-        while let parentID = pending.popLast() {
-            let candidates = sessions.filter { candidateKey, candidate in
-                candidateKey.provider == key.provider && (candidateKey.rawSessionID == parentID || candidate.parentSessionID == parentID)
+        var childrenByParent: [String: [AgentSessionKey]] = [:]
+        for (candidateKey, candidate) in sessions where candidateKey.provider == key.provider {
+            if let parentID = candidate.parentSessionID {
+                childrenByParent[parentID, default: []].append(candidateKey)
             }
-            for (candidateKey, _) in candidates {
-                guard removedKeys.insert(candidateKey).inserted else { continue }
-                pending.append(candidateKey.rawSessionID)
-                sessions.removeValue(forKey: candidateKey)
+        }
+        var pending = [key]
+        var removedKeys: Set<AgentSessionKey> = []
+        while let currentKey = pending.popLast() {
+            guard removedKeys.insert(currentKey).inserted else { continue }
+            sessions.removeValue(forKey: currentKey)
+            observedKeys.remove(currentKey)
+            if let children = childrenByParent[currentKey.rawSessionID] {
+                pending.append(contentsOf: children)
             }
         }
     }

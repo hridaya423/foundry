@@ -46,8 +46,22 @@ struct SnippetExpansionEngine {
         maxBufferLength: Int = 64,
         render: @escaping (StoredSnippet) -> RenderedSnippet = { RenderedSnippet(text: $0.content, cursorOffsetFromEnd: 0) }
     ) {
-        self.snippets = Self.normalized(snippets)
-        self.ambiguousKeywords = Set(Dictionary(grouping: snippets.filter { !$0.keyword.isEmpty }, by: \ .keyword).filter { $0.value.count > 1 }.keys)
+        var byKeyword: [String: StoredSnippet] = [:]
+        byKeyword.reserveCapacity(snippets.count)
+        var ambiguous: Set<String> = []
+        for snippet in snippets where snippet.keyword.isEmpty == false {
+            let keyword = snippet.keyword
+            if let existing = byKeyword[keyword] {
+                ambiguous.insert(keyword)
+                if Self.hasHigherPriority(snippet, than: existing) {
+                    byKeyword[keyword] = snippet
+                }
+            } else {
+                byKeyword[keyword] = snippet
+            }
+        }
+        self.snippets = byKeyword
+        self.ambiguousKeywords = ambiguous
         self.excludedBundleIdentifiers = Set(excludedBundleIdentifiers)
         self.maxBufferLength = max(1, maxBufferLength)
         self.render = render
@@ -101,16 +115,9 @@ struct SnippetExpansionEngine {
         return excludedBundleIdentifiers.contains(currentBundleIdentifier)
     }
 
-    private static func normalized(_ snippets: [StoredSnippet]) -> [String: StoredSnippet] {
-        let ordered = snippets.sorted {
-            if $0.isPinned != $1.isPinned { return $0.isPinned }
-            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
-            return $0.id < $1.id
-        }
-        var result: [String: StoredSnippet] = [:]
-        for snippet in ordered where snippet.keyword.isEmpty == false {
-            result[snippet.keyword] = result[snippet.keyword] ?? snippet
-        }
-        return result
+    private static func hasHigherPriority(_ lhs: StoredSnippet, than rhs: StoredSnippet) -> Bool {
+        if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+        return lhs.id < rhs.id
     }
 }

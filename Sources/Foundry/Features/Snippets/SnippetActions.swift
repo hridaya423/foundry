@@ -5,13 +5,6 @@ import FoundryServices
 
 private let snippetLimit = 65_536
 
-private func recordSnippetUse(id: String, in ctx: ActionContext) {
-    var snippets = ctx.snippetStore.load()
-    guard let index = snippets.firstIndex(where: { $0.id == id }) else { return }
-    snippets[index].recordUse()
-    _ = ctx.snippetStore.save(snippets)
-}
-
 private func snippetTitle(from content: String) -> String {
     let firstLine = content.split(separator: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return firstLine.isEmpty ? "Clipboard Snippet" : String(firstLine.prefix(60))
@@ -29,6 +22,11 @@ private struct RaycastSnippetExport: Encodable {
     let keyword: String?
 }
 
+private struct SnippetDedupKey: Hashable {
+    let title: String
+    let content: String
+}
+
 struct CopySnippetAction: ResultAction, Equatable {
     let id: String
 
@@ -36,13 +34,13 @@ struct CopySnippetAction: ResultAction, Equatable {
     var resultSection: ResultSection? { .snippets }
 
     func perform(_ ctx: ActionContext) async -> CommandOutcome {
-        guard let snippet = ctx.snippetStore.load(
-            ).first(where: { $0.id == id }) else { return .failure(message: String(localized: "Snippet not found"),
-             retryable: false) }
+        guard let snippet = ctx.snippetStore.load().first(where: { $0.id == id }) else {
+            return .failure(message: String(localized: "Snippet not found"), retryable: false)
+        }
         if SnippetRenderer.argumentNames(in: snippet.content).isEmpty == false { return .open(route: .snippet(id: id, then: .copy)) }
         let rendered = SnippetRenderer.render(snippet.content, context: ctx.snippetContext())
         ctx.pasteboard.copy(rendered.text)
-        recordSnippetUse(id: id, in: ctx)
+        _ = ctx.snippetStore.recordUse(snippetID: id)
         return ctx.finish(.copied(content: rendered.text), feedback: .success(String(localized: "Copied to clipboard")))
     }
 }
@@ -54,14 +52,14 @@ struct PasteSnippetAction: ResultAction, Equatable {
     var resultSection: ResultSection? { .snippets }
 
     func perform(_ ctx: ActionContext) async -> CommandOutcome {
-        guard let snippet = ctx.snippetStore.load(
-            ).first(where: { $0.id == id }) else { return .failure(message: String(localized: "Snippet not found"),
-             retryable: false) }
+        guard let snippet = ctx.snippetStore.load().first(where: { $0.id == id }) else {
+            return .failure(message: String(localized: "Snippet not found"), retryable: false)
+        }
         if SnippetRenderer.argumentNames(in: snippet.content).isEmpty == false { return .open(route: .snippet(id: id, then: .insert)) }
         let rendered = SnippetRenderer.render(snippet.content, context: ctx.snippetContext())
         do {
             try ctx.directPasteService.stage(.text(rendered.text), cursorOffset: rendered.cursorOffsetFromEnd)
-            recordSnippetUse(id: id, in: ctx)
+            _ = ctx.snippetStore.recordUse(snippetID: id)
             return ctx.finish(.pasted(content: rendered.text), feedback: .success(String(localized: "Inserted snippet")))
         } catch DirectPasteError.missingTarget {
             return ctx.finish(
@@ -83,9 +81,11 @@ struct DeleteSnippetAction: ResultAction, Equatable {
     var resultSection: ResultSection? { .snippets }
 
     func perform(_ ctx: ActionContext) async -> CommandOutcome {
-        let snippets = ctx.snippetStore.load()
-        guard snippets.contains(where: { $0.id == id }) else { return .failure(message: String(localized: "Snippet not found"), retryable: false) }
-        _ = ctx.snippetStore.save(snippets.filter { $0.id != id })
+        var snippets = ctx.snippetStore.load()
+        let beforeCount = snippets.count
+        snippets.removeAll { $0.id == id }
+        guard snippets.count != beforeCount else { return .failure(message: String(localized: "Snippet not found"), retryable: false) }
+        _ = ctx.snippetStore.save(snippets)
         return ctx.finish(.refreshResults(message: String(localized: "Snippet deleted")), feedback: .success(String(localized: "Snippet deleted")))
     }
 }
@@ -118,6 +118,39 @@ struct ImportSnippetsAction: ResultAction, Equatable {
     var icon: String? { "square.and.arrow.down" }
     var resultSection: ResultSection? { .snippets }
 
+    static func merge(importedData: Data, into existing: [StoredSnippet]) throws -> (snippets: [StoredSnippet], added: Int, skipped: Int) {
+        let imported = try JSONDecoder().decode([RaycastSnippetImport].self, from: importedData)
+        var seen = Set<SnippetDedupKey>(minimumCapacity: existing.count + imported.count)
+        for snippet in existing {
+            seen.insert(SnippetDedupKey(title: snippet.title, content: snippet.content))
+        }
+
+        var additions: [StoredSnippet] = []
+        additions.reserveCapacity(imported.count)
+        var skipped = 0
+
+        for item in imported {
+            let title = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let content = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard title.isEmpty == false, content.isEmpty == false else { skipped += 1; continue }
+            let key = SnippetDedupKey(title: title, content: content)
+            guard seen.contains(key) == false else { skipped += 1; continue }
+            let storedContent = content.count > snippetLimit ? String(content.prefix(snippetLimit)) : content
+            seen.insert(SnippetDedupKey(title: title, content: storedContent))
+            additions.append(StoredSnippet(title: title, content: storedContent, keyword: item.keyword ?? ""))
+        }
+
+        let added = additions.count
+        if additions.isEmpty {
+            return (existing, 0, skipped)
+        }
+        var merged: [StoredSnippet] = []
+        merged.reserveCapacity(added + existing.count)
+        merged.append(contentsOf: additions.reversed())
+        merged.append(contentsOf: existing)
+        return (merged, added, skipped)
+    }
+
     func perform(_ ctx: ActionContext) async -> CommandOutcome {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
@@ -127,28 +160,12 @@ struct ImportSnippetsAction: ResultAction, Equatable {
 
         do {
             let data = try Data(contentsOf: url)
-            let imported = try JSONDecoder().decode([RaycastSnippetImport].self, from: data)
-            var snippets = ctx.snippetStore.load()
-            var added = 0
-            var skipped = 0
-
-            for item in imported {
-                let title = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                let content = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard title.isEmpty == false, content.isEmpty == false else { skipped += 1; continue }
-                if snippets.contains(where: { $0.title == title && $0.content == content }) {
-                    skipped += 1
-                    continue
-                }
-                snippets.insert(StoredSnippet(title: title, content: String(content.prefix(snippetLimit)), keyword: item.keyword ?? ""), at: 0)
-                added += 1
-            }
-
-            if case let .failure(error) = ctx.snippetStore.save(snippets) {
+            let result = try Self.merge(importedData: data, into: ctx.snippetStore.load())
+            if case let .failure(error) = ctx.snippetStore.save(result.snippets) {
                 ctx.diagnostics.log("Failed to save imported snippets: \(error.localizedDescription)")
                 return .failure(message: String(localized: "Could not save imported snippets"), retryable: true)
             }
-            let message = String(localized: "Imported \(added) snippets, skipped \(skipped) duplicates")
+            let message = String(localized: "Imported \(result.added) snippets, skipped \(result.skipped) duplicates")
             ctx.diagnostics.log(message)
             return ctx.finish(.success(message: message), feedback: .success(message))
         } catch {

@@ -351,7 +351,7 @@ enum AgentHookBridge {
         for key in keys {
             if let number = object[key] as? NSNumber { return Date(
                 timeIntervalSince1970: number.doubleValue > 10_000_000_000 ? number.doubleValue / 1_000 : number.doubleValue) }
-            if let string = object[key] as? String, let date = ISO8601DateFormatter().date(from: string) { return date }
+            if let string = object[key] as? String, let date = AgentTimestampParser.parseISO8601(string) { return date }
         }
         return nil
     }

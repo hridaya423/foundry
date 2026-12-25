@@ -85,6 +85,30 @@ final class SnippetExpansionServiceTests: XCTestCase {
         XCTAssertEqual(value.receive(.delimiter(" ")), .ignored)
     }
 
+    func testSinglePassEngineInitMatchesLargeMixedUniqueAndAmbiguousSet() {
+        var snippets: [StoredSnippet] = []
+        snippets.reserveCapacity(1_200)
+        for i in 0..<1_000 {
+            snippets.append(StoredSnippet(id: "u-\(i)", content: "val-\(i)", keyword: ";k\(i)", updatedAt: date.addingTimeInterval(Double(i))))
+        }
+        for i in 0..<100 {
+            snippets.append(StoredSnippet(id: "d1-\(i)", content: "dup1-\(i)", keyword: ";dup\(i)", updatedAt: date))
+            snippets.append(StoredSnippet(id: "d2-\(i)", content: "dup2-\(i)", keyword: ";dup\(i)", updatedAt: date.addingTimeInterval(5)))
+        }
+        snippets.append(StoredSnippet(id: "empty-kw", content: "ignored", keyword: ""))
+
+        var eng = SnippetExpansionEngine(snippets: snippets)
+        for ch in ";k512" { _ = eng.receive(.character(String(ch))) }
+        guard case let .expanded(hit) = eng.receive(.delimiter(" ")) else {
+            return XCTFail("Expected unique keyword to expand")
+        }
+        XCTAssertEqual(hit.snippetID, "u-512")
+        XCTAssertEqual(hit.rendered.text, "val-512")
+
+        for ch in ";dup42" { _ = eng.receive(.character(String(ch))) }
+        XCTAssertEqual(eng.receive(.delimiter(" ")), .ignored)
+    }
+
     func testDeniedConfiguredServiceStartsOnceWhenAccessibilityBecomesGranted() {
         var trusted = false
         var promptCount = 0
