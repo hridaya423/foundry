@@ -112,6 +112,47 @@ final class WindowManagerTests: XCTestCase {
         XCTAssertEqual(cache.element(for: current), "current")
     }
 
+    func testWindowElementCacheHandles2000PIDsAndPerPIDReplacement() {
+        var cache = WindowElementCache<Int>()
+        for pid: pid_t in 1...2_000 {
+            let first = WindowIdentity(pid: pid, windowNumber: "cg:\(pid)")
+            cache.store(Int(pid), for: first)
+        }
+        for pid: pid_t in 1...2_000 {
+            let stale = WindowIdentity(pid: pid, windowNumber: "cg:\(pid)")
+            let fresh = WindowIdentity(pid: pid, windowNumber: "cg:\(pid + 10_000)")
+            XCTAssertEqual(cache.element(for: stale), Int(pid))
+            cache.store(Int(pid) + 10_000, for: fresh)
+            XCTAssertNil(cache.element(for: stale))
+            XCTAssertEqual(cache.element(for: fresh), Int(pid) + 10_000)
+        }
+    }
+
+    func testWindowServerWindowExtractsByOwnerAndMatchesWithinTolerance() {
+        let raw: [[String: Any]] = [
+            [
+                kCGWindowOwnerPID as String: Int(safariPID),
+                kCGWindowNumber as String: UInt32(0),
+                kCGWindowBounds as String: ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(400), "Height": CGFloat(300)]
+            ],
+            [
+                kCGWindowOwnerPID as String: Int(terminalPID),
+                kCGWindowNumber as String: UInt32(99),
+                kCGWindowBounds as String: ["X": CGFloat(100), "Y": CGFloat(50), "Width": CGFloat(800), "Height": CGFloat(600)]
+            ],
+            [
+                kCGWindowOwnerPID as String: Int(safariPID),
+                kCGWindowNumber as String: UInt32(77),
+                kCGWindowBounds as String: ["X": CGFloat(100), "Y": CGFloat(50), "Width": CGFloat(800), "Height": CGFloat(600)]
+            ]
+        ]
+
+        let extracted = WindowServerWindow.extract(from: raw, ownerPID: safariPID)
+        XCTAssertEqual(extracted, [WindowServerWindow(number: 77, bounds: CGRect(x: 100, y: 50, width: 800, height: 600))])
+        XCTAssertEqual(WindowServerWindow.matchingID(for: CGRect(x: 103, y: 47, width: 804, height: 596), in: extracted), 77)
+        XCTAssertNil(WindowServerWindow.matchingID(for: CGRect(x: 105, y: 50, width: 800, height: 600), in: extracted))
+    }
+
     func testRestoreStoreDoesNotCreateHistoryWhenReading() {
         var store = WindowRestoreStore()
         let identity = WindowIdentity(pid: 200, windowNumber: "42")

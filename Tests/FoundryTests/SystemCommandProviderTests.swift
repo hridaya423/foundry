@@ -101,4 +101,16 @@ final class SystemCommandProviderTests: XCTestCase {
             XCTAssertFalse(ToggleHiddenFilesAction.isShown(defaultsOutput: output), output ?? "nil")
         }
     }
+
+    func testCustomAliasesMergeWithoutMutatingCachedResults() async throws {
+        let provider = SystemCommandProvider()
+        let customRequest = CommandSearchRequest(query: "naptime", customAliases: ["system.sleep": ["naptime"]])
+        let customResults = await provider.search(customRequest)
+        let sleepWithCustom = try XCTUnwrap(customResults.first { $0.id == "system.sleep" })
+        XCTAssertTrue(sleepWithCustom.searchAliases.contains("naptime"))
+
+        let plainResults = await provider.results(matching: "sleep")
+        let sleepPlain = try XCTUnwrap(plainResults.first { $0.id == "system.sleep" })
+        XCTAssertFalse(sleepPlain.searchAliases.contains("naptime"))
+    }
 }
