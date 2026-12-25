@@ -72,6 +72,7 @@ export default function ShelfCanvas({ progress, departure, clipboardBelt, toolSe
         created = await module.createShelfScene(canvas!, tiles);
         if (disposed) { created.dispose(); return; }
         await created.compile();
+        await document.fonts.ready;
         await new Promise((resolve) => setTimeout(resolve, 0));
         if (disposed || reduced.matches || compact.matches) { created.dispose(); return; }
         scene = created;
@@ -106,7 +107,7 @@ export default function ShelfCanvas({ progress, departure, clipboardBelt, toolSe
     compact.addEventListener("change", initialize);
     document.addEventListener("visibilitychange", schedule);
     canvas.addEventListener("webglcontextlost", lost);
-    void document.fonts.ready.then(() => { if (!disposed) void initialize(); });
+    void initialize();
     return () => {
       disposed = true;
       stop();
