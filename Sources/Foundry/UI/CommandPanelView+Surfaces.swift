@@ -97,37 +97,34 @@ extension CommandPanelView {
     }
 
     private var actionRows: some View {
-        VStack(spacing: 2) {
-            if state.session.visibleActions.isEmpty {
+        let snapshot = state.session.actionListSnapshot()
+        let selectedActionID = state.session.selectedActionID
+        return VStack(spacing: 2) {
+            if snapshot.visible.isEmpty {
                 Text("No actions match \u{201C}\(state.session.actionFilter)\u{201D}")
                     .font(FoundryTheme.bodySecondary)
                     .foregroundStyle(FoundryTheme.textTertiary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
             }
-            ForEach(state.session.visibleActions, id: \.id) { action in
-                if action.id == firstDestructiveActionID {
+            ForEach(snapshot.visible, id: \.id) { action in
+                if action.id == snapshot.firstDestructiveActionID {
                     Divider().padding(.vertical, 4).padding(.horizontal, 8)
                 }
+                let isSelected = selectedActionID == action.id
                 ActionRow(
                     action: action,
-                    shortcut: action.id == state.session.selectedActions.first?.id ? "↵" : state.session.actionShortcuts[action.id]?.display,
-                    isSelected: state.session.selectedActionID == action.id
+                    shortcut: action.id == snapshot.primaryActionID ? "↵" : snapshot.shortcuts[action.id]?.display,
+                    isSelected: isSelected
                 )
                 .id(action.id)
-                .rowActivation(isSelected: state.session.selectedActionID == action.id) {
+                .rowActivation(isSelected: isSelected) {
                     state.session.select(actionID: action.id)
                     executeSelectedResult()
                 }
             }
         }
         .padding(.horizontal, 8)
-    }
-
-    private var firstDestructiveActionID: String? {
-        let actions = state.session.visibleActions
-        guard actions.contains(where: { $0.isDestructive == false }) else { return nil }
-        return actions.first(where: \.isDestructive)?.id
     }
 
     var trimmedQuery: String {
