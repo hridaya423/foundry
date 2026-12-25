@@ -4,7 +4,7 @@ import FoundryDomain
 
 final class TranslationTests: XCTestCase {
     @MainActor
-    func testDetectedSourceDrivesTheRequestAndSwapUsesIt() async throws {
+    func testDetectedSourceDrivesTheRequestAndSwapUsesIt() async {
         var sources: [String] = []
         let state = TranslatorState(localState: LocalStateStore(), availability: .translationFramework, debounce: .zero, translator: { request in
             await MainActor.run { sources.append(request.source.displayName) }
@@ -12,7 +12,7 @@ final class TranslationTests: XCTestCase {
         })
         XCTAssertEqual(state.sourceLanguage, TranslatorState.detectLanguage)
         state.sourceText = "Bonjour tout le monde, comment allez-vous aujourd’hui ?"
-        try await Task.sleep(for: .milliseconds(100))
+        await waitUntil { sources.isEmpty == false }
         XCTAssertEqual(state.detectedLanguage, "French")
         XCTAssertEqual(sources, ["French"])
         state.swapLanguages()
@@ -49,12 +49,12 @@ final class TranslationTests: XCTestCase {
         let state = TranslatorState(localState: LocalStateStore(), availability: .translationFramework,
             debounce: .zero, translator: { request in .failure(request.text.contains("again") ? .backend("timeout") : .asset) })
         state.sourceText = "hello"
-        try? await Task.sleep(for: .milliseconds(150))
+        await waitUntil { state.translationError != nil }
         XCTAssertNotNil(state.translationError)
         XCTAssertFalse(state.offersAppleIntelligence, "a missing language is fixed in System Settings, not by another model")
 
         state.sourceText = "hello again"
-        try? await Task.sleep(for: .milliseconds(150))
+        await waitUntil { state.offersAppleIntelligence }
         XCTAssertTrue(state.offersAppleIntelligence)
     }
 
