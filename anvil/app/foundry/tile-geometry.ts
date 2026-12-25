@@ -2,6 +2,8 @@ import * as THREE from "three";
 import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 import type { Tile } from "./tile-motion";
 
+export const TILE_BEVEL_SEGMENTS = 3;
+
 export function createTileGeometry(tile: Tile): THREE.BufferGeometry {
   const rings = tile.polygons.map((ring) =>
     ring.map((point) => new THREE.Vector2(point[0] - tile.x, tile.y - point[1])),
@@ -10,27 +12,54 @@ export function createTileGeometry(tile: Tile): THREE.BufferGeometry {
   shape.holes = rings.slice(1).map((ring) => new THREE.Path(ring));
   const outline = rings[0];
   const area = Math.abs(THREE.ShapeUtils.area(outline));
-  const perimeter = outline.reduce(
-    (length, point, index) => length + point.distanceTo(outline[(index + 1) % outline.length]),
-    0,
-  );
+  let perimeter = 0;
+  for (let i = 0; i < outline.length; i++) {
+    const curr = outline[i];
+    const next = outline[(i + 1) % outline.length];
+    perimeter += Math.hypot(next.x - curr.x, next.y - curr.y);
+  }
   let bevel = Math.min(1.7, area / perimeter * 0.65);
-  const points = outline.slice(0, -1);
-  const winding = Math.sign(THREE.ShapeUtils.area(points));
-  for (let i = 0; i < points.length; i++) {
-    const point = points[i];
-    const incoming = point.clone().sub(points[(i + points.length - 1) % points.length]).normalize();
-    const outgoing = points[(i + 1) % points.length].clone().sub(point).normalize();
-    const direction = new THREE.Vector2(-incoming.y - outgoing.y, incoming.x + outgoing.x)
-      .multiplyScalar(winding / (1 + incoming.dot(outgoing)));
-    direction.clampLength(0, Math.SQRT2);
-    for (let j = 0; j < points.length; j++) {
-      const edge = points[(j + 1) % points.length].clone().sub(points[j]);
-      const start = points[j].clone().sub(point);
-      const cross = direction.cross(edge);
+  const count = outline.length - 1;
+  let signedArea2 = 0;
+  for (let i = 0, prev = count - 1; i < count; prev = i++) {
+    signedArea2 += outline[prev].x * outline[i].y - outline[i].x * outline[prev].y;
+  }
+  const winding = Math.sign(signedArea2);
+  for (let i = 0; i < count; i++) {
+    const px = outline[i].x;
+    const py = outline[i].y;
+    const prev = outline[(i + count - 1) % count];
+    const next = outline[(i + 1) % count];
+    let inX = px - prev.x;
+    let inY = py - prev.y;
+    const inLen = Math.hypot(inX, inY) || 1;
+    inX /= inLen;
+    inY /= inLen;
+    let outX = next.x - px;
+    let outY = next.y - py;
+    const outLen = Math.hypot(outX, outY) || 1;
+    outX /= outLen;
+    outY /= outLen;
+    const scale = winding / (1 + inX * outX + inY * outY);
+    let dirX = (-inY - outY) * scale;
+    let dirY = (inX + outX) * scale;
+    const dirLen = Math.hypot(dirX, dirY);
+    if (dirLen > Math.SQRT2) {
+      const clamp = Math.SQRT2 / dirLen;
+      dirX *= clamp;
+      dirY *= clamp;
+    }
+    for (let j = 0; j < count; j++) {
+      const pj = outline[j];
+      const pNext = outline[(j + 1) % count];
+      const edgeX = pNext.x - pj.x;
+      const edgeY = pNext.y - pj.y;
+      const cross = dirX * edgeY - dirY * edgeX;
       if (Math.abs(cross) < 1e-8) continue;
-      const distance = start.cross(edge) / cross;
-      const along = start.cross(direction) / cross;
+      const startX = pj.x - px;
+      const startY = pj.y - py;
+      const distance = (startX * edgeY - startY * edgeX) / cross;
+      const along = (startX * dirY - startY * dirX) / cross;
       if (distance > 1e-5 && along >= 0 && along <= 1)
         bevel = Math.min(bevel, distance * 0.8);
     }
@@ -41,7 +70,7 @@ export function createTileGeometry(tile: Tile): THREE.BufferGeometry {
     bevelThickness: 1.7,
     bevelSize: bevel,
     bevelOffset: -bevel,
-    bevelSegments: 6,
+    bevelSegments: TILE_BEVEL_SEGMENTS,
     steps: 1,
     curveSegments: 1,
   });
