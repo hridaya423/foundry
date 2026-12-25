@@ -187,4 +187,33 @@ final class SearchScoringTests: XCTestCase {
         XCTAssertNil(SearchScoring.payload(in: "kil now", prefixes: ["kill"]))
         XCTAssertNil(SearchScoring.payload(in: "port", prefixes: ["base64"]))
     }
+
+    func testPreparedPayloadAndNormalizedCustomAliasesMatchUnpreparedBehavior() {
+        let prepared = SearchScoring.PreparedQuery(query: "base64!!SGVsbG8=")
+        XCTAssertEqual(
+            SearchScoring.payload(in: "base64!!SGVsbG8=", preparedQuery: prepared, normalizedPrefixes: ["base64", "b64"]),
+            "SGVsbG8="
+        )
+        let query = SearchScoring.PreparedQuery(query: "ship")
+        let title = SearchScoring.normalize("Deploy Project")
+        let mask = SearchScoring.characterMask(title)
+        XCTAssertTrue(SearchScoring.matches(
+            query,
+            searchableMask: mask,
+            normalizedTitle: title,
+            normalizedSubtitle: nil,
+            normalizedAliases: [],
+            normalizedCustomAliases: ["ship"],
+            sensitivity: .medium
+        ))
+        XCTAssertFalse(SearchScoring.matches(
+            query,
+            searchableMask: mask,
+            normalizedTitle: title,
+            normalizedSubtitle: nil,
+            normalizedAliases: [],
+            normalizedCustomAliases: ["other"],
+            sensitivity: .medium
+        ))
+    }
 }

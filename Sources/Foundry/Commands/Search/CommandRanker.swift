@@ -1,11 +1,24 @@
 import Foundation
 import FoundryDomain
+import os
 
 final class CommandRanker: Sendable {
+    private struct NormalizedAliasCache {
+        var sourcePreferences: [String: CommandPreference] = [:]
+        var normalizedAliases: [String: [String]] = [:]
+    }
+
     private let usageRanking: UsageRankingStore
     private let configService: ConfigService?
+    private let aliasCache = OSAllocatedUnfairLock(initialState: NormalizedAliasCache())
 
-    private static let homeLeads = ["foundry.clipboard-history", "foundry.ai", "foundry.snippets", "foundry.emoji-picker", "foundry.file-shelf"]
+    private static let homeLeadRanks: [String: Int] = [
+        "foundry.clipboard-history": 0,
+        "foundry.ai": 1,
+        "foundry.snippets": 2,
+        "foundry.emoji-picker": 3,
+        "foundry.file-shelf": 4
+    ]
 
     init(usageRanking: UsageRankingStore, configService: ConfigService?) {
         self.usageRanking = usageRanking
@@ -13,121 +26,152 @@ final class CommandRanker: Sendable {
     }
 
     func deduplicated(_ candidates: [RankCandidate]) -> [RankCandidate] {
-        var seen = Set<String>()
+        var seen = Set<String>(minimumCapacity: candidates.count)
         return candidates.filter { seen.insert($0.result.id).inserted }
     }
 
     func ordered(_ candidates: [RankCandidate], query: String?) -> [CommandResult] {
-        let preferences = configService?.current.commandPreferences ?? [:]
-        let sensitivity = configService?.current.searchSensitivity ?? .medium
+        let config = configService?.current
+        let preferences = config?.commandPreferences ?? [:]
+        let sensitivity = config?.searchSensitivity ?? .medium
+        let normalizedAliasesByID = normalizedConfiguredAliases(for: preferences)
         let normalizedQuery = query.map { SearchScoring.PreparedQuery(query: $0) }
         let usageBoosts = usageRanking.usageBoosts(for: candidates.map { $0.result.id }, query: query)
+        let normalizedQueryText = normalizedQuery?.normalized
 
-        return candidates
-            .map { candidate in
-                let preference = preferences[candidate.result.id]
-                let configuredAliases = (preference?.aliases ?? []).map(SearchScoring.normalize)
-                let match = normalizedQuery.flatMap { normalizedQuery in
-                    SearchScoring.matchPrepared(
-                        query: normalizedQuery,
-                        normalizedTitle: candidate.result.normalizedSearchTitle,
-                        normalizedSubtitle: candidate.result.normalizedSearchSubtitle,
-                        normalizedKeywords: candidate.result.normalizedSearchKeywords,
-                        normalizedAliases: candidate.result.normalizedSearchAliases + configuredAliases,
-                        sensitivity: sensitivity
-                    )
-                }
-                let base: Double
-                if query == nil {
-                    base = 0
-                } else if let computed = candidate.result.payload.computedScore {
-                    base = computed
-                } else if let match, match.field == .alias, let prepared = normalizedQuery {
-                    let text = prepared.normalized
-                    if match.tier == .aliasExact {
-                        base = configuredAliases.contains(text) ? match.score : SearchMatchTier.titleExact.score
-                    } else if configuredAliases.contains(where: { $0.hasPrefix(text) || text.hasPrefix($0 + " ") }) {
-                        base = match.score
-                    } else {
-                        // A built-in alias may cover only the first word of a longer request.
-                        base = match.matchedTokenCount == prepared.tokenCount ? SearchMatchTier.titlePrefix.score : SearchMatchTier.titleContains.score
-                    }
-                } else {
-                    // Results a provider matched through channels we don't
-                    // re-score (file contents, process tables) sit below the
-                    // weakest real text match.
-                    base = match?.score ?? 0.10
-                }
-                // Frecency contribution is capped below the smallest tier
-                // gap (0.15): it reorders within a tier, never across one.
-                let usage = min(usageBoosts[candidate.result.id] ?? 0, 3.2) * 0.04
-                return RankedResult(
-                    candidate: candidate,
-                    preference: preference,
-                    match: match,
-                    score: candidate.result.payload.computedScore ?? base + usage + (preference?.favoriteRank == nil ? 0 : 0.01),
-                    usageBoost: usageBoosts[candidate.result.id] ?? 0
+        var ranked: [RankedResult] = []
+        ranked.reserveCapacity(candidates.count)
+        let hasPreferences = preferences.isEmpty == false
+        let hasConfiguredAliases = normalizedAliasesByID.isEmpty == false
+        let hasUsageBoosts = usageBoosts.isEmpty == false
+        for index in candidates.indices {
+            let candidate = candidates[index]
+            let result = candidate.result
+            let preference = hasPreferences ? preferences[result.id] : nil
+            let configuredAliases = hasConfiguredAliases ? (normalizedAliasesByID[result.id] ?? []) : []
+            let combinedAliases = configuredAliases.isEmpty
+                ? result.normalizedSearchAliases
+                : result.normalizedSearchAliases + configuredAliases
+            let match = normalizedQuery.flatMap { normalizedQuery in
+                SearchScoring.matchPrepared(
+                    query: normalizedQuery,
+                    normalizedTitle: result.normalizedSearchTitle,
+                    normalizedSubtitle: result.normalizedSearchSubtitle,
+                    normalizedKeywords: result.normalizedSearchKeywords,
+                    normalizedAliases: combinedAliases,
+                    sensitivity: sensitivity
                 )
             }
-            .sorted { lhs, rhs in
-                // Home has no query score — favorites first by rank.
-                if query == nil {
-                    switch (lhs.preference?.favoriteRank, rhs.preference?.favoriteRank) {
-                    case let (lhsRank?, rhsRank?) where lhsRank != rhsRank:
-                        return lhsRank < rhsRank
-                    case (_?, nil):
-                        return true
-                    case (nil, _?):
-                        return false
-                    default:
-                        break
-                    }
-                    if lhs.usageBoost != rhs.usageBoost { return lhs.usageBoost > rhs.usageBoost }
-                    let lhsLead = Self.homeLeads.firstIndex(of: lhs.candidate.result.id) ?? .max
-                    let rhsLead = Self.homeLeads.firstIndex(of: rhs.candidate.result.id) ?? .max
-                    if lhsLead != rhsLead { return lhsLead < rhsLead }
-                } else if lhs.score != rhs.score {
-                    return lhs.score > rhs.score
+            let computedScore = result.payload.computedScore
+            let base: Double
+            if query == nil {
+                base = 0
+            } else if let computed = computedScore {
+                base = computed
+            } else if let match, match.field == .alias, let prepared = normalizedQuery {
+                let text = prepared.normalized
+                if match.tier == .aliasExact {
+                    base = configuredAliases.contains(text) ? match.score : SearchMatchTier.titleExact.score
+                } else if configuredAliases.contains(where: { $0.hasPrefix(text) || text.hasPrefix($0 + " ") }) {
+                    base = match.score
+                } else {
+                    // A built-in alias may cover only the first word of a longer request.
+                    base = match.matchedTokenCount == prepared.tokenCount ? SearchMatchTier.titlePrefix.score : SearchMatchTier.titleContains.score
                 }
-
-                if lhs.candidate.result.payload.computedScore != nil, rhs.candidate.result.payload.computedScore != nil,
-                   lhs.candidate.sourceOrder != rhs.candidate.sourceOrder {
-                    return lhs.candidate.sourceOrder < rhs.candidate.sourceOrder
-                }
-
-                // Deterministic tie-breaks — a strict weak ordering, so the
-                // sort is stable and repeatable.
-                if let normalizedQuery {
-                    let lhsNamed = lhs.candidate.result.normalizedSearchTitle == normalizedQuery.normalized
-                    let rhsNamed = rhs.candidate.result.normalizedSearchTitle == normalizedQuery.normalized
-                    if lhsNamed != rhsNamed { return lhsNamed }
-                }
-                let lhsCovered = lhs.match?.matchedTokenCount ?? 0
-                let rhsCovered = rhs.match?.matchedTokenCount ?? 0
-                if lhsCovered != rhsCovered { return lhsCovered > rhsCovered }
-                let lhsExact = lhs.match?.exactTokenCount ?? 0
-                let rhsExact = rhs.match?.exactTokenCount ?? 0
-                if lhsExact != rhsExact { return lhsExact > rhsExact }
-                let lhsLength = lhs.match?.candidateLength ?? .max
-                let rhsLength = rhs.match?.candidateLength ?? .max
-                if lhsLength != rhsLength { return lhsLength < rhsLength }
-                let titleComparison = lhs.candidate.result.title.localizedCaseInsensitiveCompare(rhs.candidate.result.title)
-                if titleComparison != .orderedSame {
-                    return titleComparison == .orderedAscending
-                }
-                if lhs.candidate.result.id != rhs.candidate.result.id {
-                    return lhs.candidate.result.id < rhs.candidate.result.id
-                }
-                return lhs.candidate.sourceOrder < rhs.candidate.sourceOrder
+            } else {
+                // Results a provider matched through channels we don't
+                // re-score (file contents, process tables) sit below the
+                // weakest real text match.
+                base = match?.score ?? 0.10
             }
-            .map(\.candidate.result)
+            // Frecency contribution is capped below the smallest tier
+            // gap (0.15): it reorders within a tier, never across one.
+            let rawUsageBoost = hasUsageBoosts ? (usageBoosts[result.id] ?? 0) : 0
+            let usage = min(rawUsageBoost, 3.2) * 0.04
+            ranked.append(RankedResult(
+                candidateIndex: index,
+                sourceOrder: candidate.sourceOrder,
+                favoriteRank: preference?.favoriteRank ?? .max,
+                isComputed: computedScore != nil,
+                isExactTitle: normalizedQueryText.map { result.normalizedSearchTitle == $0 } ?? false,
+                matchedTokenCount: match?.matchedTokenCount ?? 0,
+                exactTokenCount: match?.exactTokenCount ?? 0,
+                candidateLength: match?.candidateLength ?? .max,
+                homeLeadRank: query == nil ? (Self.homeLeadRanks[result.id] ?? .max) : .max,
+                score: computedScore ?? base + usage + (preference?.favoriteRank == nil ? 0 : 0.01),
+                usageBoost: rawUsageBoost
+            ))
+        }
+
+        ranked.sort { lhs, rhs in
+            // Home has no query score — favorites first by rank.
+            if query == nil {
+                if lhs.favoriteRank != rhs.favoriteRank {
+                    return lhs.favoriteRank < rhs.favoriteRank
+                }
+                if lhs.usageBoost != rhs.usageBoost { return lhs.usageBoost > rhs.usageBoost }
+                if lhs.homeLeadRank != rhs.homeLeadRank { return lhs.homeLeadRank < rhs.homeLeadRank }
+            } else if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+
+            if lhs.isComputed, rhs.isComputed, lhs.sourceOrder != rhs.sourceOrder {
+                return lhs.sourceOrder < rhs.sourceOrder
+            }
+
+            // Deterministic tie-breaks — a strict weak ordering, so the
+            // sort is stable and repeatable.
+            if lhs.isExactTitle != rhs.isExactTitle { return lhs.isExactTitle }
+            if lhs.matchedTokenCount != rhs.matchedTokenCount { return lhs.matchedTokenCount > rhs.matchedTokenCount }
+            if lhs.exactTokenCount != rhs.exactTokenCount { return lhs.exactTokenCount > rhs.exactTokenCount }
+            if lhs.candidateLength != rhs.candidateLength { return lhs.candidateLength < rhs.candidateLength }
+            let lhsResult = candidates[lhs.candidateIndex].result
+            let rhsResult = candidates[rhs.candidateIndex].result
+            let lhsNorm = lhsResult.normalizedSearchTitle
+            let rhsNorm = rhsResult.normalizedSearchTitle
+            if lhsNorm != rhsNorm {
+                return lhsNorm < rhsNorm
+            }
+            let titleComparison = lhsResult.title.localizedCaseInsensitiveCompare(rhsResult.title)
+            if titleComparison != .orderedSame {
+                return titleComparison == .orderedAscending
+            }
+            if lhsResult.id != rhsResult.id {
+                return lhsResult.id < rhsResult.id
+            }
+            return lhs.sourceOrder < rhs.sourceOrder
+        }
+
+        return ranked.map { candidates[$0.candidateIndex].result }
+    }
+
+    private func normalizedConfiguredAliases(for preferences: [String: CommandPreference]) -> [String: [String]] {
+        guard preferences.isEmpty == false else { return [:] }
+        return aliasCache.withLock { cache in
+            if cache.sourcePreferences == preferences {
+                return cache.normalizedAliases
+            }
+            var normalized: [String: [String]] = [:]
+            for (commandID, preference) in preferences where preference.aliases.isEmpty == false {
+                normalized[commandID] = preference.aliases.map(SearchScoring.normalize)
+            }
+            cache.sourcePreferences = preferences
+            cache.normalizedAliases = normalized
+            return normalized
+        }
     }
 }
 
 private struct RankedResult {
-    let candidate: RankCandidate
-    let preference: CommandPreference?
-    let match: SearchMatch?
+    let candidateIndex: Int
+    let sourceOrder: Int
+    let favoriteRank: Int
+    let isComputed: Bool
+    let isExactTitle: Bool
+    let matchedTokenCount: Int
+    let exactTokenCount: Int
+    let candidateLength: Int
+    let homeLeadRank: Int
     let score: Double
     let usageBoost: Double
 }

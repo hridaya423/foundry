@@ -1,8 +1,15 @@
 import Foundation
 import FoundryDomain
 import FoundryServices
+import os
 
 final class CommandRegistry: Sendable {
+    private struct AliasCache {
+        var sourcePreferences: [String: CommandPreference] = [:]
+        var customAliases: [String: [String]] = [:]
+        var aliasKey: String = ""
+    }
+
     private let providers: [CommandProvider]
     private let usageRanking: UsageRankingStore
     private let diagnostics: DiagnosticsService
@@ -10,6 +17,7 @@ final class CommandRegistry: Sendable {
     private let ranker: CommandRanker
     private let configService: ConfigService?
     private let catalogCache: CommandCatalogCache
+    private let aliasCache = OSAllocatedUnfairLock(initialState: AliasCache())
 
     init(providers: [CommandProvider], usageRanking: UsageRankingStore, diagnostics: DiagnosticsService, configService: ConfigService? = nil) {
         self.providers = providers
@@ -59,14 +67,26 @@ final class CommandRegistry: Sendable {
     }
 
     func immediateSearchPhase(matching query: String) async -> CommandSearchPhase {
+        let config = configService?.current
+        let preferences = config?.commandPreferences ?? [:]
+        let sensitivity = config?.searchSensitivity ?? .medium
+        let snippetInsertAsPrimary = config?.snippetExpansion.insertAsPrimary ?? true
+        let (aliases, aliasKey) = cachedAliases(for: preferences)
         let activeProviders = providers.filter {
             $0.searchPolicy.tier == .immediate && $0.isActive(for: query)
         }
-        let (providerCandidates, timings) = await collectCandidates(query: query, providers: activeProviders, aliases: customAliases,
-            timeout: .milliseconds(80), priority: .userInitiated)
-        let isEnabled = isCommandEnabled
+        let (providerCandidates, timings) = await providerScheduler.search(
+            query: query,
+            providers: activeProviders,
+            aliases: aliases,
+            aliasKey: aliasKey,
+            sensitivity: sensitivity,
+            snippetInsertAsPrimary: snippetInsertAsPrimary,
+            timeout: .milliseconds(80),
+            priority: .userInitiated
+        )
+        let isEnabled = isCommandEnabled(preferences: preferences)
         var candidates = providerCandidates.filter { isEnabled($0.result) }
-        let sensitivity = configService?.current.searchSensitivity ?? .medium
 
         for provider in supplementalProviders {
             candidates.append(contentsOf: provider.supplementalResults(matching: query, sensitivity: sensitivity).enumerated().map { index, result in
@@ -90,19 +110,31 @@ final class CommandRegistry: Sendable {
         initialResults: [CommandResult],
         completedProviderIDs: Set<String> = []
     ) async -> [CommandResult] {
+        let config = configService?.current
+        let preferences = config?.commandPreferences ?? [:]
+        let sensitivity = config?.searchSensitivity ?? .medium
+        let snippetInsertAsPrimary = config?.snippetExpansion.insertAsPrimary ?? true
+        let (aliases, aliasKey) = cachedAliases(for: preferences)
         let activeProviders = providers.filter { $0.isActive(for: query) }
         let providers = activeProviders.filter { provider in
             provider.searchPolicy.tier == .deferred || completedProviderIDs.contains(provider.id) == false
         }
         let collectSpan = diagnostics.startSpan("search.phase2.collect")
-        let (providerCandidates, timings) = await collectCandidates(query: query, providers: providers, aliases: customAliases,
-            timeout: .milliseconds(250), priority: .utility)
+        let (providerCandidates, timings) = await providerScheduler.search(
+            query: query,
+            providers: providers,
+            aliases: aliases,
+            aliasKey: aliasKey,
+            sensitivity: sensitivity,
+            snippetInsertAsPrimary: snippetInsertAsPrimary,
+            timeout: .milliseconds(250),
+            priority: .utility
+        )
         diagnostics.endSpan(collectSpan)
         var candidates = initialResults.enumerated().map { index, result in
             RankCandidate(result: result, providerID: "foundry.immediate", sourceOrder: index)
         }
         candidates.append(contentsOf: providerCandidates)
-        let sensitivity = configService?.current.searchSensitivity ?? .medium
         var existingIDs = Set(candidates.map { $0.result.id })
 
         for provider in supplementalProviders {
@@ -113,7 +145,7 @@ final class CommandRegistry: Sendable {
         }
 
         let rankSpan = diagnostics.startSpan("search.phase2.rank")
-        let isEnabled = isCommandEnabled
+        let isEnabled = isCommandEnabled(preferences: preferences)
         candidates = ranker.deduplicated(candidates.filter { isEnabled($0.result) })
         let isScopedQuery = isMediaQuery(query) || FileSearchProvider.fileQuery(query) != nil
         candidates = scopedCandidates(candidates, query: query)
@@ -276,30 +308,22 @@ final class CommandRegistry: Sendable {
         diagnostics.log("Search providers: \(summary)")
     }
 
-    private func collectCandidates(
-        query: String,
-        providers: [CommandProvider],
-        aliases: [String: [String]],
-        timeout: Duration,
-        priority: TaskPriority
-    ) async -> ([RankCandidate], [ProviderSearchTiming]) {
-        let config = configService?.current
-        return await providerScheduler.search(
-            query: query,
-            providers: providers,
-            aliases: aliases,
-            sensitivity: config?.searchSensitivity ?? .medium,
-            snippetInsertAsPrimary: config?.snippetExpansion.insertAsPrimary ?? true,
-            timeout: timeout,
-            priority: priority
-        )
-    }
-
-
-    private var customAliases: [String: [String]] {
-        Dictionary(uniqueKeysWithValues: (configService?.current.commandPreferences ?? [:]).compactMap { commandID, preference in
-            preference.aliases.isEmpty ? nil : (commandID, preference.aliases)
-        })
+    private func cachedAliases(for preferences: [String: CommandPreference]) -> ([String: [String]], String) {
+        guard preferences.isEmpty == false else { return ([:], "") }
+        return aliasCache.withLock { cache in
+            if cache.sourcePreferences == preferences {
+                return (cache.customAliases, cache.aliasKey)
+            }
+            var customAliases: [String: [String]] = [:]
+            for (commandID, preference) in preferences where preference.aliases.isEmpty == false {
+                customAliases[commandID] = preference.aliases
+            }
+            let aliasKey = CommandProviderScheduler.makeAliasKey(for: customAliases)
+            cache.sourcePreferences = preferences
+            cache.customAliases = customAliases
+            cache.aliasKey = aliasKey
+            return (customAliases, aliasKey)
+        }
     }
 
     private var supplementalProviders: [CommandProvider] {
@@ -308,7 +332,10 @@ final class CommandRegistry: Sendable {
 
     /// Reads the preferences once, then answers for every result in a batch.
     private var isCommandEnabled: (CommandResult) -> Bool {
-        let preferences = configService?.current.commandPreferences ?? [:]
+        isCommandEnabled(preferences: configService?.current.commandPreferences ?? [:])
+    }
+
+    private func isCommandEnabled(preferences: [String: CommandPreference]) -> (CommandResult) -> Bool {
         let settingsDisabled = preferences[CommandSettingsCatalog.systemSettingsID]?.isEnabled == false
         return { result in
             if settingsDisabled, CommandSettingsCatalog.isSystemSettingsPane(result.id) { return false }
