@@ -190,6 +190,21 @@ final class MediaDownloadTests: XCTestCase {
         }
     }
 
+    func testDirectHTTPSDownloadPreservesThePublicTLSHostname() async throws {
+        guard ProcessInfo.processInfo.environment["FOUNDRY_LIVE_MEDIA_TESTS"] == "1" else {
+            throw XCTSkip("Set FOUNDRY_LIVE_MEDIA_TESTS=1 to fetch the public MDN video")
+        }
+        let folder = try FileManager.default.temporaryDirectory(prefix: "foundry-live-media")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = try XCTUnwrap(URL(string: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"))
+        let service = MediaDownloadService(dependencies: .init(destination: folder))
+        _ = try await service.download(urlString: url.absoluteString)
+        let file = folder.appendingPathComponent(url.lastPathComponent)
+        let (reference, response) = try await URLSession(configuration: .ephemeral).data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(try Data(contentsOf: file), reference)
+    }
+
     func testCancellingDirectDownloadCancelsTheUnderlyingRequest() async throws {
         let started = expectation(description: "Server received the request")
         let server = try LocalMediaHTTPServer { _, _ in
