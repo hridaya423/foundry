@@ -98,6 +98,7 @@ final class BackgroundRemovalTests: XCTestCase {
         XCTAssertFalse(source.contains("uv pip install"))
         XCTAssertTrue(BEN2BackgroundRemovalService.assess().setupPlan?.disclosure.contains("SHA-256") == true)
     }
+
     func testShelfDeduplicatesBySelectionID() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

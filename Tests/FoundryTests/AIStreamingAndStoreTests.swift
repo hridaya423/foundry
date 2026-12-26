@@ -724,7 +724,7 @@ final class AIStreamingAndStoreTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-chat-mig-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("ai-chats.json")
-        _ = AIChatStore(url: url).save([])
+        AIChatStore(url: url).save([])
         XCTAssertTrue(FileManager.default.fileExists(atPath: AIChatStore.databaseURL(for: url).path))
         let legacy = AIChatThread(title: "Old", messages: [AIChatMessage(role: .user, content: "hello")])
         try JSONEncoder().encode([legacy]).write(to: url)

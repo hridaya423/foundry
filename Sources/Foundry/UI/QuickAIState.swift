@@ -214,7 +214,8 @@ final class QuickAIState {
     }
 
     private func performQuickAI(prompt: String, persistUserMessage: Bool = true, threadID: UUID, requestID: UUID) async {
-        guard isCurrentQuickAIRequest(requestID, threadID: threadID) else { return }
+        guard isCurrentQuickAIRequest(requestID, threadID: threadID),
+              let index = quickAIThreads.firstIndex(where: { $0.id == threadID }) else { return }
         isQuickAILoading = true
         quickAILastFailedPrompt = nil
         quickAIError = nil
@@ -224,9 +225,9 @@ final class QuickAIState {
         var response = ""
         let clock = ContinuousClock()
         var lastResponsePublication = clock.now
-        let conversationContext = AIConversationContext.build(from: activeThread?.messages ?? [], retrying: !persistUserMessage)
-        let profileID = activeProfileID
-        if persistUserMessage, let index = quickAIThreads.firstIndex(where: { $0.id == threadID }) {
+        let conversationContext = AIConversationContext.build(from: quickAIThreads[index].messages, retrying: !persistUserMessage)
+        let profileID = quickAIThreads[index].providerProfileID
+        if persistUserMessage {
             quickAIThreads[index].messages.append(AIChatMessage(role: .user, content: prompt))
             quickAIThreads[index].updatedAt = .now
             if quickAIThreads[index].title == "New Chat" {
