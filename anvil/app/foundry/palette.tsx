@@ -24,15 +24,19 @@ export default function Palette() {
   const results = search(query);
   const active = Math.min(selected, results.length - 1);
 
+  function resetSearch(value: string) {
+    setQuery(value);
+    setSelected(0);
+    setCopied(false);
+    if (list.current) list.current.scrollTop = 0;
+  }
+
   useEffect(() => {
     const open = () => {
       const element = dialog.current!;
       if (element.open) { element.close(); return; }
-      setQuery("");
-      setSelected(0);
-      setCopied(false);
       element.showModal();
-      list.current!.scrollTop = 0;
+      resetSearch("");
       input.current?.focus();
     };
     const key = (event: globalThis.KeyboardEvent) => {
@@ -74,8 +78,7 @@ export default function Palette() {
       run(results[active]);
     } else if (event.key === "Escape" && query) {
       event.preventDefault();
-      setQuery("");
-      setSelected(0);
+      resetSearch("");
     }
   }
 
@@ -85,7 +88,7 @@ export default function Palette() {
         ref={input}
         className="palette-input"
         value={query}
-        onChange={(event) => { setQuery(event.target.value); setSelected(0); setCopied(false); }}
+        onChange={(event) => resetSearch(event.target.value)}
         onKeyDown={key}
         placeholder="Search pages, sections, or type 24*18"
         aria-label="Search the Foundry site"

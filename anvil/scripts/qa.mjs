@@ -35,11 +35,15 @@ async function settle(page) {
 }
 
 async function checkPalette(page, errors) {
+  if (page.viewportSize().width === 320) await page.setViewportSize({ width: 320, height: 568 });
   await page.keyboard.press("Control+k");
   const palette = page.getByRole("dialog", { name: "Foundry palette" });
   const input = palette.getByRole("combobox");
-  for (const key of ["ArrowUp", "ArrowDown"]) {
-    await input.press(key);
+  const box = await palette.boundingBox();
+  if (box.y + box.height > page.viewportSize().height) errors.push("The palette extends below the viewport");
+  for (const key of ["ArrowUp", "ArrowDown", "ArrowUp", "filter"]) {
+    if (key === "filter") await input.fill("e");
+    else await input.press(key);
     const visible = await palette.getByRole("option", { selected: true }).evaluate((option) => {
       const row = option.getBoundingClientRect();
       const list = option.closest('[role="listbox"]').getBoundingClientRect();
@@ -47,6 +51,7 @@ async function checkPalette(page, errors) {
     });
     if (!visible) errors.push(`${key} left the selected palette result outside the list viewport`);
   }
+  await input.press("Escape");
   await input.press("Escape");
 }
 
