@@ -67,6 +67,7 @@ final class ScriptCommandTests: XCTestCase {
         try writeScript("a.sh", body: "echo hi", title: "Say Hi")
         try writeScript("b.sh", body: "echo hi", title: "Not Executable", executable: false)
         try writeScript("c.sh", body: "echo hi", title: nil)
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("nested"))
         XCTAssertEqual(ScriptCommandProvider.scan(directory.path).map(\.title), ["Say Hi"])
     }
 
@@ -82,6 +83,29 @@ final class ScriptCommandTests: XCTestCase {
         let path = directory.appendingPathComponent("greet.sh").path
         XCTAssertEqual(filled.first?.secondaryActions.first?.behavior as? RevealFileAction, RevealFileAction(path: path))
         XCTAssertEqual(filled.first?.secondaryActions.last?.behavior as? CopyToClipboardAction, CopyToClipboardAction(path))
+    }
+
+    func testMultipleRequiredArgumentsStaySeparateUntilTheScriptRuns() async throws {
+        let extra = """
+        # @raycast.argument1 { "type": "text", "placeholder": "Name" }
+        # @raycast.argument2 { "type": "text", "placeholder": "Destination" }
+        """
+        try writeScript("travel.sh", body: #"echo "$# $1 | $2""#, title: "Travel", extra: extra)
+        let store = ScriptDirectoryStore(localState: localState)
+        store.directories = [directory.path]
+        let provider = ScriptCommandProvider(store: store)
+        let partial = await provider.results(matching: "Travel Ada")
+        XCTAssertEqual(partial.first?.primaryAction.behavior as? FillQueryAction, FillQueryAction("Travel Ada "))
+        let matches = await provider.results(matching: "Travel Ada New York")
+        let action = try XCTUnwrap(matches.first?.primaryAction)
+        let result = await runner(store: store).execute(CommandExecutionRequest(commandID: "travel", action: action)) { _ in }
+        XCTAssertEqual(result, .success(message: "2 Ada | New York"))
+    }
+
+    func testDirectivesAcceptWindowsLineEndings() throws {
+        let script = try XCTUnwrap(ScriptDirectives.parse("# @raycast.title Example\r\n# @raycast.mode silent\r\n", path: "/tmp/example"))
+        XCTAssertEqual(script.title, "Example")
+        XCTAssertEqual(script.mode, .silent)
     }
 
     func testUntrustedFolderAsksOnceAndDenialBlocksTheRun() async throws {

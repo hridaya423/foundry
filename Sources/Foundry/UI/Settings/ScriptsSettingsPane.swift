@@ -4,7 +4,8 @@ import SwiftUI
 import FoundryServices
 
 struct ScriptsSettingsPane: View {
-    nonisolated private static let countCache = OSAllocatedUnfairLock<[String: (modified: Date, count: Int)]>(initialState: [:])
+    private typealias Counts = [String: (snapshot: ScriptDirectorySnapshot, count: Int)]
+    nonisolated private static let countCache = OSAllocatedUnfairLock<Counts>(initialState: [:])
 
     var store: ScriptDirectoryStore = .shared
     @State private var directories: [String] = []
@@ -74,16 +75,12 @@ struct ScriptsSettingsPane: View {
     }
 
     nonisolated static func cachedScriptCount(for directory: String, forceScan: Bool = false) -> Int {
-        let modified = FileManager.default.attributesIfPresent(atPath: directory)?[.modificationDate] as? Date
-        if forceScan == false, let modified, let cached = countCache.withLock({ $0[directory] }), cached.modified == modified {
+        if !forceScan, let cached = countCache.withLock({ $0[directory] }), cached.snapshot.isCurrent(checkFiles: true) {
             return cached.count
         }
-        let count = ScriptCommandProvider.scan(directory).count
-        if let modified {
-            countCache.withLock { $0[directory] = (modified, count) }
-        } else {
-            _ = countCache.withLock { $0.removeValue(forKey: directory) }
-        }
+        let snapshot = ScriptDirectorySnapshot(directory)
+        let count = snapshot.scan().count
+        countCache.withLock { $0[directory] = (snapshot, count) }
         return count
     }
 
