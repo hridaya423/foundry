@@ -69,7 +69,7 @@ struct ScriptOutput: Equatable, PanelFeature {
         panel: CommandPanelState,
         dismiss: @MainActor () -> Void
     ) -> Bool {
-        guard shortcut.key == "\r" else { return false }
+        guard shortcut == .secondary, !text.isEmpty else { return false }
         NSPasteboard.general.copy(text)
         panel.showActionFeedback(.success(String(localized: "Copied output")))
         return true

@@ -328,8 +328,10 @@ final class FileConversionState {
         }
     }
 
+    var canConvert: Bool { !sourceURLs.isEmpty && selectedTarget != nil && !isConverting }
+
     func convert() {
-        guard sourceURLs.isEmpty == false, let target = selectedTarget else { return }
+        guard canConvert, let target = selectedTarget else { return }
         guard let capability = capabilities[target.id] else { status = String(localized: "Checking converter readiness…"); return }
         switch capability.state {
         case .ready: break

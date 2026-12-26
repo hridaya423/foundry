@@ -353,6 +353,117 @@ final class PanelKeyboardTests: XCTestCase {
         XCTAssertEqual(state.fileShelf.selectedFiles.count, 2)
     }
 
+    func testConsecutiveMediaPastesFormABatchWithoutChangingOrdinaryText() {
+        let state = makeState()
+        defer { state.shutdown() }
+        let first = "https://example.com/audio.mp3?key=a%2Fb"
+        let second = "https://youtu.be/clip"
+        XCTAssertTrue(state.pasteText(first))
+        XCTAssertTrue(state.pasteText(second))
+        XCTAssertEqual(state.session.query, first + " " + second)
+        state.session.query = "inter"
+        XCTAssertTrue(state.pasteText("national"))
+        XCTAssertEqual(state.session.query, "international")
+        state.session.query = first
+        XCTAssertTrue(state.pasteText("&source=example"))
+        XCTAssertEqual(state.session.query, first + "&source=example")
+    }
+
+    func testMediaPastesRespectTheActiveEditorAndItsSelection() {
+        let state = makeState()
+        defer { state.shutdown() }
+        let editor = NSTextView(frame: .zero)
+        let first = "https://example.com/clip.mp4"
+        let second = "https://youtu.be/another"
+        state.session.query = first
+        editor.string = first
+        editor.setSelectedRange(NSRange(location: 0, length: 4))
+        XCTAssertFalse(state.pasteText(second, into: editor))
+        editor.setSelectedRange(NSRange(location: first.utf16.count, length: 0))
+        XCTAssertFalse(state.pasteText("?source=app", into: editor))
+        XCTAssertTrue(state.pasteText(second, into: editor))
+        XCTAssertEqual(editor.string, first + " " + second)
+        state.mode = .quickAI
+        XCTAssertFalse(state.pasteText(first, into: editor))
+    }
+
+    func testFeatureFootersRunTheDisplayedActionsAndHideEmptyOutput() {
+        let state = makeState()
+        defer { state.shutdown() }
+        let view = CommandPanelView(state: state, dismiss: {})
+        state.mode = .scriptOutput
+        state.scriptOutput = ScriptOutput(title: "Done", text: "")
+        XCTAssertEqual(view.surfaceSpec.actions.map(\.keys), ["esc"])
+        view.surfaceSpec.actions.last?.perform?()
+        XCTAssertEqual(state.mode, .search)
+
+        state.mode = .emojiPicker
+        let previous = state.emojiPicker.skinTone
+        view.surfaceSpec.actions.first { $0.keys == "⌘T" }?.perform?()
+        XCTAssertNotEqual(state.emojiPicker.skinTone, previous)
+        state.emojiPicker.setSkinTone(previous)
+
+        state.mode = .translator
+        XCTAssertEqual(view.surfaceSpec.actions.map(\.keys), ["⌘S", "esc"])
+        let target = state.translator.targetLanguage
+        view.surfaceSpec.actions.first?.perform?()
+        XCTAssertEqual(state.translator.sourceLanguage, target)
+    }
+
+    func testQuickAIFooterOffersSendOnlyWithInputAndStopWhileWorking() {
+        let state = makeState()
+        defer { state.shutdown() }
+        let view = CommandPanelView(state: state, dismiss: {})
+        state.mode = .quickAI
+        state.quickAI.quickAIQuery = "  "
+        XCTAssertEqual(view.surfaceSpec.actions.map(\.keys), ["⌘N", "esc"])
+        state.quickAI.quickAIQuery = "ready"
+        XCTAssertEqual(view.surfaceSpec.actions.map(\.keys), ["↵", "⌘N", "esc"])
+        state.quickAI.isQuickAILoading = true
+        XCTAssertEqual(view.surfaceSpec.actions.map(\.keys), ["⌘.", "⌘N", "esc"])
+        XCTAssertTrue(view.surfaceSpec.actions.allSatisfy { $0.perform != nil })
+    }
+
+    func testConversionFooterCannotStartASecondRunAndCanCancelTheCurrentOne() {
+        let state = makeState()
+        defer { state.shutdown() }
+        let view = CommandPanelView(state: state, dismiss: {})
+        state.mode = .fileConversion
+        XCTAssertEqual(view.surfaceSpec.actions.map(\.keys), ["esc"])
+        let conversion = state.fileConversion
+        conversion.setSource(url: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png"))
+        XCTAssertTrue(conversion.canConvert)
+        conversion.isConverting = true
+        conversion.status = "Running"
+        conversion.convert()
+        XCTAssertEqual(conversion.status, "Running")
+        XCTAssertEqual(view.surfaceSpec.actions.map(\.keys), ["⌘.", "esc"])
+        view.surfaceSpec.actions.first?.perform?()
+        XCTAssertFalse(conversion.isConverting)
+        XCTAssertEqual(conversion.phase, .cancelled)
+    }
+
+    func testMediaFooterOnlyShowsUsableActionsAndRunsThem() {
+        let state = makeState()
+        defer { state.shutdown() }
+        state.mode = .mediaDownloads
+        func footer() -> [FooterActionSpec] { state.mediaFooterActions(dismiss: {}) }
+        XCTAssertEqual(footer().map(\.keys), ["⌘K"])
+        footer().first?.perform?()
+        XCTAssertTrue(state.session.isShowingActions)
+        state.session.isShowingActions = false
+        let id = UUID()
+        state.mediaDownloads.start(id: id, sourceURL: "https://example.org/clip.mp4")
+        state.mediaDownloads.selectedID = id
+        XCTAssertEqual(footer().map(\.keys), ["⌘.", "⌘K"])
+        state.mediaDownloads.fail(id: id, message: "Failed")
+        XCTAssertEqual(String(localized: footer()[0].label), "Retry")
+        state.mediaDownloads.composerText = "unrecognized"
+        XCTAssertEqual(String(localized: footer()[0].label), "Download")
+        footer().first?.perform?()
+        XCTAssertNotNil(state.mediaDownloads.composerMessage)
+    }
+
     func testMediaActionsFollowTheSelectedDownload() {
         let state = makeState()
         state.mode = .mediaDownloads

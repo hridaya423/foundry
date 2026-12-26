@@ -243,8 +243,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.onCommandComma = { [weak self] in
             self?.state.router.openSettings()
         }
-        panel.onCommandV = { [weak self] in
-            self?.state.pasteFromClipboard() ?? false
+        panel.onCommandV = { [weak self] editor in
+            self?.state.pasteFromClipboard(into: editor) ?? false
         }
         panel.onCommandHeld = { [weak self] held in
             self?.state.session.isCommandHeld = held
@@ -355,7 +355,7 @@ final class FoundryPanel: NSPanel {
     var onCommandK: (() -> Void)?
     var onCommandComma: (() -> Void)?
     var onActionShortcut: ((ActionShortcut) -> Bool)?
-    var onCommandV: (() -> Bool)?
+    var onCommandV: ((NSTextView?) -> Bool)?
     var onEscape: (() -> Void)?
     var onMouseMoved: (() -> Void)?
     var onKeyDown: (() -> Void)?
@@ -398,6 +398,9 @@ final class FoundryPanel: NSPanel {
         // deal for ⌘⌫ — it clears the field first, trashes files only when
         // there's no field content to delete.
         if fieldEditorConsumes(event) {
+            if !hasPrompt(), event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+               event.charactersIgnoringModifiers?.lowercased() == "v", let editor = firstResponder as? NSTextView,
+               onCommandV?(editor) == true { return true }
             return super.performKeyEquivalent(with: event)
         }
         if handleShortcut(event) {
@@ -464,7 +467,7 @@ final class FoundryPanel: NSPanel {
             onCommandComma?()
             return true
         case "v":
-            return onCommandV?() ?? false
+            return onCommandV?(nil) ?? false
         default:
             return false
         }

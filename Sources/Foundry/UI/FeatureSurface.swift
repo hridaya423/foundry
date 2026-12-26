@@ -81,9 +81,6 @@ struct FooterActionSpec {
     let keys: String
     var emphasized = false
     var perform: (() -> Void)?
-
-    static let home = FooterActionSpec(label: "Home", keys: "esc")
-    static let actions = FooterActionSpec(label: "Actions", keys: "⌘K")
 }
 
 struct PanelFooter<Status: View>: View {

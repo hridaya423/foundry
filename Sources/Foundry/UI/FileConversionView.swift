@@ -254,10 +254,6 @@ struct FileConversionView: View {
 
     // MARK: - Settings
 
-    var canConvert: Bool {
-        state.sourceURLs.isEmpty == false && state.selectedTarget != nil && state.isConverting == false
-    }
-
     private var settingsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             if state.availableTargets.isEmpty == false {
