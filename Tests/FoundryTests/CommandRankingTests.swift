@@ -288,7 +288,7 @@ final class CommandRankingTests: XCTestCase {
     func testMediaURLSearchSuppressesUnrelatedResults() async {
         let registry = CommandRegistry(
             providers: [
-                TestProvider(results: [command(id: "test.noisy", title: "Kill Port 6")]),
+                UnrelatedSearchProvider(),
                 MediaDownloadProvider()
             ],
             usageRanking: UsageRankingStore.scratch(DiagnosticsService()),
@@ -301,6 +301,21 @@ final class CommandRankingTests: XCTestCase {
 
         XCTAssertTrue(immediateResults.isEmpty)
         XCTAssertEqual(completeResults.map(\.route), [.mediaDownload])
+    }
+
+    func testFileQuerySkipsUnrelatedProvidersInBothPhases() async {
+        let diagnostics = DiagnosticsService()
+        let files = FileSearchProvider(scope: URL(fileURLWithPath: "/Users/test")) { _, _ in
+            ["/Users/test/report.pdf"]
+        }
+        let registry = CommandRegistry(
+            providers: [UnrelatedSearchProvider(), files, MediaDownloadProvider()],
+            usageRanking: UsageRankingStore.scratch(diagnostics),
+            diagnostics: diagnostics
+        )
+
+        let results = await registry.fullResults(matching: "F report")
+        XCTAssertEqual(results.map(\.title), ["report.pdf"])
     }
 
     func testExactTitleBeatsProviderKeyword() async {
@@ -553,6 +568,23 @@ final class CommandRankingTests: XCTestCase {
 
         func search(_ request: CommandSearchRequest) async -> [CommandResult] {
             resultsToReturn
+        }
+    }
+
+    private struct UnrelatedSearchProvider: CommandProvider {
+        let id = "test.unrelated"
+        var searchPolicy: CommandProviderSearchPolicy {
+            CommandProviderSearchPolicy(tier: .immediate, includesSupplementalResults: true)
+        }
+
+        func search(_ request: CommandSearchRequest) async -> [CommandResult] {
+            XCTFail("Scoped queries should skip unrelated searches")
+            return []
+        }
+
+        func supplementalResults(matching query: String, sensitivity: SearchSensitivity) -> [CommandResult] {
+            XCTFail("Scoped queries should skip unrelated suggestions")
+            return []
         }
     }
 

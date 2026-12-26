@@ -77,7 +77,7 @@ final class FileSearchProvider: CommandProvider, Sendable {
     }
 
     func isActive(for query: String) -> Bool {
-        Self.fileQuery(query) != nil || Self.matchesCommand(query)
+        Self.isFileQuery(query) || Self.matchesCommand(query)
     }
 
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
@@ -121,7 +121,7 @@ final class FileSearchProvider: CommandProvider, Sendable {
 
     func fallbackResults(matching query: String, sensitivity _: SearchSensitivity) async -> [CommandResult] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard term.count >= 2, Self.fileQuery(query) == nil else { return [] }
+        guard term.count >= 2, !Self.isFileQuery(query) else { return [] }
         return [CommandResult(
             id: Self.commandID,
             title: "Search Files for \u{201C}\(term)\u{201D}",
@@ -133,8 +133,12 @@ final class FileSearchProvider: CommandProvider, Sendable {
         )]
     }
 
+    static func isFileQuery(_ query: String) -> Bool {
+        query.prefix(prefix.count).lowercased() == prefix
+    }
+
     static func fileQuery(_ query: String) -> String? {
-        guard query.lowercased().hasPrefix(prefix) else { return nil }
+        guard isFileQuery(query) else { return nil }
         return query.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).filter { "'\"\\*".contains($0) == false }
     }
 

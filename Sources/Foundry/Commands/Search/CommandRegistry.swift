@@ -11,6 +11,10 @@ final class CommandRegistry: Sendable {
     }
 
     private let providers: [CommandProvider]
+    private let immediateProviders: [CommandProvider]
+    private let supplementalProviders: [CommandProvider]
+    private let mediaProvider: MediaDownloadProvider?
+    private let fileProvider: FileSearchProvider?
     private let usageRanking: UsageRankingStore
     private let diagnostics: DiagnosticsService
     private let providerScheduler: CommandProviderScheduler
@@ -21,6 +25,10 @@ final class CommandRegistry: Sendable {
 
     init(providers: [CommandProvider], usageRanking: UsageRankingStore, diagnostics: DiagnosticsService, configService: ConfigService? = nil) {
         self.providers = providers
+        self.immediateProviders = providers.filter { $0.searchPolicy.tier == .immediate }
+        self.supplementalProviders = providers.filter { $0.searchPolicy.includesSupplementalResults }
+        self.mediaProvider = providers.first { $0 is MediaDownloadProvider } as? MediaDownloadProvider
+        self.fileProvider = providers.first { $0 is FileSearchProvider } as? FileSearchProvider
         self.usageRanking = usageRanking
         self.diagnostics = diagnostics
         self.providerScheduler = CommandProviderScheduler(diagnostics: diagnostics)
@@ -67,14 +75,15 @@ final class CommandRegistry: Sendable {
     }
 
     func immediateSearchPhase(matching query: String) async -> CommandSearchPhase {
+        if (fileProvider != nil && FileSearchProvider.isFileQuery(query)) || mediaProvider?.isActive(for: query) == true {
+            return CommandSearchPhase(results: [], completedProviderIDs: [])
+        }
         let config = configService?.current
         let preferences = config?.commandPreferences ?? [:]
         let sensitivity = config?.searchSensitivity ?? .medium
         let snippetInsertAsPrimary = config?.snippetExpansion.insertAsPrimary ?? true
         let (aliases, aliasKey) = cachedAliases(for: preferences)
-        let activeProviders = providers.filter {
-            $0.searchPolicy.tier == .immediate && $0.isActive(for: query)
-        }
+        let activeProviders = immediateProviders.filter { $0.isActive(for: query) }
         let (providerCandidates, timings) = await providerScheduler.search(
             query: query,
             providers: activeProviders,
@@ -94,8 +103,6 @@ final class CommandRegistry: Sendable {
             })
         }
 
-        candidates = scopedCandidates(candidates, query: query)
-
         return CommandSearchPhase(
             results: Array(ranker.ordered(ranker.deduplicated(candidates), query: query).prefix(Self.resultLimit(for: query))),
             completedProviderIDs: Set(timings.compactMap { timing in
@@ -112,12 +119,18 @@ final class CommandRegistry: Sendable {
     ) async -> [CommandResult] {
         let config = configService?.current
         let preferences = config?.commandPreferences ?? [:]
+        if let mediaProvider {
+            let links = MediaDownloadProvider.links(in: query)
+            if !links.urls.isEmpty {
+                return mediaProvider.results(for: links).filter(isCommandEnabled(preferences: preferences))
+            }
+        }
         let sensitivity = config?.searchSensitivity ?? .medium
         let snippetInsertAsPrimary = config?.snippetExpansion.insertAsPrimary ?? true
         let (aliases, aliasKey) = cachedAliases(for: preferences)
-        let activeProviders = providers.filter { $0.isActive(for: query) }
-        let providers = activeProviders.filter { provider in
-            provider.searchPolicy.tier == .deferred || completedProviderIDs.contains(provider.id) == false
+        let files = FileSearchProvider.isFileQuery(query) ? fileProvider : nil
+        let providers: [CommandProvider] = files.map { [$0] } ?? self.providers.filter { provider in
+            return !(provider is MediaDownloadProvider) && !completedProviderIDs.contains(provider.id) && provider.isActive(for: query)
         }
         let collectSpan = diagnostics.startSpan("search.phase2.collect")
         let (providerCandidates, timings) = await providerScheduler.search(
@@ -131,13 +144,13 @@ final class CommandRegistry: Sendable {
             priority: .utility
         )
         diagnostics.endSpan(collectSpan)
-        var candidates = initialResults.enumerated().map { index, result in
+        var candidates = (files == nil ? initialResults : []).enumerated().map { index, result in
             RankCandidate(result: result, providerID: "foundry.immediate", sourceOrder: index)
         }
         candidates.append(contentsOf: providerCandidates)
         var existingIDs = Set(candidates.map { $0.result.id })
 
-        for provider in supplementalProviders {
+        for provider in supplementalProviders where files == nil {
             candidates.append(contentsOf: provider.supplementalResults(matching: query, sensitivity: sensitivity).enumerated().compactMap { index, result in
                 guard existingIDs.insert(result.id).inserted else { return nil }
                 return RankCandidate(result: result, providerID: provider.id, sourceOrder: index)
@@ -147,16 +160,14 @@ final class CommandRegistry: Sendable {
         let rankSpan = diagnostics.startSpan("search.phase2.rank")
         let isEnabled = isCommandEnabled(preferences: preferences)
         candidates = ranker.deduplicated(candidates.filter { isEnabled($0.result) })
-        let isScopedQuery = isMediaQuery(query) || FileSearchProvider.fileQuery(query) != nil
-        candidates = scopedCandidates(candidates, query: query)
         logSearchTimings(timings)
-        if candidates.isEmpty && isScopedQuery == false {
+        if candidates.isEmpty && files == nil {
             let fallback = await fallbackResults(for: query, sensitivity: sensitivity)
             diagnostics.endSpan(rankSpan)
             return fallback
         }
         var ordered = Array(ranker.ordered(candidates, query: query).prefix(Self.resultLimit(for: query)))
-        if isScopedQuery == false, ordered.allSatisfy(\.payload.isAnswer) {
+        if files == nil, ordered.allSatisfy(\.payload.isAnswer) {
             ordered += await fallbackResults(for: query, sensitivity: sensitivity)
         }
         diagnostics.endSpan(rankSpan)
@@ -330,10 +341,6 @@ final class CommandRegistry: Sendable {
         }
     }
 
-    private var supplementalProviders: [CommandProvider] {
-        providers.filter { $0.searchPolicy.includesSupplementalResults }
-    }
-
     /// Reads the preferences once, then answers for every result in a batch.
     private var isCommandEnabled: (CommandResult) -> Bool {
         isCommandEnabled(preferences: configService?.current.commandPreferences ?? [:])
@@ -345,16 +352,6 @@ final class CommandRegistry: Sendable {
             if settingsDisabled, CommandSettingsCatalog.isSystemSettingsPane(result.id) { return false }
             return preferences[result.id]?.isEnabled ?? true
         }
-    }
-
-    private func isMediaQuery(_ query: String) -> Bool {
-        MediaDownloadProvider.mediaURLs(in: query).isEmpty == false
-    }
-
-    private func scopedCandidates(_ candidates: [RankCandidate], query: String) -> [RankCandidate] {
-        if isMediaQuery(query) { return candidates.filter { $0.result.route == .mediaDownload } }
-        if FileSearchProvider.fileQuery(query) != nil { return candidates.filter { $0.providerID == "foundry.files" } }
-        return candidates
     }
 
     private func isFallbackEligible(for result: CommandResult) -> Bool {
