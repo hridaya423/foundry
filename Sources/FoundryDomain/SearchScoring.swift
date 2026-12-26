@@ -257,47 +257,15 @@ public enum SearchScoring {
 
     public static func payload(in query: String, normalizedQuery: String, normalizedPrefixes: [String]) -> String? {
         for normalizedPrefix in normalizedPrefixes {
-            if normalizedQuery == normalizedPrefix { return "" }
-            guard normalizedQuery.hasPrefix(normalizedPrefix),
-                  let afterIndex = normalizedQuery.index(normalizedQuery.startIndex, offsetBy: normalizedPrefix.count, limitedBy: normalizedQuery.endIndex),
-                  afterIndex < normalizedQuery.endIndex,
-                  normalizedQuery[afterIndex] == " " else { continue }
-            if query.utf8.allSatisfy({ $0 >= 1 && $0 <= 127 }) {
-                var emitted = 0
-                var needsSeparator = false
-                var payloadStart = query.endIndex
-                let utf8 = query.utf8
-                var index = utf8.startIndex
-                while index < utf8.endIndex {
-                    let byte = utf8[index]
-                    let isAlnum = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57)
-                    if isAlnum == false {
-                        if emitted > 0 { needsSeparator = true }
-                        index = utf8.index(after: index)
-                        continue
-                    }
-                    if emitted == normalizedPrefix.count { payloadStart = index; break }
-                    if needsSeparator { emitted += 1; needsSeparator = false }
-                    emitted += 1
-                    index = utf8.index(after: index)
-                }
-                return String(query[payloadStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard normalizedQuery == normalizedPrefix || normalizedQuery.hasPrefix(normalizedPrefix + " ") else { continue }
+            var remainder = query[...]
+            for _ in normalizedPrefix.split(separator: " ") {
+                remainder = remainder.drop { !$0.isLetter && !$0.isNumber }
+                remainder = remainder.drop { $0.isLetter || $0.isNumber }
             }
-            let foldedQuery = query.folding(options: [.diacriticInsensitive], locale: searchLocale)
-            var emitted = 0
-            var needsSeparator = false
-            var payloadStart = foldedQuery.endIndex
-            let scalars = foldedQuery.unicodeScalars
-            for index in scalars.indices {
-                guard alphanumerics.contains(scalars[index]) else {
-                    if emitted > 0 { needsSeparator = true }
-                    continue
-                }
-                if emitted == normalizedPrefix.count { payloadStart = index; break }
-                if needsSeparator { emitted += 1; needsSeparator = false }
-                emitted += 1
-            }
-            return String(foldedQuery[payloadStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Adjacent punctuation separates commands ("port: 3000"). Whitespace starts literal input.
+            remainder = remainder.drop { !$0.isWhitespace && !$0.isLetter && !$0.isNumber }
+            return remainder.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return nil
     }
@@ -493,64 +461,69 @@ public enum SearchScoring {
             candidateCharactersCache[index] = chars
             return chars
         }
-        var score = 0
-        var editDistance = 0
-        var exactTokenCount = 0
-        var candidateIndex = 0
-        let editLimit = query.editLimit(for: sensitivity)
-        for (tokenIndex, token) in queryTokens.enumerated() {
-            var bestMatch: (index: Int, alignment: FuzzyAlignment, distance: Int?)?
-            let qChars = queryCharacters[tokenIndex]
-            let length = qChars.count
-            let tokenEditLimit = length < minimumEditLength ? 0 : sensitivity == .low || length >= 8 ? editLimit : 1
-            let tokenMask = query.tokenMasks[tokenIndex]
-            for index in candidateTokens.indices where index >= candidateIndex {
-                let missingMask = tokenMask & ~candidateMasks[index]
-                if missingMask.nonzeroBitCount > tokenEditLimit { continue }
-                let alignment: FuzzyAlignment?
-                let distance: Int?
-                let candidateToken = candidateTokens[index]
-                let cChars = candidateCharacters(at: index)
-                if allowsSubsequence,
-                   missingMask == 0,
-                   qChars.first == cChars.first || token.count >= 4 && candidateToken.contains(token),
-                   let fuzzyAlignment = fuzzyAlignment(pattern: qChars, candidate: cChars) {
-                    alignment = fuzzyAlignment
-                    distance = nil
-                } else {
-                    guard tokenEditLimit > 0 else { continue }
-                    let swapped = allowsSubsequence && candidateTokens.count == 1 && isAdjacentSwap(qChars, cChars)
-                    let editDistance = swapped ? 1 : editDistanceWithin(qChars, cChars, limit: tokenEditLimit)
-                    alignment = editDistance <= tokenEditLimit
-                        ? FuzzyAlignment(score: max(1, 64 - editDistance * 20 - abs(length - cChars.count) * 2))
-                        : nil
-                    distance = editDistance <= tokenEditLimit ? editDistance : nil
+        func orderedMatch(earliest: Bool) -> MatchDetails? {
+            var score = 0
+            var editDistance = 0
+            var exactTokenCount = 0
+            var candidateIndex = 0
+            let editLimit = query.editLimit(for: sensitivity)
+            for (tokenIndex, token) in queryTokens.enumerated() {
+                var bestMatch: (index: Int, alignment: FuzzyAlignment, distance: Int)?
+                let qChars = queryCharacters[tokenIndex]
+                let length = qChars.count
+                let tokenEditLimit = length < minimumEditLength ? 0 : sensitivity == .low || length >= 8 ? editLimit : 1
+                let tokenMask = query.tokenMasks[tokenIndex]
+                let end = candidateTokens.count - (queryTokens.count - tokenIndex - 1)
+                for index in candidateIndex..<end {
+                    let missingMask = tokenMask & ~candidateMasks[index]
+                    if missingMask.nonzeroBitCount > tokenEditLimit { continue }
+                    let alignment: FuzzyAlignment?
+                    let distance: Int
+                    let candidateToken = candidateTokens[index]
+                    let cChars = candidateCharacters(at: index)
+                    if allowsSubsequence,
+                       missingMask == 0,
+                       qChars.first == cChars.first || token.count >= 4 && candidateToken.contains(token),
+                       let fuzzyAlignment = fuzzyAlignment(pattern: qChars, candidate: cChars) {
+                        alignment = fuzzyAlignment
+                        distance = cChars.count - length
+                    } else {
+                        guard tokenEditLimit > 0 else { continue }
+                        let swapped = allowsSubsequence && candidateTokens.count == 1 && isAdjacentSwap(qChars, cChars)
+                        let editDistance = swapped ? 1 : editDistanceWithin(qChars, cChars, limit: tokenEditLimit)
+                        alignment = editDistance <= tokenEditLimit
+                            ? FuzzyAlignment(score: max(1, 64 - editDistance * 20 - abs(length - cChars.count) * 2))
+                            : nil
+                        distance = editDistance
+                    }
+                    guard let alignment else { continue }
+                    guard Double(length) / Double(cChars.count) >= densityThreshold else { continue }
+                    if bestMatch == nil || alignment.score > bestMatch!.alignment.score {
+                        bestMatch = (index, alignment, distance)
+                        if earliest { break }
+                    }
                 }
-                guard let alignment else { continue }
-                if bestMatch == nil || alignment.score > bestMatch!.alignment.score {
-                    bestMatch = (index, alignment, distance)
-                }
+                guard let bestMatch else { return nil }
+                candidateIndex = bestMatch.index + 1
+                let alignment = bestMatch.alignment
+                score += alignment.score + (bestMatch.index == 0 ? 1 : 0)
+                editDistance += bestMatch.distance
+                if candidateTokens[bestMatch.index].elementsEqual(token) { exactTokenCount += 1 }
             }
-            guard let bestMatch else { return nil }
-            candidateIndex = bestMatch.index + 1
-            let alignment = bestMatch.alignment
-            score += alignment.score + (bestMatch.index == 0 ? 1 : 0)
-            let matchedChars = candidateCharacters(at: bestMatch.index)
-            let tokenDistance = bestMatch.distance ?? editDistanceBetween(qChars, matchedChars)
-            editDistance += tokenDistance
-            if candidateTokens[bestMatch.index].elementsEqual(token) { exactTokenCount += 1 }
 
-            let density = Double(length) / Double(max(matchedChars.count, 1))
-            guard density >= densityThreshold else { return nil }
+            return MatchDetails(
+                kind: .fuzzy,
+                matchedTokenCount: queryTokens.count,
+                exactTokenCount: exactTokenCount,
+                editDistance: editDistance,
+                fuzzyScore: score / queryTokens.count
+            )
         }
 
-        return MatchDetails(
-            kind: .fuzzy,
-            matchedTokenCount: queryTokens.count,
-            exactTokenCount: exactTokenCount,
-            editDistance: editDistance,
-            fuzzyScore: score / queryTokens.count
-        )
+        // A higher-scoring later word can strand the suffix. Earliest matches leave every possible suffix available.
+        if let best = orderedMatch(earliest: false) { return best }
+        guard queryTokens.count > 1, candidateTokens.count > queryTokens.count else { return nil }
+        return orderedMatch(earliest: true)
     }
 
     private static func fuzzyAlignment(pattern patternCharacters: [Character], candidate candidateCharacters: [Character]) -> FuzzyAlignment? {
@@ -805,26 +778,6 @@ public enum SearchScoring {
         if lhs.editDistance != nil, rhs.editDistance == nil { return false }
         if lhs.candidateLength != rhs.candidateLength { return lhs.candidateLength < rhs.candidateLength }
         return SearchMatchKind.allCases.firstIndex(of: lhs.kind)! < SearchMatchKind.allCases.firstIndex(of: rhs.kind)!
-    }
-
-    private static func editDistanceBetween(_ lhsCharacters: [Character], _ rhsCharacters: [Character]) -> Int {
-        let rhsCount = rhsCharacters.count
-        guard lhsCharacters.isEmpty == false else { return rhsCount }
-        guard rhsCount > 0 else { return lhsCharacters.count }
-
-        var previous = Array(0...rhsCount)
-        var current = Array(repeating: 0, count: rhsCount + 1)
-        for (lhsIndex, lhsCharacter) in lhsCharacters.enumerated() {
-            current[0] = lhsIndex + 1
-            for rhsIndex in 0..<rhsCount {
-                let insertion = current[rhsIndex] + 1
-                let deletion = previous[rhsIndex + 1] + 1
-                let substitution = previous[rhsIndex] + (lhsCharacter == rhsCharacters[rhsIndex] ? 0 : 1)
-                current[rhsIndex + 1] = min(insertion, deletion, substitution)
-            }
-            swap(&previous, &current)
-        }
-        return previous[rhsCount]
     }
 
     private static func editDistanceWithin(_ lhs: [Character], _ rhs: [Character], limit: Int) -> Int {

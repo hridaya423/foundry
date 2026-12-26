@@ -42,7 +42,7 @@ final class AppSearchProvider: CommandProvider, Sendable {
             let resultID = "app.\(app.identity)"
             let aliases = request.customAliases[resultID] ?? []
             guard SearchScoring.matches(normalizedQuery, searchableMask: app.searchableMask, normalizedTitle: app.normalizedName,
-                normalizedSubtitle: nil, normalizedKeywords: app.normalizedSearchCandidates, normalizedAliases: [], customAliases: aliases,
+                normalizedSubtitle: nil, normalizedKeywords: app.scanKeywords, normalizedAliases: [], customAliases: aliases,
                 sensitivity: request.sensitivity) else { return nil }
             return result(for: app, isRunning: running.contains(app.bundleIdentifier), searchAliases: aliases,
                 searchKeywords: app.normalizedSearchCandidates)
@@ -289,6 +289,7 @@ private struct InstalledApp: Sendable {
     let path: URL
     let normalizedName: String
     let normalizedSearchCandidates: [String]
+    let scanKeywords: [String]
     let searchableMask: UInt64
 
     var identity: String {
@@ -329,7 +330,8 @@ private struct InstalledApp: Sendable {
         self.name = resolvedName
         self.bundleIdentifier = metadata.bundleIdentifier
         self.path = url
-        self.normalizedName = SearchScoring.normalize(resolvedName)
+        let title = SearchScoring.normalize(resolvedName)
+        self.normalizedName = title
         self.normalizedSearchCandidates = [
             resolvedName,
             metadata.bundleIdentifier,
@@ -337,6 +339,7 @@ private struct InstalledApp: Sendable {
         ]
         .map(SearchScoring.normalize)
         .filter { $0.isEmpty == false }
+        self.scanKeywords = normalizedSearchCandidates.filter { $0 != title }
         self.searchableMask = self.normalizedSearchCandidates.reduce(0) { $0 | SearchScoring.characterMask($1) }
     }
 }

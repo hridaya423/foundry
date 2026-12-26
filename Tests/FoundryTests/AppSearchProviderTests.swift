@@ -2,9 +2,25 @@ import os
 import Foundation
 import XCTest
 @testable import Foundry
+import FoundryDomain
 import FoundryServices
 
 final class AppSearchProviderTests: XCTestCase {
+    func testScanKeepsAliasesAndAlternateNames() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeApp(named: "Safari Files SFR", to: root)
+        try FileManager.default.moveItem(at: root.appendingPathComponent("Safari Files SFR.app"),
+                                        to: root.appendingPathComponent("Browser.app"))
+        let provider = AppSearchProvider(diagnostics: DiagnosticsService(), roots: [root])
+        let id = "app.local.foundry.safari-files-sfr"
+        for query in ["sfr fi", "browser", "local foundry", "zebra"] {
+            let results = await provider.search(CommandSearchRequest(query: query, customAliases: [id: ["zebra"]]))
+            XCTAssertEqual(results.map(\.id), [id], query)
+            XCTAssertEqual(results.first?.searchAliases, ["zebra", "safari files sfr", "local foundry safari files sfr", "browser"])
+        }
+    }
+
     func testSearchDiscoversAppsInstalledAfterProviderInitialization() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-app-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
