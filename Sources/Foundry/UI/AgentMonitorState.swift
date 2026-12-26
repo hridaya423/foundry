@@ -184,6 +184,7 @@ final class AgentMonitorState {
                   Task.isCancelled == false,
                   self.lifecycleGeneration == generation else { return }
             let merged = await self.sessionStore.reconcileObserved(found)
+            guard !Task.isCancelled, self.lifecycleGeneration == generation else { return }
             self.sessions = merged
             self.hasLoaded = true
             self.requestMissingTitles(for: merged)
@@ -198,6 +199,7 @@ final class AgentMonitorState {
     private func requestMissingTitles(for cards: [AgentSessionCard]) {
         for card in cards where card.needsTitleGeneration {
             guard titleTasks[card.id] == nil else { continue }
+            let generation = lifecycleGeneration
             let taskID = UUID()
             titleTaskIDs[card.id] = taskID
             titleTasks[card.id] = Task { [weak self] in
@@ -209,10 +211,12 @@ final class AgentMonitorState {
                 }
                 guard let self else { return }
                 guard let title = await self.titleService.title(for: card.id, prompt: card.title) else { return }
-                guard Task.isCancelled == false else { return }
+                guard !Task.isCancelled, self.lifecycleGeneration == generation else { return }
                 let key = card.key ?? AgentSessionKey(provider: card.provider, rawSessionID: card.id)
                 await self.sessionStore.updateTitle(title, for: key)
+                guard !Task.isCancelled, self.lifecycleGeneration == generation else { return }
                 let updatedSessions = await self.sessionStore.snapshot()
+                guard !Task.isCancelled, self.lifecycleGeneration == generation else { return }
                 if self.sessions != updatedSessions { self.sessions = updatedSessions }
             }
         }

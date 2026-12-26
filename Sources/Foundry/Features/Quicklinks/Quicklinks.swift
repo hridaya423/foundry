@@ -38,7 +38,8 @@ struct Quicklink: Codable, Identifiable, Hashable, Sendable {
 }
 
 enum QuicklinkTemplate {
-    private static let argumentRegex = try! NSRegularExpression(pattern: #"\{(argument[^}]*|query)\}"#, options: .caseInsensitive)
+    private static let argumentRegex = try! NSRegularExpression(pattern: #"\{(?i:argument[^}]*|query)\}"#)
+    private static let placeholderRegex = try! NSRegularExpression(pattern: argumentRegex.pattern + #"|\{(?:clipboard|selection|date|time)\}"#)
 
     static func argumentRange(in link: String) -> Range<String.Index>? {
         guard link.utf8.contains(123) else { return nil } // '{'
@@ -57,7 +58,8 @@ enum QuicklinkTemplate {
         )
     }
 
-    static func expand(_ link: String, argument: String, context: SnippetRenderContext) -> String {
+    static func expand(_ link: String, argument: String, context: @autoclosure () -> SnippetRenderContext) -> String {
+        guard link.utf8.contains(UInt8(ascii: "{")) else { return link }
         let isURL = link.contains("://") || link.hasPrefix("mailto:")
         func value(_ raw: String) -> String {
             guard isURL else { return raw }
@@ -65,11 +67,22 @@ enum QuicklinkTemplate {
             allowed.remove(charactersIn: "&+=?#/")
             return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
         }
-        var result = replacingArguments(in: link, with: value(argument))
-        for token in ["{clipboard}", "{selection}", "{date}", "{time}"] where result.contains(token) {
-            let raw = token == "{clipboard}" ? context.clipboard : SnippetRenderer.render(token, context: context).text
-            result = result.replacingOccurrences(of: token, with: value(raw))
+        lazy var snapshot = context()
+        var result = ""
+        var start = link.startIndex
+        let whole = NSRange(link.startIndex..<link.endIndex, in: link)
+        for match in placeholderRegex.matches(in: link, range: whole) {
+            guard let range = Range(match.range, in: link) else { continue }
+            result += link[start..<range.lowerBound]
+            switch link[range] {
+            case "{clipboard}": result += value(snapshot.clipboard)
+            case "{selection}": result += value(snapshot.selection)
+            case "{date}", "{time}": result += value(SnippetRenderer.render(String(link[range]), context: snapshot).text)
+            default: result += value(argument)
+            }
+            start = range.upperBound
         }
+        result += link[start...]
         return result
     }
 
@@ -317,23 +330,21 @@ final class QuicklinkProvider: CommandProvider, Sendable {
         let id = entry.resultID
         let prefix = link.keyword.isEmpty ? link.name : link.keyword
         let isFileSearch = entry.isFileSearch
+        let expanded = argument == nil && entry.takesArgument
+            ? link.link
+            : QuicklinkTemplate.expand(link.link, argument: argument ?? "", context: context())
         let primary: CommandAction
         let title: String
         if isFileSearch {
             title = argument.map { "\(link.name) for “\($0)”" } ?? link.name
             primary = CommandAction(id: "\(id).open", title: "Search Files", behavior: FillQueryAction(FileSearchProvider.prefix + (argument ?? "")))
-        } else if let argument {
-            title = "\(link.name) for “\(argument)”"
-            let expanded = QuicklinkTemplate.target(QuicklinkTemplate.expand(link.link, argument: argument, context: context()))
-            let behavior: any ResultAction = link.openWithBundleID.map { OpenURLWithAppAction(url: expanded, bundleID: $0) } ?? OpenURLAction(expanded)
-            primary = CommandAction(id: "\(id).open", title: "Open", behavior: behavior)
-        } else if entry.takesArgument {
+        } else if entry.takesArgument && argument == nil {
             title = link.name
             primary = CommandAction(id: "\(id).fill", title: "Enter Query", behavior: FillQueryAction("\(prefix) "))
         } else {
-            title = link.name
-            let expanded = QuicklinkTemplate.target(QuicklinkTemplate.expand(link.link, argument: "", context: context()))
-            let behavior: any ResultAction = link.openWithBundleID.map { OpenURLWithAppAction(url: expanded, bundleID: $0) } ?? OpenURLAction(expanded)
+            title = argument.map { "\(link.name) for “\($0)”" } ?? link.name
+            let target = QuicklinkTemplate.target(expanded)
+            let behavior: any ResultAction = link.openWithBundleID.map { OpenURLWithAppAction(url: target, bundleID: $0) } ?? OpenURLAction(target)
             primary = CommandAction(id: "\(id).open", title: "Open", behavior: behavior)
         }
         let subtitle = isFileSearch ? "Spotlight file search" : (entry.takesArgument && argument
@@ -357,8 +368,7 @@ final class QuicklinkProvider: CommandProvider, Sendable {
             payload: .quicklink(id: link.id),
             primaryAction: primary,
             secondaryActions: [
-                CommandAction(id: "\(id).copy", title: "Copy Link",
-                    behavior: CopyToClipboardAction(argument.map { QuicklinkTemplate.expand(link.link, argument: $0, context: context()) } ?? link.link)),
+                CommandAction(id: "\(id).copy", title: "Copy Link", behavior: CopyToClipboardAction(expanded)),
                 CommandAction(id: "\(id).edit", title: "Edit Quicklink", behavior: EditQuicklinkAction()),
                 CommandAction(id: "\(id).delete", title: "Delete Quicklink", behavior: DeleteQuicklinkAction(id: link.id))
             ]

@@ -3,6 +3,15 @@ import XCTest
 @testable import Foundry
 
 final class ShortcutsProviderTests: XCTestCase {
+    func testEditKeepsTheNameInOneQueryItem() async throws {
+        let name = "A & B=+%#😀"
+        let provider = ShortcutsProvider { [name] }
+        provider.refresh()
+        let results = await provider.results(matching: "shortcut")
+        let edit = try XCTUnwrap(results.first?.secondaryActions.compactMap { $0.behavior as? OpenURLAction }.first)
+        XCTAssertEqual(URLComponents(string: edit.value)?.queryItems, [URLQueryItem(name: "name", value: name)])
+    }
+
     func testParseSkipsBlankLines() {
         XCTAssertEqual(ShortcutsProvider.parse("Morning Routine\n\n  Resize Image \n"), ["Morning Routine", "Resize Image"])
     }

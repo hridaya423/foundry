@@ -272,58 +272,76 @@ struct CommandPanelView: View {
         reduceMotion ? nil : (shown ? FoundryTheme.Motion.overlayIn : FoundryTheme.Motion.overlayOut)
     }
 
-    /// Per-mode metadata that isn't a view: the transition identity and the
-    /// footer's action hints.
-    private var surfaceSpec: (id: String, actions: [FooterActionSpec]) {
+    var surfaceSpec: (id: String, actions: [FooterActionSpec]) {
+        var home: FooterActionSpec { .init(label: "Home", keys: "esc", perform: state.showHome) }
+        var actions: FooterActionSpec {
+            .init(label: "Actions", keys: "⌘K", perform: { state.toggleActions { dismiss() } })
+        }
+        func primary(_ label: LocalizedStringResource, perform: @escaping () -> Void) -> FooterActionSpec {
+            .init(label: label, keys: "↵", emphasized: true, perform: perform)
+        }
+        func command(_ label: LocalizedStringResource, _ key: String, shift: Bool = false, emphasized: Bool = false) -> FooterActionSpec {
+            let shortcut = ActionShortcut(key: key, modifiers: shift ? [.shift, .command] : [.command])
+            return .init(label: label, keys: shortcut.display, emphasized: emphasized) {
+                _ = state.performModeShortcut(shortcut) { dismiss() }
+            }
+        }
+
         switch state.mode {
         case .agents:
-            (id: "agents",
-             actions: [.init(label: "Open", keys: "↵", emphasized: true), .home])
+            guard state.agents.selectedSession != nil else { return ("agents", [home]) }
+            return ("agents", [primary("Open") { _ = state.runPrimaryFeatureAction() }, home])
         case .quickAI:
-            (id: "quickAI",
-             actions: state.quickAI.isQuickAILoading
-                ? [.init(label: "Stop", keys: "⌘.", emphasized: true), .init(label: "New Chat", keys: "⌘N"), .home]
-                : [.init(label: "Send", keys: "↵", emphasized: state.quickAI.quickAIQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false),
-                   .init(label: "New Chat", keys: "⌘N"), .home])
+            let chat = command("New Chat", "n")
+            if state.quickAI.isQuickAILoading {
+                return ("quickAI", [command("Stop", ".", emphasized: true), chat, home])
+            }
+            guard state.quickAI.quickAIQuery.contains(where: { !$0.isWhitespace }) else { return ("quickAI", [chat, home]) }
+            return ("quickAI", [primary("Send") { Task { await state.quickAI.submit() } }, chat, home])
         case .emojiPicker:
-            (id: "emoji",
-             actions: [
-                .init(label: "Paste", keys: "↵", emphasized: true),
-                .init(label: "Skin Tone \(state.emojiPicker.skinTone)", keys: "⌘T"),
-                .home,
-             ])
+            let tone = command("Skin Tone \(state.emojiPicker.skinTone)", "t")
+            guard state.emojiPicker.selectedEmoji != nil else { return ("emoji", [tone, home]) }
+            return ("emoji", [primary("Paste") { if state.pasteSelectedEmoji() { dismiss() } }, tone, home])
         case .fileConversion:
-            (id: "fileConversion",
-             actions: state.fileConversion.sourceURLs.isEmpty ? [.home] : [.init(label: "Convert", keys: "↵", emphasized: true), .home])
+            let conversion = state.fileConversion
+            if conversion.isConverting {
+                return ("fileConversion", [.init(label: "Cancel", keys: "⌘.", emphasized: true, perform: conversion.cancel), home])
+            }
+            guard conversion.canConvert else { return ("fileConversion", [home]) }
+            return ("fileConversion", [primary("Convert", perform: conversion.convert), home])
         case .fileShelf:
-            (id: "shelf",
-             actions: state.fileShelf.files.isEmpty ? [.home]
-                : [.init(label: "Open", keys: "↵", emphasized: true), .init(label: "Quick Look", keys: "Space"), .actions])
+            guard state.fileShelf.selectedID != nil else { return ("shelf", [home]) }
+            return ("shelf", [
+                primary("Open") { _ = state.runPrimaryFeatureAction() },
+                .init(label: "Quick Look", keys: "Space", perform: { _ = state.spaceTogglesQuickLook() }),
+                actions
+            ])
         case .clipboardHistory:
-            (id: "clipboard",
-             actions: state.clipboardHistory.selectedItem == nil ? [.home] : [
-                .init(label: "Paste", keys: "↵", emphasized: true),
-                .init(label: "Copy", keys: "⌘↵"),
-                .actions,
-             ])
+            guard state.clipboardHistory.selectedItem != nil else { return ("clipboard", [home]) }
+            return ("clipboard", [
+                primary("Paste") { if state.directPasteSelectedClipboardItem() { dismiss() } },
+                command("Copy", "\r"), actions
+            ])
         case .snippets:
-            (id: "snippets",
-             actions: state.snippets.selectedItem == nil ? [.init(label: "New Snippet", keys: "⌘N", emphasized: true), .home]
-                : [.init(label: "Insert", keys: "↵", emphasized: true), .init(label: "Copy", keys: "⌘↵"), .actions])
+            guard state.snippets.selectedItem != nil else { return ("snippets", [command("New Snippet", "n", emphasized: true), home]) }
+            return ("snippets", [
+                primary("Insert") { if state.insertOrCopySelectedSnippet() { dismiss() } },
+                command("Copy", "\r"), actions
+            ])
         case .translator:
-            (id: "translator",
-             actions: [.init(label: "Replace", keys: "⌘↵", emphasized: true), .init(label: "Copy", keys: "⇧⌘C"),
-                .init(label: "Swap", keys: "⌘S"), .home])
+            let swap = command("Swap", "s")
+            guard !state.translator.result.isEmpty else { return ("translator", [swap, home]) }
+            return ("translator", [command("Replace", "\r", emphasized: true), command("Copy", "c", shift: true), swap, home])
         case .developerTools:
-            (id: "developerTools",
-             actions: [.init(label: "Copy", keys: "⌘↵", emphasized: true), .home])
+            guard state.developerTools.primaryOutput != nil else { return ("developerTools", [home]) }
+            return ("developerTools", [command("Copy", "\r", emphasized: true), home])
         case .mediaDownloads:
-            (id: "mediaDownloads",
-             actions: [.init(label: MediaDownloadsView.returnLabel(for: state.mediaDownloads), keys: "↵", emphasized: true), .actions])
+            return ("mediaDownloads", state.mediaFooterActions { dismiss() })
         case .scriptOutput:
-            (id: "scriptOutput", actions: [.init(label: "Copy Output", keys: "⌘↵", emphasized: true), .home])
+            guard state.scriptOutput?.text.isEmpty == false else { return ("scriptOutput", [home]) }
+            return ("scriptOutput", [command("Copy Output", "\r", emphasized: true), home])
         case .search:
-            (id: searchContentID, actions: state.searchFooterActions(isWindowLayoutQuery: isWindowLayoutQuery, run: executeSelectedResult))
+            return (searchContentID, state.searchFooterActions(isWindowLayoutQuery: isWindowLayoutQuery, run: executeSelectedResult))
         }
     }
 
@@ -447,7 +465,6 @@ struct CommandPanelView: View {
         case .mediaDownloads:
             MediaDownloadsView(
                 manager: state.mediaDownloads,
-                start: state.startMediaDownloads,
                 cancel: state.cancelDownload,
                 retry: state.retryDownload,
                 performHaptic: { state.performHaptic(.levelChange) },

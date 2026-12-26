@@ -13,6 +13,10 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "MediaHTTP",
+            linkerSettings: [.linkedLibrary("curl")]
+        ),
+        .target(
             name: "FoundryDomain",
             path: "Sources/FoundryDomain"
         ),
@@ -23,7 +27,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "Foundry",
-            dependencies: ["FoundryDomain", "FoundryServices"],
+            dependencies: ["FoundryDomain", "FoundryServices", "MediaHTTP"],
             path: "Sources/Foundry",
             resources: [
                 .process("Resources/Localizable.xcstrings"),

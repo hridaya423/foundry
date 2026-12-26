@@ -439,6 +439,7 @@ final class AIProviderTests: XCTestCase {
         let threadID = try! XCTUnwrap(state.activeQuickAIThreadID)
         state.isQuickAILoading = true
 
+        state.quickAILastFailedPrompt = "earlier failure"
         state.finishCancelled(prompt: "question", partial: "half an answer", threadID: threadID)
         XCTAssertFalse(state.isQuickAILoading)
         XCTAssertEqual(state.activeThread?.messages.last?.content, "half an answer")

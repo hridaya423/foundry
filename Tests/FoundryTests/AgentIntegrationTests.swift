@@ -252,6 +252,7 @@ final class AgentIntegrationTests: XCTestCase {
             origin: .hook,
             event: .sessionStart(metadata: nil)
         )
+        AgentEventSocketServer(socketURL: socketURL).stop()
         XCTAssertTrue(AgentHookBridge.send(envelope, socketURL: socketURL))
     }
 

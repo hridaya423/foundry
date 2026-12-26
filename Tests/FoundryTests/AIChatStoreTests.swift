@@ -18,6 +18,16 @@ final class AIChatStoreTests: XCTestCase {
         XCTAssertEqual(restored.first?.messages.first?.content, "Hello")
     }
 
+    func testRetryContextSkipsOnlyCurrentPromptAndKeepsTenPriorTurns() {
+        var messages = (0...10).map { AIChatMessage(role: .user, content: "question \($0)") }
+        messages.append(AIChatMessage(role: .user, content: "question 10"))
+        messages.append(.tool(.init(name: "web_search", result: "result")))
+
+        let expected = (1...10).map { "User: question \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(AIConversationContext.build(from: messages, retrying: true), expected)
+        XCTAssertNil(AIConversationContext.build(from: Array(messages.suffix(2)), retrying: true))
+    }
+
     func testConversationContextRespectsBudgetAndExcludesTools() {
         let messages = [
             AIChatMessage(role: .user, content: String(repeating: "a", count: 200)),

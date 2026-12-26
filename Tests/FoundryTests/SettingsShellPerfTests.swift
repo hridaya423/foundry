@@ -473,6 +473,8 @@ final class SettingsShellPerfTests: XCTestCase {
         try writeScript("three.sh")
         XCTAssertEqual(ScriptsSettingsPane.cachedScriptCount(for: dir.path, forceScan: true), 3)
         XCTAssertEqual(ScriptsSettingsPane.cachedScriptCount(for: dir.path), 3)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dir.appendingPathComponent("one.sh").path)
+        XCTAssertEqual(ScriptsSettingsPane.cachedScriptCount(for: dir.path), 2)
     }
 
     // MARK: - AISettingsState cached credential presence

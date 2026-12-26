@@ -314,7 +314,7 @@ struct CalculatorParser {
             }
         }
 
-        guard index > start, hasDigit else { throw ParseError.expectedNumber }
+        guard index > start, hasDigit, index == bytes.count || bytes[index] != 0x2E else { throw ParseError.expectedNumber }
 
         if hasExponent == false && totalDigits <= 15 && fracDigits <= 15 {
             if fracDigits == 0 {

@@ -42,7 +42,7 @@ enum DateMath {
             return (1..<match.numberOfRanges).map { Range(match.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
         }
         func offset(_ amount: String, _ unit: String, sign: Int, base: Date, caption: String) -> Answer? {
-            let count = Int(amount) ?? 1
+            let count = amount.first?.isLetter == true ? 1 : amount.reduce(0) { $0 * 10 + ($1.wholeNumberValue ?? 0) }
             guard let date = calendar.date(byAdding: component(unit), value: sign * count, to: base) else { return nil }
             return Answer(
                 from: Side(value: plural(count, unit), caption: caption),
@@ -125,10 +125,14 @@ enum DateMath {
                       calendar.component(.day, from: date) == day else { return nil }
                 return date
             }
-            guard year == nil, let date = valid() else { return valid() }
-            if direction == .future, date < today { components.year! += 1 }
-            if direction == .past, date > today { components.year! -= 1 }
-            return valid()
+            guard year == nil, direction != .thisYear else { return valid() }
+            // Leap days can be eight years apart across a non-leap century.
+            let limit = month == 2 && day == 29 ? 8 : 1
+            for _ in 0...limit {
+                if let date = valid(), direction == .future ? date >= today : date <= today { return date }
+                components.year! += direction == .future ? 1 : -1
+            }
+            return nil
         }
 
         if let holiday = holidays[text] { return resolve(year: nil, month: holiday.month, day: holiday.day) }

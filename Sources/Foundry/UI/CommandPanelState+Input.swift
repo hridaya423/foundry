@@ -49,6 +49,7 @@ extension CommandPanelState {
     }
 
     func performModeShortcut(_ shortcut: ActionShortcut, dismiss: @escaping @MainActor () -> Void) -> Bool {
+        guard pendingPrompt == nil else { return false }
         if shortcut.modifiers == [.control], let offset = ["n": 1, "p": -1][shortcut.key] {
             moveSelection(offset: offset)
             return true
@@ -99,15 +100,32 @@ extension CommandPanelState {
     /// swallows the event so it never reaches the query field. ⌘Y takes
     /// the same path through `performModeShortcut`.
     func spaceTogglesQuickLook() -> Bool {
-        guard session.isShowingActions == false, let quickLookURL else { return false }
+        guard pendingPrompt == nil, session.isShowingActions == false, let quickLookURL else { return false }
         shell?.quickLook(quickLookURL)
         return true
     }
 
-    func pasteFromClipboard() -> Bool {
+    func pasteFromClipboard(into editor: NSTextView? = nil) -> Bool {
+        if let editor {
+            guard mode == .search || mode == .mediaDownloads, !session.isShowingActions,
+                  editor.string.contains("/"), !editor.hasMarkedText() else { return false }
+        }
         guard let text = NSPasteboard.general.string(forType: .string), text.isEmpty == false else { return false }
+        return pasteText(text, into: editor)
+    }
+
+    func pasteText(_ text: String, into editor: NSTextView? = nil) -> Bool {
+        guard pendingPrompt == nil, !session.isShowingActions else { return false }
+        if let editor {
+            guard mode == .search || mode == .mediaDownloads,
+                  editor.string == (mode == .search ? session.query : mediaDownloads.composerText),
+                  editor.selectedRange() == NSRange(location: editor.string.utf16.count, length: 0),
+                  MediaDownloadProvider.needsSeparator(after: editor.string, before: text) else { return false }
+            editor.insertText(" " + text, replacementRange: editor.selectedRange())
+            return true
+        }
         if mode == .search {
-            session.query += text
+            session.query += MediaDownloadProvider.needsSeparator(after: session.query, before: text) ? " " + text : text
             return true
         }
         guard let feature = feature(for: mode) else { return false }

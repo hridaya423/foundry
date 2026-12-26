@@ -33,7 +33,7 @@ enum ScriptDirectives {
     static func parse(_ contents: String, path: String) -> ScriptCommand? {
         var values: [String: String] = [:]
         var warnings: [String] = []
-        for line in contents.split(separator: "\n", omittingEmptySubsequences: false).prefix(40) {
+        for line in contents.split(maxSplits: 40, omittingEmptySubsequences: false, whereSeparator: \.isNewline).prefix(40) {
             guard let range = line.range(of: "@raycast.") else { continue }
             let rest = line[range.upperBound...]
             let key = String(rest.prefix { $0.isLetter || $0.isNumber })
@@ -100,26 +100,64 @@ final class ScriptDirectoryStore: Sendable {
     }
 }
 
-final class ScriptCommandProvider: CommandProvider, Sendable {
-    private static let normalizedScriptKeywords = ["script"]
-
-    private struct DirectoryStat: Equatable, Sendable {
+struct ScriptDirectorySnapshot: Sendable {
+    private struct FileStamp: Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
         let mtimeSec: Int
         let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
 
-        static func read(path: String) -> DirectoryStat? {
+        static func read(path: String, regularOnly: Bool = false) -> FileStamp? {
             var info = stat()
-            guard stat(path, &info) == 0 else { return nil }
-            return DirectoryStat(
+            guard stat(path, &info) == 0, !regularOnly || info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return FileStamp(
                 device: info.st_dev,
                 inode: info.st_ino,
                 mtimeSec: info.st_mtimespec.tv_sec,
-                mtimeNsec: info.st_mtimespec.tv_nsec
+                mtimeNsec: info.st_mtimespec.tv_nsec,
+                ctimeSec: info.st_ctimespec.tv_sec,
+                ctimeNsec: info.st_ctimespec.tv_nsec
             )
         }
     }
+
+    private let directory: String
+    private let modified: FileStamp?
+    private let files: [(path: String, stamp: FileStamp)]
+
+    init(_ directory: String) {
+        self.directory = directory
+        self.modified = FileStamp.read(path: directory)
+        let names = FileManager.default.contentsOfDirectoryIfPresent(atPath: directory) ?? []
+        self.files = names.sorted().compactMap { name in
+            guard !name.hasPrefix(".") else { return nil }
+            let path = (directory as NSString).appendingPathComponent(name)
+            guard let stamp = FileStamp.read(path: path, regularOnly: true) else { return nil }
+            return (path, stamp)
+        }
+    }
+
+    func isCurrent(checkFiles: Bool) -> Bool {
+        guard FileStamp.read(path: directory) == modified else { return false }
+        // In-place edits and chmod leave the parent directory timestamp unchanged.
+        return !checkFiles || files.allSatisfy { FileStamp.read(path: $0.path, regularOnly: true) == $0.stamp }
+    }
+
+    func scan() -> [ScriptCommand] {
+        files.compactMap { path, _ in
+            guard FileManager.default.isExecutableFile(atPath: path),
+                  let handle = FileHandle(forReadingAtPath: path) else { return nil }
+            defer { try? handle.close() }
+            guard let data = try? handle.read(upToCount: 8 * 1024) else { return nil }
+            return ScriptDirectives.parse(String(decoding: data, as: UTF8.self), path: path)
+        }
+    }
+}
+
+final class ScriptCommandProvider: CommandProvider, Sendable {
+    private static let normalizedScriptKeywords = ["script"]
 
     private struct IndexedScript: Sendable {
         let script: ScriptCommand
@@ -140,8 +178,8 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
     }
 
     private struct CachedDirectory: Sendable {
-        let modified: DirectoryStat?
-        let scripts: [ScriptCommand]
+        let snapshot: ScriptDirectorySnapshot
+        var expires: ContinuousClock.Instant
         let entries: [IndexedScript]
     }
 
@@ -181,15 +219,21 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
     }
 
     private func result(_ script: ScriptCommand, id: String, aliases: [String], argument: String?) -> CommandResult {
-        let needsArgument = script.arguments.contains { $0.optional == false } && (argument ?? "").isEmpty
-        let primary = needsArgument
-            ? CommandAction(id: "\(id).fill", title: "Enter \(script.arguments[0].placeholder)", behavior: FillQueryAction("\(script.title) "))
-            : CommandAction(
+        let arguments = (argument ?? "").split(maxSplits: max(0, script.arguments.count - 1), whereSeparator: \.isWhitespace).map(String.init)
+        let primary: CommandAction
+        let subtitle: String
+        if let missing = script.arguments.dropFirst(arguments.count).first(where: { !$0.optional }) {
+            let input = script.title + (argument.map { " " + $0 } ?? "") + " "
+            primary = CommandAction(id: "\(id).fill", title: "Enter \(missing.placeholder)", behavior: FillQueryAction(input))
+            subtitle = "Type \(script.arguments.map(\.placeholder).joined(separator: ", "))"
+        } else {
+            primary = CommandAction(
                 id: "\(id).run",
                 title: "Run Script",
-                behavior: RunScriptAction(path: script.path, arguments: argument.map { [$0] } ?? [], mode: script.mode)
+                behavior: RunScriptAction(path: script.path, arguments: arguments, mode: script.mode)
             )
-        let subtitle = needsArgument ? "Type \(script.arguments.map(\.placeholder).joined(separator: ", "))" : (script.packageName ?? "Script Command")
+            subtitle = script.packageName ?? "Script Command"
+        }
         return CommandResult(
             id: id,
             title: argument.map { "\(script.title) “\($0)”" } ?? script.title,
@@ -207,11 +251,7 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
     }
 
     func scripts() -> [ScriptCommand] {
-        let directories = store.directories
-        if directories.count == 1, let directory = directories.first {
-            return cachedDirectory(for: directory).scripts
-        }
-        return directories.flatMap { cachedDirectory(for: $0).scripts }
+        indexedScripts().map(\.script)
     }
 
     private func indexedScripts() -> [IndexedScript] {
@@ -223,25 +263,23 @@ final class ScriptCommandProvider: CommandProvider, Sendable {
     }
 
     private func cachedDirectory(for directory: String) -> CachedDirectory {
-        let modified = DirectoryStat.read(path: directory)
-        if let cached = cache.withLock({ $0[directory] }), cached.modified == modified {
-            return cached
+        let now = ContinuousClock.now
+        if let cached = cache.withLock({ $0[directory] }) {
+            let recheck = now >= cached.expires
+            if cached.snapshot.isCurrent(checkFiles: recheck) {
+                if recheck {
+                    cache.withLock { $0[directory]?.expires = now + .seconds(1) }
+                }
+                return cached
+            }
         }
-        let scripts = Self.scan(directory)
-        let entry = CachedDirectory(modified: modified, scripts: scripts, entries: scripts.map(IndexedScript.init))
+        let snapshot = ScriptDirectorySnapshot(directory)
+        let entry = CachedDirectory(snapshot: snapshot, expires: now + .seconds(1), entries: snapshot.scan().map(IndexedScript.init))
         cache.withLock { $0[directory] = entry }
         return entry
     }
 
     static func scan(_ directory: String) -> [ScriptCommand] {
-        let files = FileManager.default.contentsOfDirectoryIfPresent(atPath: directory) ?? []
-        return files.sorted().compactMap { name in
-            let path = (directory as NSString).appendingPathComponent(name)
-            guard name.hasPrefix(".") == false, FileManager.default.isExecutableFile(atPath: path),
-                  let handle = FileHandle(forReadingAtPath: path) else { return nil }
-            defer { try? handle.close() }
-            let head = String(decoding: handle.readData(ofLength: 8 * 1024), as: UTF8.self)
-            return ScriptDirectives.parse(head, path: path)
-        }
+        ScriptDirectorySnapshot(directory).scan()
     }
 }

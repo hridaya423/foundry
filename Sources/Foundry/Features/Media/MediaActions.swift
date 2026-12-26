@@ -3,33 +3,24 @@ import Foundation
 import FoundryDomain
 import FoundryServices
 
-struct MediaBatchResult: Sendable {
-    enum Status: Sendable, Equatable {
-        case completed
-        case failed(String)
-        case cancelled
-
-        var isCompleted: Bool {
-            if case .completed = self { return true }
-            return false
-        }
-    }
-
-    let index: Int
-    let status: Status
-}
-
 struct DownloadMediaAction: ResultAction, Equatable {
     let url: String
 
-    init(url: String) { self.url = url }
+    let isBatchItem: Bool
+
+    init(url: String, isBatchItem: Bool = false) {
+        self.url = url
+        self.isBatchItem = isBatchItem
+    }
 
     var icon: String? { "arrow.down.circle" }
 
     func perform(_ ctx: ActionContext) async -> CommandOutcome {
-        ctx.panel.presentMediaDownloads()
+        if !isBatchItem {
+            ctx.panel.presentMediaDownloads()
+            ctx.mediaDownloadManager.setCapabilities(ctx.mediaDownloadService.mediaCapabilities())
+        }
         ctx.diagnostics.log("Starting media download")
-        ctx.mediaDownloadManager.setCapabilities(ctx.mediaDownloadService.mediaCapabilities())
         let downloadID = ctx.invocation.cancellationID
         ctx.mediaDownloadManager.start(id: downloadID, sourceURL: url)
         let result: String
@@ -50,7 +41,7 @@ struct DownloadMediaAction: ResultAction, Equatable {
             let message = error.localizedDescription
             ctx.mediaDownloadManager.fail(id: downloadID, message: message)
             ctx.diagnostics.log(message)
-            return ctx.finish(.failure(message: message, retryable: (error as? MediaDownloadError)?.isRetryable ?? false), feedback: .failure(message))
+            return ctx.finish(.failure(message: message, retryable: true), feedback: isBatchItem ? nil : .failure(message))
         }
         guard Task.isCancelled == false else {
             ctx.mediaDownloadManager.cancel(id: downloadID)
@@ -70,75 +61,40 @@ struct DownloadMediaBatchAction: ResultAction, Equatable {
 
     func perform(_ ctx: ActionContext) async -> CommandOutcome {
         ctx.panel.presentMediaDownloads()
-        let urls = self.urls
-        let concurrencyLimit = 3
-        var nextIndex = 0
-        var results: [MediaBatchResult] = []
-        await withTaskGroup(of: MediaBatchResult.self) { group in
-            for _ in 0..<min(concurrencyLimit, urls.count) {
-                let index = nextIndex
-                nextIndex += 1
-                group.addTask {
-                    await downloadMediaBatchItem(urls[index], index: index, ctx: ctx)
+        ctx.mediaDownloadManager.setCapabilities(ctx.mediaDownloadService.mediaCapabilities())
+        let execute = ctx.executeChild
+        var completed = 0
+        var failures: [(Int, String)] = []
+        await withTaskGroup(of: (Int, CommandOutcome).self) { group in
+            var next = 0
+            var running = 0
+            while !Task.isCancelled {
+                while running < 3, next < urls.count {
+                    let index = next
+                    let action = CommandAction(id: "media.download.batch.\(index)", title: "Download",
+                        behavior: DownloadMediaAction(url: urls[index], isBatchItem: true))
+                    group.addTask { (index, await execute(action)) }
+                    next += 1
+                    running += 1
                 }
-            }
-
-            while let result = await group.next() {
-                if result.status == .cancelled {
-                    group.cancelAll()
-                    results.append(result)
-                    break
-                }
-                results.append(result)
-                if nextIndex < urls.count {
-                    let index = nextIndex
-                    nextIndex += 1
-                    group.addTask {
-                        await downloadMediaBatchItem(urls[index], index: index, ctx: ctx)
-                    }
+                guard let (index, outcome) = await group.next() else { break }
+                running -= 1
+                switch outcome {
+                case .stayOpen: completed += 1
+                case let .failure(message, _), let .denied(message):
+                    let name = URL(string: urls[index])?.lastPathComponent ?? urls[index]
+                    failures.append((index, "\(name): \(message)"))
+                default: break
                 }
             }
         }
-        if results.contains(where: { $0.status == .cancelled }) { return .cancelled }
-        let completed = results.filter { $0.status.isCompleted }.count
-        let failures = results
-            .sorted { $0.index < $1.index }
-            .compactMap { result -> String? in
-                guard case let .failed(message) = result.status else { return nil }
-                let url = urls[result.index]
-                return "\(URL(string: url)?.lastPathComponent ?? url): \(message)"
-            }
+        guard !Task.isCancelled else { return .cancelled }
+        let details = failures.sorted { $0.0 < $1.0 }.map(\.1).joined(separator: "; ")
         let message = failures.isEmpty
             ? "Downloaded \(completed) of \(urls.count) media links"
-            : "Downloaded \(completed) of \(urls.count); failed: \(failures.joined(separator: "; "))"
+            : "Downloaded \(completed) of \(urls.count); failed: \(details)"
         ctx.emit(.status(message))
         return .open(route: .mediaDownloads)
-    }
-
-    @MainActor
-    private func downloadMediaBatchItem(
-        _ url: String,
-        index: Int,
-        ctx: ActionContext
-    ) async -> MediaBatchResult {
-        let id = UUID()
-        ctx.mediaDownloadManager.start(id: id, sourceURL: url)
-        do {
-            let result = try await ctx.mediaDownloadService.download(urlString: url, status: { ctx.emit(.status($0)) }, progress: {
-                ctx.mediaDownloadManager.update(id: id, progress: $0)
-                ctx.emit(.downloadProgress($0))
-            })
-            ctx.mediaDownloadManager.complete(id: id, message: result)
-            return MediaBatchResult(index: index, status: .completed)
-        } catch {
-            guard isExecutionCancellation(error) else {
-                let message = error.localizedDescription
-                ctx.mediaDownloadManager.fail(id: id, message: message)
-                return MediaBatchResult(index: index, status: .failed(message))
-            }
-            ctx.mediaDownloadManager.cancel(id: id)
-            return MediaBatchResult(index: index, status: .cancelled)
-        }
     }
 }
 

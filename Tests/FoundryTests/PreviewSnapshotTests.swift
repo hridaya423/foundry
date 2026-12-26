@@ -262,6 +262,15 @@ final class PreviewSnapshotTests: XCTestCase {
         state.router.openDeveloperTools()
         state.developerTools.baseInput = "255"
         try renderPanel(state, named: "devtools", dir: dir)
+        state.open(.scriptOutput(title: "Test Script", text: ""))
+        try renderPanel(state, named: "script-empty", dir: dir)
+        state.open(.scriptOutput(title: "Test Script", text: "Run complete."))
+        try renderPanel(state, named: "script-output", dir: dir)
+        state.mode = .translator
+        try renderPanel(state, named: "translator-empty", dir: dir)
+        state.mode = .fileShelf
+        state.fileShelf.add(urls: [URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")])
+        try renderPanel(state, named: "shelf-selected", dir: dir)
         state.shutdown()
     }
 

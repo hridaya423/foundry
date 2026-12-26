@@ -103,10 +103,6 @@ final class MediaDownloadService: MediaDownloading, Sendable {
         transport.activeTaskCount
     }
 
-    var transportSessionCreationCount: Int {
-        transport.sessionCreationCount
-    }
-
     func download(
         urlString: String,
         status: (@MainActor @Sendable (String) -> Void)? = nil
@@ -119,7 +115,8 @@ final class MediaDownloadService: MediaDownloading, Sendable {
         status: (@MainActor @Sendable (String) -> Void)? = nil,
         progress: (@MainActor @Sendable (MediaDownloadProgress) -> Void)? = nil
     ) async throws -> String {
-        guard let url = URL(string: urlString) else { throw MediaDownloadError.invalidURL }
+        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw MediaDownloadError.invalidURL }
+        try Task.checkCancellation()
         let initialTitle = url.lastPathComponent.isEmpty ? "Media download" : url.lastPathComponent
 
         do {
@@ -130,14 +127,14 @@ final class MediaDownloadService: MediaDownloading, Sendable {
             let message: String
 
             if MediaDownloadProvider.isDirectMediaFile(url) {
-                let pinned = try await dependencies.networkPolicy.pinnedURLAsync(for: url)
-                let file = try await downloadDirectFile(url, pinned: pinned, downloadFolder: folder, status: status, progress: progress)
+                let pinned = try await dependencies.networkPolicy.pinnedEndpointAsync(for: url)
+                let file = try await downloadDirectFile(pinned, downloadFolder: folder, status: status, progress: progress)
                 files = [file]
                 message = String(localized: "Downloaded \(file.lastPathComponent)")
-            } else if isYouTube(url) {
+            } else if MediaDownloadProvider.isYouTube(url) {
                 report("Preparing yt-dlp", status)
                 let executable = try await installYTDLPIfNeeded()
-                report(isPlaylist(url) ? "Downloading playlist" : "Downloading media", status)
+                report(MediaDownloadProvider.isPlaylist(url) ? "Downloading playlist" : "Downloading media", status)
                 files = try await runYTDLP(executable, url: url, downloadFolder: folder, progress: progress)
                 message = String(localized: "Downloaded YouTube media to \(folder.path)")
             } else {
@@ -204,12 +201,12 @@ final class MediaDownloadService: MediaDownloading, Sendable {
     }
 
     private func downloadDirectFile(
-        _ sourceURL: URL,
-        pinned: (url: URL, host: String),
+        _ endpoint: MediaEndpoint,
         downloadFolder: URL,
         status: (@MainActor @Sendable (String) -> Void)?,
         progress: (@MainActor @Sendable (MediaDownloadProgress) -> Void)?
     ) async throws -> URL {
+        let sourceURL = endpoint.url
         report("Downloading \(sourceURL.lastPathComponent)", status)
         emit(MediaDownloadProgress(
             phase: .downloading,
@@ -224,8 +221,7 @@ final class MediaDownloadService: MediaDownloading, Sendable {
             totalItems: nil
         ), progress)
         let (temporaryURL, response, prefix) = try await downloadFile(
-            from: sourceURL,
-            pinned: pinned,
+            from: endpoint,
             title: sourceURL.lastPathComponent,
             progress: progress
         )
@@ -240,18 +236,6 @@ final class MediaDownloadService: MediaDownloading, Sendable {
         try dependencies.artifactFileSystem.moveItem(at: temporaryURL, to: destination)
         shouldRemoveTemporary = false
         return destination
-    }
-
-    private func isYouTube(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              let host = url.host?.lowercased() else { return false }
-        return host == "youtu.be" || host == "youtube.com" || host.hasSuffix(".youtube.com")
-    }
-
-    private func isPlaylist(_ url: URL) -> Bool {
-        guard isYouTube(url), let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
-        if url.path == "/playlist" { return true }
-        return components.queryItems?.contains { $0.name == "list" && ($0.value?.isEmpty == false) } == true
     }
 
     private func existingYTDLP() throws -> String {
@@ -288,14 +272,17 @@ final class MediaDownloadService: MediaDownloading, Sendable {
     private func installYTDLPIfNeeded() async throws -> String {
         if let executable = try? existingYTDLP() { return executable }
         guard let brew = firstExistingPath(["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]) else { throw MediaDownloadError.youtubeDependencyMissing }
-        return try await ytDLPInstallGate.install {
+        let installed = try await ytDLPInstallGate.install {
+            if let executable = try? self.existingYTDLP() { return executable }
             try Task.checkCancellation()
             let result = try await self.dependencies.processRunner.run(path: brew, arguments: ["install", "yt-dlp"], timeout: 30 * 60,
                 outputLimit: 2 * 1024 * 1024, environment: nil, currentDirectoryURL: nil, onOutput: nil)
             guard result.succeeded else { throw MediaDownloadError.message(result.stderr.isEmpty ? "Homebrew could not install yt-dlp" : result.stderr) }
-            try Task.checkCancellation()
+            ExecutableLocator.invalidateCache()
             return try self.existingYTDLP()
         }
+        try Task.checkCancellation()
+        return installed
     }
 
     private func downloadWithCobalt(
@@ -333,7 +320,7 @@ final class MediaDownloadService: MediaDownloading, Sendable {
         }
         let response = try CobaltMediaResponse.parse(data: data)
         let downloadURL = response.url
-        let pinnedDownload = try await dependencies.networkPolicy.pinnedURLAsync(for: downloadURL)
+        let pinnedDownload = try await dependencies.networkPolicy.pinnedEndpointAsync(for: downloadURL)
 
         report("Downloading media", status)
         emit(MediaDownloadProgress(
@@ -349,8 +336,7 @@ final class MediaDownloadService: MediaDownloading, Sendable {
             totalItems: nil
         ), progress)
         let (temporaryURL, fileResponse, prefix) = try await downloadFile(
-            from: downloadURL,
-            pinned: pinnedDownload,
+            from: pinnedDownload,
             title: sourceURL.host ?? "Media download",
             progress: progress
         )
@@ -374,6 +360,18 @@ final class MediaDownloadService: MediaDownloading, Sendable {
         downloadFolder: URL,
         progress: (@MainActor @Sendable (MediaDownloadProgress) -> Void)?
     ) async throws -> [URL] {
+        try Task.checkCancellation()
+        var environment = ProcessInfo.processInfo.environment
+        // Finder launches apps without Homebrew on PATH. yt-dlp looks up its own helpers there.
+        var searchPath = (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
+        for directory in ["/opt/homebrew/bin", "/usr/local/bin"] where !searchPath.contains(directory) {
+            searchPath.append(directory)
+        }
+        environment["PATH"] = searchPath.joined(separator: ":")
+        let ffmpeg = try dependencies.executableLocator.locate(name: "ffmpeg", candidates: [], environment: environment)
+        let formats = ffmpeg == nil
+            ? "b[ext=mp4][height<=?1080]/b/bv+ba/ba/bv"
+            : "bv[vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[vcodec^=avc1][height<=1080]/bv[height<=?1080]+ba/b[height<=?1080]/b/ba/bv"
         let parser = YTDLPProgressParser()
         let progressThrottle = MediaProgressThrottle()
         let staging = try dependencies.artifactFileSystem.temporaryDirectory(prefix: "foundry-ytdlp")
@@ -381,9 +379,8 @@ final class MediaDownloadService: MediaDownloading, Sendable {
         let result = try await dependencies.processRunner.run(
             path: path,
             arguments: [
-                "--newline",
-                "--extractor-args", "youtube:player_client=android,web",
-                "-f", "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b",
+                "--ignore-config", "--newline", "--abort-on-error",
+                "-f", formats,
                 "--merge-output-format", "mp4",
                 "--max-filesize", String(dependencies.networkPolicy.maxBytes),
                 "-P", staging.path,
@@ -392,21 +389,25 @@ final class MediaDownloadService: MediaDownloading, Sendable {
             ],
             timeout: 30 * 60,
             outputLimit: 8 * 1024 * 1024,
-            environment: nil,
+            environment: environment,
             currentDirectoryURL: nil,
             onOutput: { output in
-                guard let update = parser.parse(output.line) else { return }
-                guard progressThrottle.shouldReport(update) else { return }
-                Task { @MainActor in progress?(update) }
+                guard let progress, let update = parser.parse(output.line), progressThrottle.shouldReport(update) else { return }
+                Task { @MainActor in progress(update) }
             }
         )
+        try Task.checkCancellation()
         guard result.succeeded else {
+            if ffmpeg == nil, result.stderr.localizedCaseInsensitiveContains("ffmpeg is not installed") {
+                throw MediaDownloadError.message(String(localized: "Install ffmpeg to combine audio and video, then retry the download."))
+            }
             throw MediaDownloadError.message(result.stderr.isEmpty ? result.stdout.trimmingCharacters(
                 in: .whitespacesAndNewlines) : result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         let outputs = try dependencies.artifactFileSystem.regularFiles(in: staging)
         guard outputs.isEmpty == false else { throw MediaDownloadError.message("yt-dlp produced no media file") }
         for output in outputs {
+            try Task.checkCancellation()
             try dependencies.networkPolicy.validateStagedMedia(at: output, fileSystem: dependencies.artifactFileSystem)
         }
         var files: [URL] = []
@@ -421,22 +422,21 @@ final class MediaDownloadService: MediaDownloading, Sendable {
     }
 
     private func downloadFile(
-        from sourceURL: URL,
-        pinned: (url: URL, host: String),
+        from endpoint: MediaEndpoint,
         title: String,
         progress: (@MainActor @Sendable (MediaDownloadProgress) -> Void)?
     ) async throws -> (URL, HTTPURLResponse, Data) {
         let result = try await transport.download(
-            sourceURL: sourceURL,
-            pinned: pinned,
+            from: endpoint,
             title: title,
             progress: progress,
             policy: dependencies.networkPolicy,
             fileSystem: dependencies.artifactFileSystem
         )
         do {
-            guard let response = result.1 as? HTTPURLResponse else { throw MediaNetworkPolicyFailure.invalidStatus(0) }
-            let prefix = try dependencies.artifactFileSystem.readPrefix(at: result.0, length: 4096)
+            try Task.checkCancellation()
+            let response = result.1
+            let prefix = try dependencies.artifactFileSystem.readPrefix(at: result.0, length: 12)
             let bytes = try dependencies.artifactFileSystem.fileSize(at: result.0)
             try dependencies.networkPolicy.validate(response: response, prefix: prefix, receivedBytes: bytes)
             return (result.0, response, prefix)
@@ -522,7 +522,7 @@ struct CobaltMediaResponse: Equatable, Sendable {
 private final class MediaSessionTransport: Sendable {
     private let baseSession: URLSession
     private let delegate: MediaSessionDelegate
-    private let createdSessions = OSAllocatedUnfairLock(initialState: 0)
+    private let activeTransfers = OSAllocatedUnfairLock(initialState: 0)
 
     init(baseSession: URLSession, trustEvaluator: @escaping @Sendable (SecTrust) -> Bool) {
         self.baseSession = baseSession
@@ -530,55 +530,20 @@ private final class MediaSessionTransport: Sendable {
     }
 
     var activeTaskCount: Int {
-        delegate.activeTaskCount
-    }
-
-    var sessionCreationCount: Int {
-        createdSessions.withLock { $0 }
-    }
-
-    /// One session per transfer. Downloads connect to pinned IP addresses, so a shared pool would reuse
-    /// a TLS connection verified for one host to reach another host on the same address.
-    private func makeSession() -> URLSession {
-        createdSessions.withLock { $0 += 1 }
-        return URLSession(configuration: baseSession.configuration, delegate: delegate, delegateQueue: nil)
+        activeTransfers.withLock { $0 } + delegate.activeTaskCount
     }
 
     func download(
-        sourceURL: URL,
-        pinned: (url: URL, host: String),
+        from endpoint: MediaEndpoint,
         title: String,
         progress: (@MainActor @Sendable (MediaDownloadProgress) -> Void)?,
         policy: MediaNetworkPolicy,
         fileSystem: any MediaArtifactFileSystem
-    ) async throws -> (URL, URLResponse?) {
-        let handle = DownloadTaskHandle(
-            title: title,
-            progress: progress,
-            policy: policy,
-            fileSystem: fileSystem,
-            certificateHost: sourceURL.host
-        )
-        var request = URLRequest(url: pinned.url)
-        request.setValue(pinned.host, forHTTPHeaderField: "Host")
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let session = makeSession()
-                defer { session.finishTasksAndInvalidate() }
-                let task = session.downloadTask(with: request)
-                let taskID = ObjectIdentifier(task)
-                delegate.register(download: handle, for: taskID)
-                guard handle.attach(task: task, taskID: taskID, continuation: continuation) else {
-                    delegate.removeDownload(for: taskID)
-                    task.cancel()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                task.resume()
-            }
-        } onCancel: {
-            self.delegate.cancelDownload(handle, with: CancellationError())
-        }
+    ) async throws -> (URL, HTTPURLResponse) {
+        activeTransfers.withLock { $0 += 1 }
+        defer { activeTransfers.withLock { $0 -= 1 } }
+        let transfer = MediaFileTransfer(policy: policy, fileSystem: fileSystem, title: title, progress: progress)
+        return try await transfer.download(from: endpoint)
     }
 
     func data(
@@ -589,7 +554,7 @@ private final class MediaSessionTransport: Sendable {
         let handle = CobaltTaskHandle(policy: policy, maxBytes: maxBytes, certificateHost: request.url?.host)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let session = makeSession()
+                let session = URLSession(configuration: baseSession.configuration, delegate: delegate, delegateQueue: nil)
                 defer { session.finishTasksAndInvalidate() }
                 let task = session.dataTask(with: request)
                 let taskID = ObjectIdentifier(task)
@@ -608,9 +573,8 @@ private final class MediaSessionTransport: Sendable {
     }
 }
 
-private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, URLSessionDataDelegate, URLSessionTaskDelegate, Sendable {
+private final class MediaSessionDelegate: NSObject, URLSessionDataDelegate, Sendable {
     private struct Registry {
-        var downloads: [ObjectIdentifier: DownloadTaskHandle] = [:]
         var dataTasks: [ObjectIdentifier: CobaltTaskHandle] = [:]
     }
 
@@ -622,15 +586,7 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
     }
 
     var activeTaskCount: Int {
-        registry.withLockUnchecked { $0.downloads.count + $0.dataTasks.count }
-    }
-
-    func register(download handle: DownloadTaskHandle, for taskID: ObjectIdentifier) {
-        registry.withLockUnchecked { $0.downloads[taskID] = handle }
-    }
-
-    func removeDownload(for taskID: ObjectIdentifier) {
-        _ = registry.withLockUnchecked { $0.downloads.removeValue(forKey: taskID) }
+        registry.withLockUnchecked { $0.dataTasks.count }
     }
 
     func register(dataTask handle: CobaltTaskHandle, for taskID: ObjectIdentifier) {
@@ -641,20 +597,10 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         _ = registry.withLockUnchecked { $0.dataTasks.removeValue(forKey: taskID) }
     }
 
-    func cancelDownload(_ handle: DownloadTaskHandle, with error: Error) {
-        if let taskID = handle.cancel(with: error) {
-            removeDownload(for: taskID)
-        }
-    }
-
     func cancelDataTask(_ handle: CobaltTaskHandle, with error: Error) {
         if let taskID = handle.cancel(with: error) {
             removeDataTask(for: taskID)
         }
-    }
-
-    private func lookupDownload(for taskID: ObjectIdentifier) -> DownloadTaskHandle? {
-        registry.withLockUnchecked { $0.downloads[taskID] }
     }
 
     private func lookupDataTask(for taskID: ObjectIdentifier) -> CobaltTaskHandle? {
@@ -669,35 +615,6 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         completionHandler: @Sendable @escaping (URLRequest?) -> Void
     ) {
         let taskID = ObjectIdentifier(task)
-        if let download = lookupDownload(for: taskID) {
-            guard let url = request.url else {
-                completionHandler(nil)
-                cancelDownload(download, with: MediaNetworkPolicyFailure.blockedDestination)
-                return
-            }
-            guard let count = download.incrementRedirectCount() else {
-                completionHandler(nil)
-                return
-            }
-            download.policy.pinnedRedirectURLOffQueue(from: response.url, to: url, count: count) { result in
-                switch result {
-                case let .success(pinned):
-                    guard download.updateCertificateHost(url.host) else {
-                        completionHandler(nil)
-                        return
-                    }
-                    var pinnedRequest = request
-                    pinnedRequest.url = pinned.url
-                    pinnedRequest.setValue(pinned.host, forHTTPHeaderField: "Host")
-                    completionHandler(pinnedRequest)
-                case let .failure(error):
-                    download.setPendingError(error)
-                    completionHandler(nil)
-                    self.cancelDownload(download, with: error)
-                }
-            }
-            return
-        }
         if let dataTask = lookupDataTask(for: taskID) {
             guard let url = request.url else {
                 dataTask.setPendingError(MediaNetworkPolicyFailure.blockedDestination)
@@ -739,12 +656,10 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
             return
         }
         let taskID = ObjectIdentifier(task)
-        let download = lookupDownload(for: taskID)
-        let dataTask = download == nil ? lookupDataTask(for: taskID) : nil
-        let expectedHost = download?.certificateHost ?? dataTask?.certificateHost ?? host
+        let dataTask = lookupDataTask(for: taskID)
+        let expectedHost = dataTask?.certificateHost ?? host
         SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, expectedHost as CFString))
         guard trustEvaluator(trust) else {
-            download?.setPendingError(MediaNetworkPolicyFailure.blockedDestination)
             dataTask?.setPendingError(MediaNetworkPolicyFailure.blockedDestination)
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
@@ -773,36 +688,8 @@ private final class MediaSessionDelegate: NSObject, URLSessionDownloadDelegate, 
         }
     }
 
-    func urlSession(
-        _: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData _: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite totalBytesExpected: Int64
-    ) {
-        guard let handle = lookupDownload(for: ObjectIdentifier(downloadTask)) else { return }
-        handle.didWrite(
-            totalBytesWritten: totalBytesWritten,
-            totalBytesExpected: totalBytesExpected,
-            response: downloadTask.response,
-            task: downloadTask
-        )
-    }
-
-    func urlSession(_: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let handle = lookupDownload(for: ObjectIdentifier(downloadTask)) else {
-            try? FileManager.default.removeItem(at: location)
-            return
-        }
-        handle.didFinishDownloading(to: location, response: downloadTask.response)
-    }
-
     func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let taskID = ObjectIdentifier(task)
-        let (download, dataTask) = registry.withLockUnchecked { reg -> (DownloadTaskHandle?, CobaltTaskHandle?) in
-            (reg.downloads.removeValue(forKey: taskID), reg.dataTasks.removeValue(forKey: taskID))
-        }
-        download?.complete(error: error)
+        let dataTask = registry.withLockUnchecked { $0.dataTasks.removeValue(forKey: ObjectIdentifier(task)) }
         dataTask?.complete(error: error)
     }
 }
@@ -847,7 +734,7 @@ private final class CobaltTaskHandle: Sendable {
     func incrementRedirectCount() -> Int? {
         state.withLockUnchecked { state in
             guard !state.didFinish else { return nil }
-            state.redirectCount += 1
+            defer { state.redirectCount += 1 }
             return state.redirectCount
         }
     }
@@ -916,176 +803,5 @@ private final class CobaltTaskHandle: Sendable {
         } else {
             result.0?.resume(throwing: MediaDownloadError.cobaltResponseInvalid)
         }
-    }
-}
-
-private final class DownloadTaskHandle: Sendable {
-    private struct State {
-        var task: URLSessionDownloadTask?
-        var taskID: ObjectIdentifier?
-        var continuation: CheckedContinuation<(URL, URLResponse?), Error>?
-        var temporaryURL: URL?
-        var response: URLResponse?
-        var pendingError: Error?
-        var startedAt = Date()
-        var lastReportedAt = Date.distantPast
-        var didFinish = false
-        var redirectCount = 0
-        var certificateHost: String?
-    }
-
-    private let state: OSAllocatedUnfairLock<State>
-    private let title: String
-    private let progress: (@MainActor @Sendable (MediaDownloadProgress) -> Void)?
-    let policy: MediaNetworkPolicy
-    private let fileSystem: any MediaArtifactFileSystem
-
-    init(
-        title: String,
-        progress: (@MainActor @Sendable (MediaDownloadProgress) -> Void)?,
-        policy: MediaNetworkPolicy,
-        fileSystem: any MediaArtifactFileSystem,
-        certificateHost: String?
-    ) {
-        self.title = title
-        self.progress = progress
-        self.policy = policy
-        self.fileSystem = fileSystem
-        self.state = OSAllocatedUnfairLock<State>(uncheckedState: State(certificateHost: certificateHost))
-    }
-
-    var certificateHost: String? {
-        state.withLockUnchecked { $0.certificateHost }
-    }
-
-    func attach(task: URLSessionDownloadTask, taskID: ObjectIdentifier, continuation: CheckedContinuation<(URL, URLResponse?), Error>) -> Bool {
-        state.withLockUnchecked { state in
-            guard !state.didFinish else { return false }
-            state.task = task
-            state.taskID = taskID
-            state.continuation = continuation
-            state.startedAt = Date()
-            return true
-        }
-    }
-
-    func incrementRedirectCount() -> Int? {
-        state.withLockUnchecked { state in
-            guard !state.didFinish else { return nil }
-            state.redirectCount += 1
-            return state.redirectCount
-        }
-    }
-
-    func updateCertificateHost(_ host: String?) -> Bool {
-        state.withLockUnchecked { state in
-            guard !state.didFinish else { return false }
-            state.certificateHost = host
-            return true
-        }
-    }
-
-    func setPendingError(_ error: Error) {
-        state.withLockUnchecked { $0.pendingError = error }
-    }
-
-    func cancel(with error: Error) -> ObjectIdentifier? {
-        let gathered = state.withLockUnchecked { state
-            -> (CheckedContinuation<(URL, URLResponse?), Error>?, URLSessionDownloadTask?, ObjectIdentifier?, URL?) in
-            guard !state.didFinish else { return (nil, nil, nil, nil) }
-            state.didFinish = true
-            state.pendingError = error
-            let continuation = state.continuation
-            state.continuation = nil
-            let task = state.task
-            state.task = nil
-            let taskID = state.taskID
-            state.taskID = nil
-            let temporaryURL = state.temporaryURL
-            state.temporaryURL = nil
-            return (continuation, task, taskID, temporaryURL)
-        }
-        gathered.1?.cancel()
-        if let temporaryURL = gathered.3 { try? fileSystem.removeItem(at: temporaryURL) }
-        gathered.0?.resume(throwing: error)
-        return gathered.2
-    }
-
-    func didWrite(totalBytesWritten: Int64, totalBytesExpected: Int64, response: URLResponse?, task: URLSessionDownloadTask) {
-        if totalBytesWritten > policy.maxBytes {
-            state.withLockUnchecked { $0.pendingError = MediaNetworkPolicyFailure.responseTooLarge }
-            task.cancel()
-            return
-        }
-        let now = Date()
-        let (shouldReport, elapsed) = state.withLockUnchecked { state -> (Bool, TimeInterval) in
-            state.response = response
-            let shouldReport = now.timeIntervalSince(state.lastReportedAt) >= 0.1 || totalBytesExpected == totalBytesWritten
-            if shouldReport { state.lastReportedAt = now }
-            return (shouldReport, max(now.timeIntervalSince(state.startedAt), 0.001))
-        }
-        guard shouldReport else { return }
-
-        let total = totalBytesExpected > 0 ? totalBytesExpected : nil
-        let speed = Double(totalBytesWritten) / elapsed
-        let remaining = total.map { max(Double($0 - totalBytesWritten), 0) / max(speed, 0.001) }
-        emit(MediaDownloadProgress(
-            phase: .downloading,
-            title: title,
-            message: "Downloading",
-            bytesReceived: totalBytesWritten,
-            totalBytes: total,
-            fractionCompletedOverride: nil,
-            speedBytesPerSecond: speed,
-            estimatedTimeRemaining: remaining,
-            currentItem: nil,
-            totalItems: nil
-        ))
-    }
-
-    func didFinishDownloading(to location: URL, response: URLResponse?) {
-        let stagingURL = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-download-\(UUID().uuidString)")
-        do {
-            try fileSystem.moveItem(at: location, to: stagingURL)
-            let shouldRemove = state.withLockUnchecked { state -> Bool in
-                if state.didFinish { return true }
-                state.temporaryURL = stagingURL
-                state.response = response
-                return false
-            }
-            if shouldRemove {
-                try? fileSystem.removeItem(at: stagingURL)
-            }
-        } catch {
-            state.withLockUnchecked { $0.pendingError = error }
-        }
-    }
-
-    func complete(error: Error?) {
-        let gathered = state.withLockUnchecked { state -> (CheckedContinuation<(URL, URLResponse?), Error>?, URL?, URLResponse?, Error?)? in
-            guard !state.didFinish else { return nil }
-            state.didFinish = true
-            let continuation = state.continuation
-            state.continuation = nil
-            state.task = nil
-            state.taskID = nil
-            let temporaryURL = state.temporaryURL
-            state.temporaryURL = nil
-            return (continuation, temporaryURL, state.response, state.pendingError ?? error)
-        }
-        guard let gathered else { return }
-        if let resultError = gathered.3 {
-            if let temporaryURL = gathered.1 { try? fileSystem.removeItem(at: temporaryURL) }
-            gathered.0?.resume(throwing: resultError)
-        } else if let temporaryURL = gathered.1 {
-            gathered.0?.resume(returning: (temporaryURL, gathered.2))
-        } else {
-            gathered.0?.resume(throwing: MediaDownloadError.message("download completed without a file"))
-        }
-    }
-
-    private func emit(_ value: MediaDownloadProgress) {
-        guard let progress else { return }
-        Task { @MainActor in progress(value) }
     }
 }

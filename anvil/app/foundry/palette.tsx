@@ -13,6 +13,7 @@ export function PaletteButton() {
 
 export default function Palette() {
   const dialog = useRef<HTMLDialogElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -23,14 +24,19 @@ export default function Palette() {
   const results = search(query);
   const active = Math.min(selected, results.length - 1);
 
+  function resetSearch(value: string) {
+    setQuery(value);
+    setSelected(0);
+    setCopied(false);
+    if (list.current) list.current.scrollTop = 0;
+  }
+
   useEffect(() => {
     const open = () => {
       const element = dialog.current!;
       if (element.open) { element.close(); return; }
-      setQuery("");
-      setSelected(0);
-      setCopied(false);
       element.showModal();
+      resetSearch("");
       input.current?.focus();
     };
     const key = (event: globalThis.KeyboardEvent) => {
@@ -63,14 +69,16 @@ export default function Palette() {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const step = event.key === "ArrowDown" ? 1 : -1;
-      setSelected((active + step + results.length) % results.length);
+      if (!results.length) return;
+      const next = (active + step + results.length) % results.length;
+      setSelected(next);
+      list.current?.children[next]?.scrollIntoView({ block: "nearest" });
     } else if (event.key === "Enter") {
       event.preventDefault();
       run(results[active]);
     } else if (event.key === "Escape" && query) {
       event.preventDefault();
-      setQuery("");
-      setSelected(0);
+      resetSearch("");
     }
   }
 
@@ -80,7 +88,7 @@ export default function Palette() {
         ref={input}
         className="palette-input"
         value={query}
-        onChange={(event) => { setQuery(event.target.value); setSelected(0); setCopied(false); }}
+        onChange={(event) => resetSearch(event.target.value)}
         onKeyDown={key}
         placeholder="Search pages, sections, or type 24*18"
         aria-label="Search the Foundry site"
@@ -91,7 +99,7 @@ export default function Palette() {
         autoComplete="off"
         spellCheck={false}
       />
-      <div className="palette-list" role="listbox" id={`${id}-list`} aria-label="Results">
+      <div ref={list} className="palette-list" role="listbox" id={`${id}-list`} aria-label="Results">
         {results.map((command, index) => (
           <div key={command.id} id={`${id}-${index}`} role="option" aria-selected={index === active} className="palette-row" onPointerMove={() => setSelected(index)} onClick={() => run(command)}>
             <span className="palette-name">{command.name}</span>

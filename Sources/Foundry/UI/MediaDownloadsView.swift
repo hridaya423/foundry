@@ -5,7 +5,6 @@ import UniformTypeIdentifiers
 
 struct MediaDownloadsView: View {
     var manager: MediaDownloadManager
-    let start: (String) -> Int
     let cancel: (UUID) -> Void
     let retry: (MediaDownloadItem) -> Void
     var performHaptic: () -> Void = {}
@@ -27,19 +26,8 @@ struct MediaDownloadsView: View {
             }
         }
         let count = String(localized: "\(activeIDs.count) downloading")
-        guard speed > 0 else { return count }
+        guard speed > 0, speed < Double(Int64.max) else { return count }
         return count + " · " + ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .binary) + "/s"
-    }
-
-    static func returnLabel(for manager: MediaDownloadManager) -> LocalizedStringResource {
-        guard manager.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let item = manager.selectedItem else {
-            return "Download"
-        }
-        switch item.status {
-        case .completed: return "Open"
-        case .failed, .cancelled: return "Retry"
-        case .active: return "Download"
-        }
     }
 
     var body: some View {
@@ -165,7 +153,6 @@ struct MediaDownloadsView: View {
                                     select: { manager.selectedID = manager.selectedID == id ? nil : id },
                                     cancel: cancel,
                                     retry: retry,
-                                    redownload: { _ = start(entry.item.sourceURL) },
                                     notify: notify,
                                     remove: { manager.remove(id: id) }
                                 )
@@ -190,7 +177,6 @@ struct MediaDownloadsView: View {
                                     select: { manager.selectedID = manager.selectedID == id ? nil : id },
                                     cancel: cancel,
                                     retry: retry,
-                                    redownload: { _ = start(entry.item.sourceURL) },
                                     notify: notify,
                                     remove: { manager.remove(id: id) }
                                 )
@@ -314,7 +300,6 @@ private struct MediaDownloadRow: View {
     let select: () -> Void
     let cancel: (UUID) -> Void
     let retry: (MediaDownloadItem) -> Void
-    let redownload: () -> Void
     let notify: (ActionFeedback) -> Void
     let remove: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -500,7 +485,7 @@ private struct MediaDownloadRow: View {
                 let files = item.progress.outputURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
                 if files.isEmpty == false { NSWorkspace.shared.activateFileViewerSelecting(files) }
             }
-            Button("Redownload") { redownload() }
+            Button("Redownload") { retry(item) }
         }
         if let url = item.sourcePageURL {
             Button("Open Source Page") { NSWorkspace.shared.open(url) }

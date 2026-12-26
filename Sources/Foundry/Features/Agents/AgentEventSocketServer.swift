@@ -22,11 +22,7 @@ final class AgentEventSocketServer: Sendable {
         core = Core()
     }
 
-    deinit {
-        if core.stop() {
-            Self.removeSocket(at: endpoint.path)
-        }
-    }
+    deinit { stop() }
 
     @discardableResult
     func start(handler: @escaping Handler) -> Bool {
@@ -78,8 +74,9 @@ final class AgentEventSocketServer: Sendable {
     }
 
     func stop() {
-        _ = core.stop()
-        Self.removeSocket(at: endpoint.path)
+        if core.stop() {
+            Self.removeSocket(at: endpoint.path)
+        }
     }
 
     private static func configureNonBlocking(_ descriptor: Int32) -> Bool {

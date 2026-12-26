@@ -14,16 +14,7 @@ extension CommandPanelState {
 
     func retryDownload(_ item: MediaDownloadItem) {
         guard item.status != .active else { return }
-        let action = CommandAction(
-            id: "media.download.retry.\(UUID().uuidString)",
-            title: "Retry Download",
-            behavior: DownloadMediaAction(url: item.sourceURL)
-        )
-        router.openMediaDownloads()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = await execute(action, commandID: "media.download.retry")
-        }
+        startMediaDownloads([item.sourceURL])
     }
 
     func changeMediaDownloadFolder() {
@@ -38,17 +29,37 @@ extension CommandPanelState {
         }
     }
 
+    func mediaFooterActions(dismiss: @escaping @MainActor @Sendable () -> Void) -> [FooterActionSpec] {
+        let actions = FooterActionSpec(label: "Actions", keys: "⌘K", perform: { [weak self] in self?.toggleActions(dismiss: dismiss) })
+        let label: LocalizedStringResource
+        if !mediaDownloads.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            label = "Download"
+        } else if let item = mediaDownloads.selectedItem {
+            switch item.status {
+            case .completed: label = "Open"
+            case .failed, .cancelled: label = "Retry"
+            case .active:
+                return [.init(label: "Cancel", keys: "⌘.", perform: { [weak self] in self?.cancelDownload(item.id) }), actions]
+            }
+        } else {
+            return [actions]
+        }
+        return [.init(label: label, keys: "↵", emphasized: true, perform: { [weak self] in self?.submitMediaLinks() }), actions]
+    }
+
     func submitMediaLinks() {
         let manager = mediaDownloads
         guard manager.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
             if let item = manager.selectedItem { openMediaDownload(item) }
             return
         }
-        guard startMediaDownloads(from: manager.composerText) > 0 else {
+        let links = MediaDownloadProvider.links(in: manager.composerText)
+        guard !links.urls.isEmpty else {
             manager.composerMessage = String(localized: "Paste a full video or audio URL, starting with https://.")
             return
         }
-        manager.composerText = MediaDownloadProvider.remainingInput(after: manager.composerText)
+        startMediaDownloads(links.urls.map(\.absoluteString))
+        manager.composerText = links.remainingInput
         manager.composerMessage = MediaDownloadsView.skippedMessage(remaining: manager.composerText)
     }
 
@@ -70,35 +81,13 @@ extension CommandPanelState {
         }
     }
 
-    @discardableResult
-    func startMediaDownloads(from value: String) -> Int {
-        let urls = MediaDownloadProvider.mediaURLs(in: value)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await withTaskGroup(of: Void.self) { group in
-                var pending = urls[...]
-                for _ in 0..<min(3, pending.count) {
-                    let url = pending.removeFirst()
-                    group.addTask { [weak self] in
-                        _ = await self?.execute(Self.mediaDownloadAction(for: url), commandID: "media.download.batch")
-                    }
-                }
-                while await group.next() != nil, pending.isEmpty == false {
-                    let url = pending.removeFirst()
-                    group.addTask { [weak self] in
-                        _ = await self?.execute(Self.mediaDownloadAction(for: url), commandID: "media.download.batch")
-                    }
-                }
-            }
+    private func startMediaDownloads(_ urls: [String]) {
+        guard let first = urls.first else { return }
+        let behavior: any ResultAction = urls.count == 1 ? DownloadMediaAction(url: first) : DownloadMediaBatchAction(urls: urls)
+        let action = CommandAction(id: "media.download.perform", title: "Download", behavior: behavior)
+        let request = CommandExecutionRequest(commandID: "media.download", action: action)
+        Task { [actionRunner] in
+            _ = await actionRunner.execute(request) { _ in }
         }
-        return urls.count
-    }
-
-    static func mediaDownloadAction(for url: URL) -> CommandAction {
-        CommandAction(
-            id: "media.download.batch.\(UUID().uuidString)",
-            title: "Download",
-            behavior: DownloadMediaAction(url: url.absoluteString)
-        )
     }
 }

@@ -5,7 +5,9 @@ final class PanelHideGateTests: XCTestCase {
     func testShowCancelsPendingHideCompletion() {
         var gate = PanelHideGate()
         let stale = gate.beginHide()
+        XCTAssertTrue(gate.isHiding)
         gate.cancelPendingHide()
+        XCTAssertFalse(gate.isHiding)
         XCTAssertFalse(gate.allowsCompletion(for: stale))
     }
 

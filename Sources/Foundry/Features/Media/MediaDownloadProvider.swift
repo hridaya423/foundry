@@ -21,11 +21,16 @@ final class MediaDownloadProvider: CommandProvider {
     var searchPolicy: CommandProviderSearchPolicy { CommandProviderSearchPolicy(tier: .deferred) }
 
     func isActive(for query: String) -> Bool {
-        Self.mediaURLs(in: query).isEmpty == false
+        !Self.links(in: query, firstOnly: true).urls.isEmpty
     }
 
     func search(_ request: CommandSearchRequest) async -> [CommandResult] {
-        let (urls, duplicates) = Self.mediaURLsWithStats(in: request.query)
+        results(for: Self.links(in: request.query))
+    }
+
+    func results(for links: Links) -> [CommandResult] {
+        let urls = links.urls
+        let duplicates = links.duplicates
         guard let url = urls.first else { return [] }
         let isYouTube = Self.isYouTube(url)
         let isDirectFile = Self.isDirectMediaFile(url)
@@ -61,43 +66,76 @@ final class MediaDownloadProvider: CommandProvider {
     }
 
     private static let linkDetector = try! NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let linkSeparator = try! NSRegularExpression(pattern: #"(?i),(?=https?://)"#)
+
+    struct Links {
+        fileprivate let original: String
+        var urls: [URL] = []
+        var duplicates = 0
+        fileprivate var ranges: [NSRange] = []
+
+        var remainingInput: String {
+            let original = self.original as NSString
+            var start = 0
+            var result = ""
+            for range in ranges {
+                let gap = original.substring(with: NSRange(location: start, length: range.location - start))
+                if start == 0 || !gap.contains(",") || gap.trimmingCharacters(in: .whitespacesAndNewlines) != "," {
+                    result += gap
+                }
+                start = NSMaxRange(range)
+            }
+            result += original.substring(from: start)
+            return result.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
 
     static func mediaURLs(in value: String) -> [URL] {
-        mediaURLsWithStats(in: value).urls
+        links(in: value).urls
     }
 
-    static func mediaURLsWithStats(in value: String) -> (urls: [URL], duplicates: Int) {
-        guard value.utf8.contains(UInt8(ascii: ".")) else { return ([], 0) }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.isEmpty == false else { return ([], 0) }
-        let detector = linkDetector
-        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+    static func needsSeparator(after existing: String, before paste: String) -> Bool {
+        guard existing.last?.isWhitespace == false, paste.first?.isWhitespace == false,
+              links(in: paste, firstOnly: true).ranges.first?.location == 0,
+              let last = links(in: existing).ranges.last else { return false }
+        return NSMaxRange(last) == existing.utf16.count
+    }
+
+    static func links(in value: String, firstOnly: Bool = false) -> Links {
+        guard value.utf8.contains(UInt8(ascii: ".")), value.utf8.contains(UInt8(ascii: "/")) else { return Links(original: value) }
+        let range = NSRange(value.startIndex..., in: value)
+        // NSDataDetector treats adjacent URLs separated by a comma as one link. Keep UTF-16 offsets intact.
+        let input = value.utf8.contains(UInt8(ascii: ",")) ? linkSeparator.stringByReplacingMatches(in: value, range: range, withTemplate: " ") : value
         var seen = Set<String>()
-        var duplicates = 0
-        let urls = detector.matches(in: trimmed, range: range).compactMap(\.url).filter { url in
-            guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), let host = url.host?.lowercased() else { return false }
-            guard isDirectMediaFile(url) || mediaHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return false }
-            if seen.insert(url.absoluteString).inserted { return true }
-            duplicates += 1
-            return false
+        var links = Links(original: value)
+        linkDetector.enumerateMatches(in: input, range: range) { match, _, stop in
+            guard let match, let url = match.url, let host = url.host?.lowercased(), let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  isDirectMediaFile(url) || isMediaPage(url, host: host) else { return }
+            links.ranges.append(match.range)
+            if seen.insert(url.absoluteString).inserted {
+                links.urls.append(url)
+                if firstOnly { stop.pointee = true }
+            } else {
+                links.duplicates += 1
+            }
         }
-        return (urls, duplicates)
+        return links
     }
 
-    static func remainingInput(after value: String) -> String {
-        var remaining = value
-        for url in mediaURLs(in: value) {
-            remaining = remaining.replacingOccurrences(of: url.absoluteString, with: "")
-        }
-        return remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func isMediaPage(_ url: URL, host: String) -> Bool {
+        let path = url.path
+        guard !path.isEmpty, path != "/", path != "/home" else { return false }
+        return mediaHosts.contains(host) || mediaHosts.contains { host.hasSuffix("." + $0) }
     }
 
-    private static func isYouTube(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased() else { return false }
+    static func isYouTube(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased() else { return false }
         return host == "youtu.be" || host.hasSuffix(".youtube.com") || host == "youtube.com"
     }
 
-    private static func isPlaylist(_ url: URL) -> Bool {
+    static func isPlaylist(_ url: URL) -> Bool {
         guard isYouTube(url), let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         if url.path == "/playlist" { return true }
         return components.queryItems?.contains { $0.name == "list" && ($0.value?.isEmpty == false) } == true
@@ -125,15 +163,13 @@ final class MediaDownloadProvider: CommandProvider {
     }
 
     static func isDirectMediaFile(_ url: URL) -> Bool {
-        directMediaExtensions.contains(url.pathExtension.lowercased())
+        MediaNetworkPolicy.supports(url)
     }
 
     private static let mediaHosts: Set<String> = [
         "youtube.com", "youtu.be",
         "instagram.com", "tiktok.com", "x.com", "twitter.com",
-        "reddit.com", "pinterest.com", "soundcloud.com",
-        "vimeo.com", "facebook.com", "threads.net", "bsky.app"
+        "reddit.com", "redd.it", "pinterest.com", "pin.it", "soundcloud.com",
+        "vimeo.com", "facebook.com", "fb.watch", "threads.net", "threads.com", "bsky.app"
     ]
-
-    private static let directMediaExtensions: Set<String> = ["mp3", "m4a", "wav", "aac", "flac", "ogg", "mp4", "mov", "webm", "mkv"]
 }

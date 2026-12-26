@@ -38,7 +38,7 @@ extension FileManager: MediaArtifactFileSystem {
         return Int64(values.fileSize ?? 0)
     }
     func regularFiles(in directory: URL) throws -> [URL] {
-        try contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+        try contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey])
             .filter { $0.fileResourceValues([.isRegularFileKey])?.isRegularFile == true }
     }
 }
@@ -92,6 +92,11 @@ enum MediaNetworkPolicyFailure: Error, Equatable, LocalizedError {
     }
 }
 
+struct MediaEndpoint: Sendable {
+    let url: URL
+    let address: String
+}
+
 struct MediaNetworkPolicy: Sendable {
     private static let reservations = DestinationReservations()
     private static let dnsQueue = DispatchQueue(label: "app.foundry.media.dns", qos: .utility, attributes: .concurrent)
@@ -116,21 +121,14 @@ struct MediaNetworkPolicy: Sendable {
         }
     }
 
-    func pinnedURL(for url: URL) throws -> (url: URL, host: String) {
-        let (host, addresses) = try resolvePublicAddresses(for: url)
-        guard let address = addresses.first else {
-            throw MediaNetworkPolicyFailure.blockedDestination
-        }
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        components?.host = address.contains(":") ? "[\(address)]" : address
-        guard let pinned = components?.url else { throw MediaNetworkPolicyFailure.blockedDestination }
-        return (pinned, host)
+    func pinnedEndpoint(for url: URL) throws -> MediaEndpoint {
+        let addresses = try resolvePublicAddresses(for: url)
+        guard let address = addresses.first else { throw MediaNetworkPolicyFailure.blockedDestination }
+        return MediaEndpoint(url: url, address: address)
     }
 
-    func pinnedURLAsync(for url: URL) async throws -> (url: URL, host: String) {
-        try await runDNS {
-            try self.pinnedURL(for: url)
-        }
+    func pinnedEndpointAsync(for url: URL) async throws -> MediaEndpoint {
+        try await runDNS { try self.pinnedEndpoint(for: url) }
     }
 
     func validateRedirect(from sourceURL: URL? = nil, to url: URL, count: Int) throws {
@@ -138,9 +136,9 @@ struct MediaNetworkPolicy: Sendable {
         try validate(url)
     }
 
-    func pinnedRedirectURL(from sourceURL: URL? = nil, to url: URL, count: Int) throws -> (url: URL, host: String) {
+    func pinnedRedirect(from sourceURL: URL? = nil, to url: URL, count: Int) throws -> MediaEndpoint {
         try validateRedirectRules(from: sourceURL, to: url, count: count)
-        return try pinnedURL(for: url)
+        return try pinnedEndpoint(for: url)
     }
 
     func validateRedirectOffQueue(
@@ -159,21 +157,6 @@ struct MediaNetworkPolicy: Sendable {
         }
     }
 
-    func pinnedRedirectURLOffQueue(
-        from sourceURL: URL? = nil,
-        to url: URL,
-        count: Int,
-        completion: @escaping @Sendable (Result<(url: URL, host: String), Error>) -> Void
-    ) {
-        Self.dnsQueue.async {
-            do {
-                completion(.success(try self.pinnedRedirectURL(from: sourceURL, to: url, count: count)))
-            } catch {
-                completion(.failure(error))
-            }
-        }
-    }
-
     private func validateRedirectRules(from sourceURL: URL?, to url: URL, count: Int) throws {
         guard count < maxRedirects else { throw MediaNetworkPolicyFailure.tooManyRedirects }
         if sourceURL?.scheme?.lowercased() == "https", url.scheme?.lowercased() == "http" {
@@ -181,7 +164,7 @@ struct MediaNetworkPolicy: Sendable {
         }
     }
 
-    private func resolvePublicAddresses(for url: URL) throws -> (host: String, addresses: [String]) {
+    private func resolvePublicAddresses(for url: URL) throws -> [String] {
         guard ["http", "https"].contains(url.scheme?.lowercased()) else { throw MediaNetworkPolicyFailure.blockedDestination }
         guard let host = url.host, host.isEmpty == false else { throw MediaNetworkPolicyFailure.blockedDestination }
         let lowerHost = host.lowercased()
@@ -191,7 +174,7 @@ struct MediaNetworkPolicy: Sendable {
         guard addresses.isEmpty == false, addresses.allSatisfy({ !Self.isBlockedIP($0) }) else {
             throw MediaNetworkPolicyFailure.blockedDestination
         }
-        return (host, addresses)
+        return addresses
     }
 
     private func runDNS<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
@@ -212,7 +195,7 @@ struct MediaNetworkPolicy: Sendable {
             length > maxBytes { throw MediaNetworkPolicyFailure.responseTooLarge }
         guard receivedBytes <= maxBytes else { throw MediaNetworkPolicyFailure.responseTooLarge }
         guard let mime = response.mimeType?.lowercased(), isMediaMIME(mime) else { throw MediaNetworkPolicyFailure.mimeMismatch }
-        guard hasMediaSignature(prefix) else { throw MediaNetworkPolicyFailure.invalidSignature }
+        guard Self.mediaType(prefix) != nil else { throw MediaNetworkPolicyFailure.invalidSignature }
     }
 
     func validate(response: HTTPURLResponse, body: Data) throws {
@@ -225,21 +208,17 @@ struct MediaNetworkPolicy: Sendable {
         let size = try fileSystem.fileSize(at: url)
         guard size > 0, size <= maxBytes else { throw MediaNetworkPolicyFailure.responseTooLarge }
         let extensionName = url.pathExtension.lowercased()
-        guard Self.mediaExtensions.contains(extensionName) else { throw MediaNetworkPolicyFailure.mimeMismatch }
-        let data = try fileSystem.readPrefix(at: url, length: 4096)
-        guard hasMediaSignature(data),
-              signatureMatchesExtension(data, extensionName: extensionName) else {
-            throw MediaNetworkPolicyFailure.invalidSignature
-        }
+        guard let type = Self.mediaTypes[extensionName] else { throw MediaNetworkPolicyFailure.mimeMismatch }
+        let data = try fileSystem.readPrefix(at: url, length: 12)
+        guard Self.mediaType(data) == type else { throw MediaNetworkPolicyFailure.invalidSignature }
     }
 
-    /// The server picks the name; the bytes pick the extension, so a download never lands as `.command` or `.app`.
+    /// Keep a server-supplied extension only when it agrees with the file header.
     func mediaFileName(_ name: String, prefix: Data) -> String {
         let source = URL(fileURLWithPath: name)
-        let ext = source.pathExtension.lowercased()
-        if Self.mediaExtensions.contains(ext), signatureMatchesExtension(prefix, extensionName: ext) { return name }
-        let detected = ["mp4", "webm", "ogg", "flac", "wav", "avi", "aiff", "mp3", "aac"].first { signatureMatchesExtension(prefix, extensionName: $0) }
-        return source.deletingPathExtension().lastPathComponent + "." + (detected ?? "media")
+        let type = Self.mediaType(prefix)
+        if let type, Self.mediaTypes[source.pathExtension.lowercased()] == type { return name }
+        return source.deletingPathExtension().lastPathComponent + "." + (type ?? "media")
     }
 
     func reserveDestination(named name: String, in folder: URL, fileSystem: any MediaArtifactFileSystem = FileManager.default) throws -> URL {
@@ -287,42 +266,34 @@ struct MediaNetworkPolicy: Sendable {
         mime.hasPrefix("video/") || mime.hasPrefix("audio/") || mime == "application/ogg" || mime == "application/octet-stream"
     }
 
-    private static let mediaExtensions: Set<String> = [
-        "mp4", "m4v", "mov", "webm", "mkv", "avi",
-        "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff"
+    private static let mediaTypes = [
+        "mp4": "mp4", "mov": "mp4", "m4v": "mp4", "m4a": "mp4",
+        "webm": "webm", "mkv": "webm", "ogg": "ogg", "opus": "ogg",
+        "flac": "flac", "wav": "wav", "avi": "avi", "aiff": "aiff", "mp3": "mp3", "aac": "aac"
     ]
 
-    private func signatureMatchesExtension(_ data: Data, extensionName: String) -> Bool {
-        let bytes = [UInt8](data.prefix(32))
-        switch extensionName {
-        case "mp4", "m4v": return bytes.count >= 8 && String(decoding: bytes[4..<8], as: UTF8.self) == "ftyp"
-        case "mov": return bytes.count >= 8 && String(decoding: bytes[4..<8], as: UTF8.self) == "ftyp"
-        case "webm", "mkv": return bytes.starts(with: [0x1A, 0x45, 0xDF, 0xA3])
-        case "ogg", "opus": return bytes.starts(with: [0x4F, 0x67, 0x67, 0x53])
-        case "flac": return bytes.starts(with: [0x66, 0x4C, 0x61, 0x43])
-        case "wav": return bytes.count >= 12 && bytes.starts(with: [0x52, 0x49, 0x46, 0x46]) && String(decoding: bytes[8..<12], as: UTF8.self) == "WAVE"
-        case "mp3": return bytes.starts(with: [0x49, 0x44, 0x33]) || (bytes.count >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
-        case "aac": return bytes.starts(with: [0xFF, 0xF1]) || bytes.starts(with: [0xFF, 0xF9])
-        case "m4a": return bytes.count >= 8 && String(decoding: bytes[4..<8], as: UTF8.self) == "ftyp"
-        case "aiff":
-            return bytes.count >= 12 && bytes.starts(with: [0x46, 0x4F, 0x52, 0x4D])
-                && ["AIFF", "AIFC"].contains(String(decoding: bytes[8..<12], as: UTF8.self))
-        case "avi": return bytes.count >= 12 && bytes.starts(with: [0x52, 0x49, 0x46, 0x46]) && String(decoding: bytes[8..<12], as: UTF8.self) == "AVI "
-        default: return false
-        }
+    static func supports(_ url: URL) -> Bool {
+        mediaTypes[url.pathExtension.lowercased()] != nil
     }
 
-    private func hasMediaSignature(_ data: Data) -> Bool {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 4 else { return false }
-        if bytes.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) || bytes.starts(with: [0x4F, 0x67, 0x67, 0x53]) || bytes.starts(with: [0x66, 0x4C, 0x61,
-            0x43]) || bytes.starts(with: [0x49, 0x44, 0x33]) { return true }
-        if bytes.starts(with: [0x52, 0x49, 0x46, 0x46]) && bytes.count >= 12 && String(decoding: bytes[8..<12], as: UTF8.self) == "WAVE" { return true }
-        if bytes.starts(with: [0x46, 0x4F, 0x52, 0x4D]) && bytes.count >= 12 && (String(decoding: bytes[8..<12],
-            as: UTF8.self) == "AIFF" || String(decoding: bytes[8..<12], as: UTF8.self) == "AIFC") { return true }
-        if bytes.starts(with: [0xFF, 0xF1]) || bytes.starts(with: [0xFF,
-            0xF9]) || (bytes.count >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) { return true }
-        return bytes.count >= 8 && String(decoding: bytes[4..<8], as: UTF8.self) == "ftyp"
+    private static func mediaType(_ data: Data) -> String? {
+        guard data.count >= 4 else { return nil }
+        if data.dropFirst(4).starts(with: "ftyp".utf8) { return "mp4" }
+        if data.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { return "webm" }
+        if data.starts(with: "OggS".utf8) { return "ogg" }
+        if data.starts(with: "fLaC".utf8) { return "flac" }
+        if data.starts(with: "RIFF".utf8) {
+            let format = data.dropFirst(8)
+            if format.starts(with: "WAVE".utf8) { return "wav" }
+            if format.starts(with: "AVI ".utf8) { return "avi" }
+        }
+        if data.starts(with: "FORM".utf8) {
+            let format = data.dropFirst(8)
+            if format.starts(with: "AIFF".utf8) || format.starts(with: "AIFC".utf8) { return "aiff" }
+        }
+        if data.starts(with: [0xff, 0xf1]) || data.starts(with: [0xff, 0xf9]) { return "aac" }
+        if data.starts(with: "ID3".utf8) || (data.first == 0xff && data[data.startIndex + 1] & 0xe0 == 0xe0) { return "mp3" }
+        return nil
     }
 
     private func sanitize(_ name: String) -> String {
@@ -331,8 +302,17 @@ struct MediaNetworkPolicy: Sendable {
         }
         let forbidden = CharacterSet(charactersIn: ":\\?*\"<>|").union(.controlCharacters)
         let replaced = components.map { String($0).components(separatedBy: forbidden).joined(separator: "-") }.joined(separator: "-")
-        let trimmed = replaced.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "media" : String(trimmed.prefix(240))
+        let trimmed = replaced.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        guard !trimmed.isEmpty else { return "media" }
+        guard trimmed.utf8.count > 240 else { return trimmed }
+        let ext = URL(fileURLWithPath: trimmed).pathExtension
+        let suffix = ext.isEmpty || ext.utf8.count > 16 ? "" : "." + ext
+        var budget = 240 - suffix.utf8.count
+        let stem = trimmed.prefix { character in
+            budget -= character.utf8.count
+            return budget >= 0
+        }
+        return (stem.isEmpty ? "media" : String(stem)) + suffix
     }
 }
 

@@ -3,6 +3,20 @@ import XCTest
 import FoundryDomain
 
 final class SearchScoringTests: XCTestCase {
+    func testPayloadPreservesRawInputAfterWhitespace() {
+        for (prefix, value) in [("json", #"{"a":1}"#), ("epoch", "-123"), ("unix", "-123"), ("url decode", "%2Fdocs"),
+                                ("base64", "café"), ("base64", "🙌"), ("base64", "👩‍💻 café!")] {
+            let query = prefix + " " + value
+            XCTAssertEqual(SearchScoring.payload(in: query, preparedQuery: .init(query: query), normalizedPrefixes: [prefix]), value)
+        }
+    }
+
+    func testFuzzyMatchLeavesRoomForLaterTokens() {
+        for title in ["Safari Files", "Safari Files SFR", "Safari Files SFR Notes"] {
+            XCTAssertEqual(SearchScoring.match(query: "sfr fi", title: title)?.editDistance, 6, title)
+        }
+    }
+
     func testFieldPrecedenceAndBestMatchWithinEachField() {
         let aliases = SearchScoring.match(query: "set", title: "Tools", aliases: ["settings", "setup"])
         XCTAssertEqual(aliases?.tier, .aliasPrefix)

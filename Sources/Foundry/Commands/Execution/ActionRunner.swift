@@ -144,6 +144,11 @@ final class ActionRunner {
             scriptTimeout: scriptTimeout,
             scriptOutputLimit: scriptOutputLimit,
             invocation: request.invocation,
+            executeChild: { [weak self, parent = request.invocation] action in
+                guard let self, !Task.isCancelled else { return .cancelled }
+                let child = CommandExecutionRequest(commandID: parent.commandID, action: action, source: parent.source)
+                return await self.execute(child, emit: emit)
+            },
             emit: emit,
             panel: panel
         )

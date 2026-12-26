@@ -105,10 +105,10 @@ struct MediaDownloadItem: Identifiable, Sendable, Equatable {
             let received = formatBytes(progress.bytesReceived)
             parts.append(progress.totalBytes.map { "\(received) of \(formatBytes($0))" } ?? received)
         }
-        if let speed = progress.speedBytesPerSecond, speed > 0 {
+        if let speed = progress.speedBytesPerSecond, speed > 0, speed < Double(Int64.max) {
             parts.append("\(formatBytes(Int64(speed)))/s")
         }
-        if let eta = progress.estimatedTimeRemaining, eta.isFinite {
+        if let eta = progress.estimatedTimeRemaining, eta >= 0, eta < Double(Int.max) {
             parts.append("\(formatDuration(eta)) remaining")
         }
         return parts.isEmpty ? progress.message : parts.joined(separator: "  ·  ")
@@ -186,20 +186,30 @@ final class MediaDownloadManager {
         entries[id]?.item
     }
 
+    private func listedIndex(of id: UUID) -> Int? {
+        if let index = activeIDs.lastIndex(of: id) { return activeIDs.count - index - 1 }
+        if let index = recentIDs.lastIndex(of: id) { return activeIDs.count + recentIDs.count - index - 1 }
+        return nil
+    }
+
+    private func listedID(at index: Int) -> UUID? {
+        let count = activeIDs.count + recentIDs.count
+        guard count > 0 else { return nil }
+        let clamped = min(max(index, 0), count - 1)
+        if clamped < activeIDs.count { return activeIDs[activeIDs.count - clamped - 1] }
+        return recentIDs[count - clamped - 1]
+    }
+
     func moveSelection(offset: Int) {
-        let listed = listedItems
-        guard listed.isEmpty == false else { return }
-        let current = selectedID.flatMap { id in listed.firstIndex { $0.id == id } }
-        let next = current.map { min(max($0 + offset, 0), listed.count - 1) } ?? (offset > 0 ? 0 : listed.count - 1)
-        selectedID = listed[next].id
+        if let index = selectedID.flatMap(listedIndex) {
+            selectedID = listedID(at: index + min(offset, order.count))
+        } else {
+            selectedID = listedID(at: offset > 0 ? 0 : order.count - 1)
+        }
     }
 
     func removeSelected() {
-        guard let item = selectedItem, item.status != .active,
-              let index = listedItems.firstIndex(where: { $0.id == item.id }) else { return }
-        remove(id: item.id)
-        let rest = listedItems
-        selectedID = rest.isEmpty ? nil : rest[min(index, rest.count - 1)].id
+        if let selectedID { remove(id: selectedID) }
     }
 
     var activeCount: Int {
@@ -209,8 +219,6 @@ final class MediaDownloadManager {
     func setCapabilities(_ capabilities: MediaDownloadCapabilities) {
         self.capabilities = capabilities
     }
-
-    private static var faviconCache: [String: URL] = [:]
 
     func start(id: UUID, sourceURL: String) {
         let parsedURL = URL(string: sourceURL)
@@ -225,14 +233,7 @@ final class MediaDownloadManager {
         let faviconURL: URL?
         if let rawHost, rawHost.isEmpty == false {
             sourceHost = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
-            if let cached = Self.faviconCache[rawHost] {
-                faviconURL = cached
-            } else if let built = URL(string: "https://icons.duckduckgo.com/ip3/\(rawHost).ico") {
-                Self.faviconCache[rawHost] = built
-                faviconURL = built
-            } else {
-                faviconURL = nil
-            }
+            faviconURL = URL(string: "https://icons.duckduckgo.com/ip3/\(rawHost).ico")
         } else {
             sourceHost = "Media"
             faviconURL = nil
@@ -272,12 +273,10 @@ final class MediaDownloadManager {
         updated.detailText = MediaDownloadItem.makeDetailText(status: .active, sourceHost: updated.sourceHost, progress: displayProgress)
         updated.failure = nil
         entry.item = updated
-        itemsRevision &+= 1
     }
 
     func complete(id: UUID, message: String) {
-        guard let entry = entries[id] else { return }
-        let wasActive = entry.item.status == .active
+        guard let entry = entries[id], entry.item.status == .active else { return }
         var updated = entry.item
         updated.status = .completed
         updated.progress.phase = .completed
@@ -285,15 +284,13 @@ final class MediaDownloadManager {
         updated.detailText = MediaDownloadItem.makeDetailText(status: .completed, sourceHost: updated.sourceHost, progress: updated.progress)
         updated.failure = nil
         entry.item = updated
-        if wasActive { moveActiveToRecent(id: id, sequence: entry.sequence) }
+        moveActiveToRecent(id: id, sequence: entry.sequence)
         lastCompletedID = id
         completionSequence &+= 1
-        itemsRevision &+= 1
     }
 
     func fail(id: UUID, message: String) {
-        guard let entry = entries[id] else { return }
-        let wasActive = entry.item.status == .active
+        guard let entry = entries[id], entry.item.status == .active else { return }
         var updated = entry.item
         updated.status = .failed
         updated.progress.phase = .failed
@@ -301,13 +298,11 @@ final class MediaDownloadManager {
         updated.detailText = MediaDownloadItem.makeDetailText(status: .failed, sourceHost: updated.sourceHost, progress: updated.progress)
         updated.failure = OperationFailure(message: message)
         entry.item = updated
-        if wasActive { moveActiveToRecent(id: id, sequence: entry.sequence) }
-        itemsRevision &+= 1
+        moveActiveToRecent(id: id, sequence: entry.sequence)
     }
 
     func cancel(id: UUID) {
-        guard let entry = entries[id] else { return }
-        let wasActive = entry.item.status == .active
+        guard let entry = entries[id], entry.item.status == .active else { return }
         var updated = entry.item
         updated.status = .cancelled
         updated.progress.phase = .cancelled
@@ -315,8 +310,7 @@ final class MediaDownloadManager {
         updated.detailText = MediaDownloadItem.makeDetailText(status: .cancelled, sourceHost: updated.sourceHost, progress: updated.progress)
         updated.failure = OperationFailure(message: "Download cancelled")
         entry.item = updated
-        if wasActive { moveActiveToRecent(id: id, sequence: entry.sequence) }
-        itemsRevision &+= 1
+        moveActiveToRecent(id: id, sequence: entry.sequence)
     }
 
     func clearFinished() {
@@ -325,14 +319,19 @@ final class MediaDownloadManager {
         for id in recentIDs { entries.removeValue(forKey: id) }
         recentIDs.removeAll()
         order.removeAll { removed.contains($0) }
+        if let selectedID, removed.contains(selectedID) { self.selectedID = activeIDs.first }
+        lastCompletedID = nil
         itemsRevision &+= 1
     }
 
     func remove(id: UUID) {
         guard let entry = entries[id], entry.item.status != .active else { return }
+        let selectedIndex = selectedID == id ? listedIndex(of: id) : nil
         entries.removeValue(forKey: id)
         recentIDs.removeAll { $0 == id }
         order.removeAll { $0 == id }
+        if let selectedIndex { selectedID = listedID(at: selectedIndex) }
+        if lastCompletedID == id { lastCompletedID = nil }
         itemsRevision &+= 1
     }
 

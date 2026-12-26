@@ -4,6 +4,28 @@ import XCTest
 @testable import Foundry
 
 final class ClipboardHistoryTests: XCTestCase {
+    @MainActor
+    func testRecopyKeepsPinAndSelection() {
+        let pasteboard = TestPasteboardClient()
+        let state = ClipboardHistoryState(pasteboard: pasteboard, persistence: nil)
+        func capture(_ text: String) {
+            pasteboard.snapshotValue = PasteboardSnapshot(types: [.string], payload: .text(text), sourceBundleIdentifier: nil)
+            pasteboard.changeCountValue += 1
+            state.captureIfChanged()
+        }
+        capture("other")
+        state.togglePinSelected()
+        capture("selected")
+        state.select(id: state.items[0].id)
+        state.togglePinSelected()
+        capture("other")
+        XCTAssertEqual(state.selectedItem?.payload, .text("selected"))
+        capture("selected")
+        XCTAssertEqual(state.selectedID, state.items.first?.id)
+        XCTAssertTrue(state.items.first!.isPinned)
+        XCTAssertEqual(state.visibleItems.count, 2)
+    }
+
     func testACopyMadeWhileFoundryIsFrontmostHasNoSource() {
         XCTAssertNil(SystemPasteboardClient.source(frontmost: "com.foundry.app", own: "com.foundry.app"))
         XCTAssertEqual(SystemPasteboardClient.source(frontmost: "com.apple.Safari", own: "com.foundry.app"), "com.apple.Safari")

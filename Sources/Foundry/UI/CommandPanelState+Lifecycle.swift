@@ -20,7 +20,7 @@ extension CommandPanelState {
         let shouldRestore = lastClosedAt.map { now().timeIntervalSince($0) < settings.popToRootAfterSeconds } ?? false
         session.isSearchLoading = false
         clipboardHistory.start()
-        if shouldRestore && !isHome {
+        if shouldRestore && !isHome && mode != .scriptOutput {
             if mode == .agents { agents.start() }
             if mode == .search && session.results.isEmpty { session.refreshResults() }
             session.isShowingActions = false

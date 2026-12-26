@@ -392,7 +392,7 @@ final class PanelSession {
 
         let leading = String(query.drop(while: \.isWhitespace))
         searchCoordinator.search(
-            query: FileSearchProvider.fileQuery(leading) == nil ? trimmed : leading,
+            query: FileSearchProvider.isFileQuery(leading) ? leading : trimmed,
             onImmediate: { [weak self] immediateResults in
                 guard let self else { return }
                 self.hasInteractedWithResults = false
@@ -429,10 +429,7 @@ final class PanelSession {
             nextResults = head + rankedResults.filter { headIDs.contains($0.id) == false }
         }
         results = nextResults
-        if MediaDownloadProvider.mediaURLs(in: query).isEmpty == false,
-           let mediaResult = nextResults.first(where: { $0.route == .mediaDownload }) {
-            selectedResultID = mediaResult.id
-        } else if !preserveSelection || !nextResults.contains(where: { $0.id == selectedResultID }) {
+        if !preserveSelection || !nextResults.contains(where: { $0.id == selectedResultID }) {
             selectedResultID = nextResults.first?.id
         }
         selectionScrollToken = UUID()

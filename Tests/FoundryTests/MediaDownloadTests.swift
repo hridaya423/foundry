@@ -106,13 +106,37 @@ final class MediaDownloadTests: XCTestCase {
             XCTFail("Expected the fake yt-dlp execution to stop the test")
         } catch is CancellationError {
             XCTAssertEqual(runner.paths, ["/opt/homebrew/bin/brew", "/opt/homebrew/bin/yt-dlp"])
-            XCTAssertTrue(runner.arguments[1].contains("youtube:player_client=android,web"))
-            XCTAssertTrue(runner.arguments[1].contains("bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b"))
+            XCTAssertFalse(runner.arguments[1].contains("--extractor-args"))
+            XCTAssertTrue(runner.arguments[1].contains("--ignore-config"))
+            XCTAssertTrue(runner.arguments[1].contains("--abort-on-error"))
+            XCTAssertTrue(runner.arguments[1].contains("b[ext=mp4][height<=?1080]/b/bv+ba/ba/bv"))
+            XCTAssertTrue(runner.searchPath.contains("/opt/homebrew/bin"))
+            XCTAssertTrue(runner.searchPath.contains("/usr/local/bin"))
             XCTAssertTrue(runner.arguments[1].contains("--merge-output-format"))
             let limit = runner.arguments[1].firstIndex(of: "--max-filesize").map { runner.arguments[1][$0 + 1] }
             XCTAssertEqual(limit, String(512 * 1024 * 1024), "yt-dlp stops at the size limit instead of downloading first")
         } catch {
             XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testYTDLPChoosesSeparateTracksOnlyWhenItCanMergeThem() async throws {
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let runner = AutoInstallingProcessRunner(availability: ExecutableAvailability())
+        let service = MediaDownloadService(dependencies: .init(
+            executableLocator: ExecutableLocator(fileInfo: { ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/ffmpeg"].contains($0) }),
+            processRunner: runner,
+            destination: destination
+        ))
+        do {
+            _ = try await service.download(urlString: "https://youtu.be/example")
+            XCTFail("Expected the test process to stop")
+        } catch is CancellationError {
+            let args = try XCTUnwrap(runner.arguments.first)
+            let index = try XCTUnwrap(args.firstIndex(of: "-f"))
+            XCTAssertTrue(args[index + 1].hasPrefix("bv[vcodec^=avc1]"))
+            XCTAssertTrue(args[index + 1].hasSuffix("/ba/bv"))
         }
     }
 
@@ -166,64 +190,120 @@ final class MediaDownloadTests: XCTestCase {
         }
     }
 
+    func testDirectHTTPSDownloadPreservesThePublicTLSHostname() async throws {
+        guard ProcessInfo.processInfo.environment["FOUNDRY_LIVE_MEDIA_TESTS"] == "1" else {
+            throw XCTSkip("Set FOUNDRY_LIVE_MEDIA_TESTS=1 to fetch the public MDN video")
+        }
+        let folder = try FileManager.default.temporaryDirectory(prefix: "foundry-live-media")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = try XCTUnwrap(URL(string: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"))
+        let service = MediaDownloadService(dependencies: .init(destination: folder))
+        _ = try await service.download(urlString: url.absoluteString)
+        let file = folder.appendingPathComponent(url.lastPathComponent)
+        let (reference, response) = try await URLSession(configuration: .ephemeral).data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(try Data(contentsOf: file), reference)
+    }
+
     func testCancellingDirectDownloadCancelsTheUnderlyingRequest() async throws {
-        let started = expectation(description: "Direct request started")
-        let stopped = expectation(description: "Direct request stopped")
-        DelayedMediaURLProtocol.onStart = { started.fulfill() }
-        DelayedMediaURLProtocol.onStop = { stopped.fulfill() }
-        defer { DelayedMediaURLProtocol.reset() }
-
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [DelayedMediaURLProtocol.self]
-        let service = MediaDownloadService(dependencies: .init(
-            session: URLSession(configuration: configuration),
-            networkPolicy: MediaNetworkPolicy(locator: StaticPublicMediaNetworkLocator())
-        ))
-        let operation = Task {
-            try await service.download(urlString: "https://example.com/video.mp4")
+        let started = expectation(description: "Server received the request")
+        let server = try LocalMediaHTTPServer { _, _ in
+            started.fulfill()
+            return .hangAfterHeaders(declaredLength: 4096)
         }
-
-        await fulfillment(of: [started], timeout: 1)
-        operation.cancel()
-        await fulfillment(of: [stopped], timeout: 1)
-
+        defer { server.stop() }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let service = servedService(destination: folder)
+        let download = Task { try await service.download(urlString: "http://media.test:\(server.port)/clip.mp4") }
+        await fulfillment(of: [started], timeout: 3)
+        download.cancel()
         do {
-            _ = try await operation.value
+            _ = try await download.value
             XCTFail("Expected cancellation")
-        } catch is CancellationError {
-        }
+        } catch is CancellationError {}
+        XCTAssertEqual(service.activeTransportTaskCount, 0)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
     }
 
     func testDirectDownloadTakesItsExtensionFromTheBytesNotTheServer() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-media-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
-        ServedMediaURLProtocol.serve(Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 64),
-            headers: ["Content-Type": "video/mp4", "Content-Disposition": #"attachment; filename="clip.command""#])
-        defer { ServedMediaURLProtocol.serve(Data(), headers: [:]) }
+        let server = try LocalMediaHTTPServer { _, _ in
+            .ok(contentType: "video/mp4", body: Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 64),
+                disposition: #"attachment; filename="clip.command""#)
+        }
+        defer { server.stop() }
 
-        _ = try await servedService(destination: folder).download(urlString: "https://example.com/clip.mp4")
-
+        _ = try await servedService(destination: folder).download(urlString: "http://media.test:\(server.port)/other.mp4")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["clip.mp4"])
     }
 
     func testDirectDownloadThatFailsValidationLeavesNoTemporaryFile() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-media-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
-        ServedMediaURLProtocol.serve(Data("#!/bin/sh\necho hi\n".utf8), headers: ["Content-Type": "video/mp4"])
-        defer { ServedMediaURLProtocol.serve(Data(), headers: [:]) }
+        let server = try LocalMediaHTTPServer { _, _ in .ok(contentType: "video/mp4", body: Data("not a movie".utf8)) }
+        defer { server.stop() }
         let fileSystem = StagingRecordingFileSystem()
-
         do {
-            _ = try await servedService(destination: folder, fileSystem: fileSystem).download(urlString: "https://example.com/clip.mp4")
-            XCTFail("a script is not media")
-        } catch {}
-
-        let staged = fileSystem.staged
-        XCTAssertEqual(staged.count, 1)
-        XCTAssertEqual(staged.filter { FileManager.default.fileExists(atPath: $0.path) }, [])
+            let service = servedService(destination: folder, fileSystem: fileSystem)
+            _ = try await service.download(urlString: "http://media.test:\(server.port)/clip.mp4")
+            XCTFail("Expected the file signature check to fail")
+        } catch {
+            XCTAssertEqual(error as? MediaNetworkPolicyFailure, .invalidSignature)
+        }
+        XCTAssertEqual(fileSystem.staged.count, 1)
+        XCTAssertFalse(try FileManager.default.fileExists(at: XCTUnwrap(fileSystem.staged.first)))
     }
 
-    func testDirectDownloadResolvesDNSOncePerHopAndNeverSharesASession() async throws {
+    func testRelativeRedirectKeepsTheOriginalHostnameAndHonorsTheExactHopLimit() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let server = try LocalMediaHTTPServer { path, _ in
+            switch path {
+            case "/ok.mp4": return .ok(contentType: "video/mp4", body: Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8))
+            case "/one.mp4": return .redirect(to: "/ok.mp4")
+            default: return .redirect(to: "/one.mp4")
+            }
+        }
+        defer { server.stop() }
+        let service = MediaDownloadService(dependencies: .init(
+            destination: folder, networkPolicy: MediaNetworkPolicy(locator: CountingLoopbackLocator(), maxRedirects: 1)
+        ))
+        let base = "http://media.test:\(server.port)"
+        _ = try await service.download(urlString: base + "/one.mp4")
+        do {
+            _ = try await service.download(urlString: base + "/two.mp4")
+            XCTFail("Expected a redirect limit error")
+        } catch {
+            XCTAssertEqual(error as? MediaNetworkPolicyFailure, .tooManyRedirects)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["ok.mp4"])
+    }
+
+    func testDirectTransferStopsAtSizeLimitWithAndWithoutContentLength() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let server = try LocalMediaHTTPServer { path, _ in
+            let data = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 1024)
+            return path == "/chunked.mp4" ? .chunked(data) : .ok(contentType: "video/mp4", body: data)
+        }
+        defer { server.stop() }
+        let service = MediaDownloadService(dependencies: .init(
+            destination: folder, networkPolicy: MediaNetworkPolicy(locator: CountingLoopbackLocator(), maxBytes: 512)
+        ))
+        for path in ["chunked", "known"] {
+            do {
+                _ = try await service.download(urlString: "http://media.test:\(server.port)/\(path).mp4")
+                XCTFail("Expected file size limit")
+            } catch {
+                XCTAssertEqual(error as? MediaNetworkPolicyFailure, .responseTooLarge)
+            }
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+
+    func testDirectDownloadResolvesDNSOncePerHopAndSendsTheOriginalHost() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("foundry-media-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         let mp4 = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(count: 1024)
@@ -252,14 +332,14 @@ final class MediaDownloadTests: XCTestCase {
         // 0 redirects -> exactly 1 DNS lookup
         _ = try await service.download(urlString: "http://direct.test:\(server.port)/direct.mp4")
         XCTAssertEqual(locator.count, 1)
-        XCTAssertEqual(service.transportSessionCreationCount, 1)
+        XCTAssertEqual(server.hosts, ["direct.test:\(server.port)"])
         XCTAssertEqual(service.activeTransportTaskCount, 0)
 
         // 3 redirects -> exactly 1 + 3 = 4 additional DNS lookups
         locator.reset()
         _ = try await service.download(urlString: "http://hop0.test:\(server.port)/hop0.mp4")
         XCTAssertEqual(locator.count, 4)
-        XCTAssertEqual(service.transportSessionCreationCount, 2, "a pooled TLS connection must not serve another host")
+        XCTAssertEqual(server.hosts, ["direct", "hop0", "hop1", "hop2", "hop3"].map { "\($0).test:\(server.port)" })
         XCTAssertEqual(service.activeTransportTaskCount, 0)
     }
 
@@ -323,14 +403,30 @@ final class MediaDownloadTests: XCTestCase {
     }
 
     private func servedService(destination: URL, fileSystem: any MediaArtifactFileSystem = FileManager.default) -> MediaDownloadService {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ServedMediaURLProtocol.self]
-        return MediaDownloadService(dependencies: .init(
-            session: URLSession(configuration: configuration),
+        MediaDownloadService(dependencies: .init(
             destination: destination,
             artifactFileSystem: fileSystem,
-            networkPolicy: MediaNetworkPolicy(locator: StaticPublicMediaNetworkLocator())
+            networkPolicy: MediaNetworkPolicy(locator: CountingLoopbackLocator())
         ))
+    }
+
+    func testYTDLPProgressNeverExceedsTheReportedTotal() throws {
+        let parser = YTDLPProgressParser()
+        let update = try XCTUnwrap(parser.parse("[download] 120.0% of 2048B"))
+        XCTAssertEqual(update.fractionCompleted, 1)
+        XCTAssertEqual(update.bytesReceived, 2048)
+    }
+
+    func testYTDLPProgressIgnoresUnrepresentableSizesAndDurations() throws {
+        let parser = YTDLPProgressParser()
+        let large = String(repeating: "9", count: 36)
+        let update = try XCTUnwrap(parser.parse("[download] 45% of \(large)TiB at \(large)GiB/s ETA \(large):00"))
+        XCTAssertEqual(update.fractionCompleted, 0.45)
+        XCTAssertEqual(update.bytesReceived, 0)
+        XCTAssertNil(update.totalBytes)
+        XCTAssertNil(update.speedBytesPerSecond)
+        XCTAssertNil(update.estimatedTimeRemaining)
+        XCTAssertNil(parser.parse("[download] " + String(repeating: "9", count: 400) + "%"))
     }
 
     func testYTDLPParserReportsPlaylistPositionAndByteProgress() {
@@ -392,9 +488,39 @@ final class MediaDownloadTests: XCTestCase {
     }
 
     func testMediaURLParserPreservesRejectedBatchInput() {
-        let remaining = MediaDownloadProvider.remainingInput(after: "https://example.com/one.mp4 not-a-link")
+        let remaining = MediaDownloadProvider.links(in: "https://example.com/one.mp4 not-a-link").remainingInput
 
         XCTAssertEqual(remaining, "not-a-link")
+    }
+
+    func testPastedLinksAreRemovedByRangeEvenWhenNormalizedOrOverlapping() {
+        let input = "🌱 keep\nhttps://youtu.be/abc https://youtu.be/abcdef\nyoutu.be/example\nyoutu.be/example"
+        XCTAssertEqual(MediaDownloadProvider.mediaURLs(in: input).count, 3)
+        XCTAssertEqual(MediaDownloadProvider.links(in: input).remainingInput, "🌱 keep")
+        let mixed = "https://example.org/song.mp3 https://example.org/song.mp3.txt"
+        XCTAssertEqual(MediaDownloadProvider.links(in: mixed).remainingInput, "https://example.org/song.mp3.txt")
+    }
+
+    func testCommaSeparatedLinksPreserveSignedQueryParametersAndRejectedText() {
+        let first = "https://example.com/audio.mp3?range=1,2&source=a%2Fb"
+        let second = "https://youtu.be/test"
+        let links = MediaDownloadProvider.links(in: "\(first),\(second), \(second)\nkeep, this")
+        XCTAssertEqual(links.urls.map(\.absoluteString), [first, second])
+        XCTAssertEqual(links.duplicates, 1)
+        XCTAssertEqual(links.remainingInput, "keep, this")
+    }
+
+    func testMediaSearchCoversShortLinksAndSupportedContainersButLeavesHomePagesAlone() {
+        for link in ["https://pin.it/12345", "https://redd.it/abc", "https://fb.watch/a1b", "https://threads.com/@abc/post/example"] {
+            XCTAssertEqual(MediaDownloadProvider.mediaURLs(in: link).first?.absoluteString, link)
+        }
+        for ext in ["m4v", "opus", "avi", "aiff", "MP4"] {
+            let link = "https://example.com/track.\(ext)?token=123"
+            XCTAssertEqual(MediaDownloadProvider.mediaURLs(in: link).first?.absoluteString, link)
+        }
+        for link in ["https://youtube.com/", "https://x.com/home", "https://instagram.com", "https://example.com/notes.txt"] {
+            XCTAssertTrue(MediaDownloadProvider.mediaURLs(in: link).isEmpty, link)
+        }
     }
 
     func testMediaCapabilitiesReportInstalledYTDLPAsReady() {
@@ -544,6 +670,52 @@ final class MediaDownloadTests: XCTestCase {
         XCTAssertEqual(manager.items.count, 2)
     }
 
+    @MainActor
+    func testCancellingBatchStopsActiveDownloadsAndDoesNotStartPendingLinks() async {
+        let manager = MediaDownloadManager()
+        let started = expectation(description: "All three download slots are busy")
+        started.expectedFulfillmentCount = 3
+        let service = SuspendingMediaDownloadService(started: started, suspendAll: true)
+        let runner = ActionRunner.isolated(diagnostics: DiagnosticsService(), mediaDownloadService: service, mediaDownloadManager: manager)
+        let urls = (0..<8).map { "https://example.com/\($0).mp4" }
+        let request = CommandExecutionRequest(
+            commandID: "test.media.batch",
+            action: CommandAction(id: "batch", title: "Download All", behavior: DownloadMediaBatchAction(urls: urls))
+        )
+        let task = Task { await runner.execute(request) { _ in } }
+        await fulfillment(of: [started], timeout: 3)
+        XCTAssertEqual(manager.activeCount, 3)
+        runner.cancel(request.invocation.cancellationID)
+        let outcome = await task.value
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(manager.items.count, 3)
+        XCTAssertTrue(manager.items.allSatisfy { $0.status == .cancelled })
+        XCTAssertEqual(manager.activeCount, 0)
+    }
+
+    @MainActor
+    func testCancellingOneSearchBatchRowLeavesOtherDownloadsRunning() async throws {
+        let manager = MediaDownloadManager()
+        let started = expectation(description: "First link is downloading")
+        let service = SuspendingMediaDownloadService(started: started)
+        let runner = ActionRunner.isolated(diagnostics: DiagnosticsService(), mediaDownloadService: service, mediaDownloadManager: manager)
+        let urls = (0..<5).map { "https://example.com/\($0).mp4" }
+        let request = CommandExecutionRequest(
+            commandID: "test.media.batch",
+            action: CommandAction(id: "batch", title: "Download All", behavior: DownloadMediaBatchAction(urls: urls))
+        )
+        let task = Task { await runner.execute(request) { _ in } }
+        defer { task.cancel() }
+        await fulfillment(of: [started], timeout: 3)
+        let id = try XCTUnwrap(manager.items.first { $0.sourceURL == urls[0] }?.id)
+        runner.cancel(id)
+        let outcome = await task.value
+        XCTAssertEqual(outcome, .open(route: .mediaDownloads))
+        XCTAssertEqual(manager.item(for: id)?.status, .cancelled)
+        XCTAssertEqual(manager.items.filter { $0.status == .completed }.count, 4)
+        XCTAssertEqual(manager.activeCount, 0)
+    }
+
     func testProcessRunnerPublishesCompleteOutputLinesWithoutDroppingResult() {
         let collector = OutputCollector()
         let result = ProcessRunner.runSynchronously(
@@ -582,12 +754,15 @@ private final class CountingLoopbackLocator: MediaNetworkAddressLocating {
 
 private final class LocalMediaHTTPServer: Sendable {
     enum Behavior: Sendable {
-        case ok(contentType: String, body: Data)
+        case ok(contentType: String, body: Data, disposition: String? = nil)
+        case chunked(Data)
         case redirect(to: String)
         case midStreamReset(declaredLength: Int, initialChunk: Data)
         case hangAfterHeaders(declaredLength: Int)
     }
 
+    private let receivedHosts = OSAllocatedUnfairLock(initialState: [String]())
+    var hosts: [String] { receivedHosts.withLock { $0 } }
     private let listenFD: Int32
     let port: UInt16
     private let handler: @Sendable (String, UInt16) -> Behavior
@@ -665,14 +840,21 @@ private final class LocalMediaHTTPServer: Sendable {
             let count = recv(clientFD, &buffer, buffer.count, 0)
             guard count > 0 else { break }
             let requestText = String(decoding: buffer.prefix(count), as: UTF8.self)
+            if let host = requestText.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("host: ") }) {
+                receivedHosts.withLock { $0.append(String(host.dropFirst(6))) }
+            }
             let firstLine = requestText.split(separator: "\r\n", maxSplits: 1).first ?? ""
             let parts = firstLine.split(separator: " ")
             let path = parts.count >= 2 ? String(parts[1]) : "/"
 
             switch handler(path, port) {
-            case let .ok(contentType, body):
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n"
+            case let .ok(contentType, body, disposition):
+                let name = disposition.map { "Content-Disposition: \($0)\r\n" } ?? ""
+                let header = "HTTP/1.1 200 OK\r\n\(name)Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n"
                 sendAll(Data(header.utf8) + body, to: clientFD)
+            case let .chunked(body):
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\n\r\n"
+                sendAll(Data((header + String(body.count, radix: 16) + "\r\n").utf8) + body + Data("\r\n0\r\n\r\n".utf8), to: clientFD)
             case let .redirect(to):
                 let header = "HTTP/1.1 302 Found\r\nLocation: \(to)\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
                 sendAll(Data(header.utf8), to: clientFD)
@@ -711,34 +893,17 @@ private final class LocalMediaHTTPServer: Sendable {
     }
 }
 
-private final class ServedMediaURLProtocol: URLProtocol {
-    private static let served = OSAllocatedUnfairLock(initialState: (body: Data(), headers: [String: String]()))
-
-    static func serve(_ body: Data, headers: [String: String]) {
-        served.withLock { $0 = (body, headers) }
-    }
-
-    override class func canInit(with _: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
-        let (body, headers) = Self.served.withLock { $0 }
-        guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: body)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-    override func stopLoading() {}
-}
-
 private final class StagingRecordingFileSystem: MediaArtifactFileSystem {
     private let moves = OSAllocatedUnfairLock(initialState: [URL]())
     var staged: [URL] { moves.withLock { $0 } }
 
     func createDirectory(at url: URL) throws { try FileManager.default.createDirectory(at: url) }
     func fileExists(at url: URL) -> Bool { FileManager.default.fileExists(at: url) }
-    func readPrefix(at url: URL, length: Int) throws -> Data { try FileManager.default.readPrefix(at: url, length: length) }
+    func readPrefix(at url: URL, length: Int) throws -> Data {
+        moves.withLock { $0.append(url) }
+        return try FileManager.default.readPrefix(at: url, length: length)
+    }
     func moveItem(at source: URL, to destination: URL) throws {
-        if destination.lastPathComponent.hasPrefix("foundry-download-") { moves.withLock { $0.append(destination) } }
         try FileManager.default.moveItem(at: source, to: destination)
     }
     func removeItem(at url: URL) throws { try FileManager.default.removeItem(at: url) }
@@ -784,7 +949,9 @@ private final class ExecutableAvailability: Sendable {
 private final class AutoInstallingProcessRunner: ProcessRunning, Sendable {
     private let availability: ExecutableAvailability
     private let installDelay: Duration
-    private let recorded = OSAllocatedUnfairLock(uncheckedState: (paths: [String](), arguments: [[String]]()))
+    private let recorded = OSAllocatedUnfairLock(uncheckedState: (paths: [String](), arguments: [[String]](), searchPath: ""))
+
+    var searchPath: String { recorded.withLockUnchecked { $0.searchPath } }
 
     init(availability: ExecutableAvailability, installDelay: Duration = .zero) {
         self.availability = availability
@@ -799,19 +966,17 @@ private final class AutoInstallingProcessRunner: ProcessRunning, Sendable {
         recorded.withLockUnchecked { $0.arguments }
     }
 
-    func run(path: String, arguments: [String], timeout _: TimeInterval, outputLimit _: Int, environment _: [String: String]?, currentDirectoryURL _: URL?, onOutput _: (@Sendable (ProcessOutputLine) -> Void)?) async throws -> ProcessResult {
-        record(path, arguments: arguments)
+    func run(path: String, arguments: [String], timeout _: TimeInterval, outputLimit _: Int, environment: [String: String]?,
+             currentDirectoryURL _: URL?, onOutput _: (@Sendable (ProcessOutputLine) -> Void)?) async throws -> ProcessResult {
+        recorded.withLockUnchecked { box in
+            box.paths.append(path)
+            box.arguments.append(arguments)
+            box.searchPath = environment?["PATH"] ?? ""
+        }
         guard path == "/opt/homebrew/bin/brew" else { throw CancellationError() }
         try await Task.sleep(for: installDelay)
         availability.installYTDLP()
         return try await ProcessRunner.run(path: "/usr/bin/true", arguments: [])
-    }
-
-    private func record(_ path: String, arguments: [String]) {
-        recorded.withLockUnchecked { box in
-            box.paths.append(path)
-            box.arguments.append(arguments)
-        }
     }
 }
 
@@ -863,6 +1028,19 @@ private actor RecordingMediaDownloadService: MediaDownloading {
     func urls() -> [String] { recordedURLs }
 }
 
+private struct SuspendingMediaDownloadService: MediaDownloading {
+    let started: XCTestExpectation
+    var suspendAll = false
+
+    func download(urlString: String, status: (@MainActor @Sendable (String) -> Void)?) async throws -> String {
+        if suspendAll || urlString.hasSuffix("/0.mp4") {
+            started.fulfill()
+            try await Task.sleep(for: .seconds(5))
+        }
+        return "Done"
+    }
+}
+
 private final class OutputCollector: Sendable {
     private let storage = OSAllocatedUnfairLock<[ProcessOutputLine]>(initialState: [])
 
@@ -897,6 +1075,36 @@ final class MediaDownloadSelectionTests: XCTestCase {
         XCTAssertEqual(manager.selectedID, done)
         manager.moveSelection(offset: -5)
         XCTAssertEqual(manager.selectedID, active)
+    }
+
+    func testRemovingASelectedRowOrClearingFinishedKeepsSelectionValid() {
+        let manager = MediaDownloadManager()
+        let first = UUID(), second = UUID(), active = UUID()
+        for id in [first, second, active] { manager.start(id: id, sourceURL: "https://example.org/clip.mp4") }
+        manager.complete(id: first, message: "Saved")
+        manager.fail(id: second, message: "Failed")
+        manager.selectedID = second
+        manager.remove(id: second)
+        XCTAssertEqual(manager.selectedID, first)
+        manager.clearFinished()
+        XCTAssertEqual(manager.selectedID, active)
+        XCTAssertNil(manager.lastCompletedID)
+        manager.cancel(id: active)
+        manager.remove(id: active)
+        XCTAssertNil(manager.selectedID)
+        XCTAssertFalse(manager.hasItems)
+    }
+
+    func testLateCompletionCannotReplaceACancelledRow() {
+        let manager = MediaDownloadManager()
+        let id = UUID()
+        manager.start(id: id, sourceURL: "https://example.org/clip.mp4")
+        manager.cancel(id: id)
+        manager.complete(id: id, message: "Late response")
+        manager.fail(id: id, message: "Late failure")
+        XCTAssertEqual(manager.item(for: id)?.status, .cancelled)
+        XCTAssertEqual(manager.recentIDs, [id])
+        XCTAssertEqual(manager.completionSequence, 0)
     }
 
     func testPastedLinksAppendOnNewLines() {
@@ -939,9 +1147,9 @@ final class MediaDownloadSelectionTests: XCTestCase {
 
     func testMediaURLPreFilterRejectsLargePlainTextAndPreservesBareMediaLinks() {
         let plainText = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 500)
-        let (none, dupes) = MediaDownloadProvider.mediaURLsWithStats(in: plainText)
-        XCTAssertTrue(none.isEmpty)
-        XCTAssertEqual(dupes, 0)
+        let links = MediaDownloadProvider.links(in: plainText)
+        XCTAssertTrue(links.urls.isEmpty)
+        XCTAssertEqual(links.duplicates, 0)
 
         let punctuated = MediaDownloadProvider.mediaURLs(in: "https://files.example.org/Song%20(Live).mp3")
         XCTAssertEqual(punctuated.count, 1)

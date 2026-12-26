@@ -219,10 +219,10 @@ extension FileConversionView {
             .frame(height: FoundryTheme.Control.row)
             .foregroundStyle(FoundryTheme.textPrimary)
             .background(convertButtonGlass)
-            .opacity(state.isConverting || canConvert ? 1 : FoundryTheme.Alpha.half)
+            .opacity(state.isConverting || state.canConvert ? 1 : FoundryTheme.Alpha.half)
         }
         .buttonStyle(PressableButtonStyle())
-        .disabled(state.isConverting == false && canConvert == false)
+        .disabled(state.isConverting == false && state.canConvert == false)
         .keyboardShortcut(Self.convertShortcut(isConverting: state.isConverting))
     }
 

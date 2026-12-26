@@ -100,18 +100,23 @@ extension AIChatMessage.ToolEvent {
 }
 
 enum AIConversationContext {
-    static func build(from messages: [AIChatMessage], maxCharacters: Int = 2400) -> String? {
+    static func build(from messages: [AIChatMessage], retrying: Bool = false, maxCharacters: Int = 2400) -> String? {
         guard maxCharacters > 0 else { return nil }
         var remaining = maxCharacters
         var lines: [String] = []
+        var skipCurrentPrompt = retrying
         for message in messages.reversed() where message.role == .user || message.role == .assistant {
+            if skipCurrentPrompt {
+                skipCurrentPrompt = false
+                if message.role == .user { continue }
+            }
             let role = message.role == .user ? "User" : "Assistant"
             let prefix = "\(role): "
             guard remaining > prefix.count else { break }
             let content = String(message.content.prefix(remaining - prefix.count))
             lines.append(prefix + content)
             remaining -= prefix.count + content.count + 1
-            if remaining <= 0 { break }
+            if remaining <= 0 || lines.count == 10 { break }
         }
         let context = lines.reversed().joined(separator: "\n")
         return context.isEmpty ? nil : context

@@ -2,6 +2,13 @@ import XCTest
 @testable import Foundry
 
 final class DeveloperToolsProviderTests: XCTestCase {
+    func testPastedColorsHandleTrailingNewlinesAndInvalidChannels() {
+        XCTAssertEqual(DeveloperToolsEngine.colorConversions(for: "#abc\r\n").first?.value, "rgb(170, 187, 204)")
+        XCTAssertEqual(DeveloperToolsEngine.colorConversions(for: "rgb(1,2,3)\n").first?.value, "#010203")
+        XCTAssertTrue(DeveloperToolsEngine.colorConversions(for: "rgb(١,2,3)").isEmpty)
+        XCTAssertTrue(DeveloperToolsEngine.colorConversions(for: "rgb(1,256,3)").isEmpty)
+    }
+
     func testStaticDeveloperCommandsOpenTheirToolUI() async {
         let commands = [
             (query: "base64", id: "dev.base64", tool: "base64"),

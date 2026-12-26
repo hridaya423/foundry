@@ -98,6 +98,34 @@ final class BackgroundRemovalTests: XCTestCase {
         XCTAssertFalse(source.contains("uv pip install"))
         XCTAssertTrue(BEN2BackgroundRemovalService.assess().setupPlan?.disclosure.contains("SHA-256") == true)
     }
+
+    func testShelfDeduplicatesBySelectionID() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("one.png")
+        let variant = try XCTUnwrap(URL(string: url.absoluteString + "#preview"))
+        let state = FileShelfState()
+        state.add(urls: [url])
+        XCTAssertEqual(state.add(urls: [variant]).duplicateCount, 1)
+        XCTAssertEqual(state.selectedFiles.map(\.url), [url])
+    }
+
+    func testShelfBatchRemovalPublishesOnlyFinalSelection() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let urls = ["one.png", "two.png", "three.png"].map { folder.appendingPathComponent($0) }
+        let state = FileShelfState()
+        state.add(urls: urls)
+        state.select(id: urls[1].path)
+        state.toggleSelection(id: urls[0].path)
+        var changes = 0
+        state.onSelectionDidChange = { changes += 1 }
+        state.removeSelected()
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(state.files.map(\.url), [urls[2]])
+        XCTAssertEqual(state.selectedID, urls[2].path)
+    }
+
     func testShelfBatchAddReportsDuplicatesAndRejectedURLs() throws {
         let folder = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

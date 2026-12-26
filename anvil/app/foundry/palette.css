@@ -1,6 +1,6 @@
 .palette {
   width: min(560px, calc(100vw - 32px));
-  max-height: min(540px, calc(100svh - 32px));
+  max-height: min(540px, calc(84svh - 16px));
   margin: 16svh auto auto;
   padding: 0;
   border: 1px solid var(--f-line);
@@ -15,6 +15,7 @@
 .palette::backdrop { background: color-mix(in srgb, var(--f-ink) 60%, transparent); }
 html:has(.palette[open]) { overflow: hidden; }
 .palette-input {
+  flex: none;
   height: 52px;
   padding: 0 18px;
   border: 0;

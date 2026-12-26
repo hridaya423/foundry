@@ -6,6 +6,36 @@ import FoundryServices
 
 final class WidgetBoardTests: XCTestCase {
     @MainActor
+    func testWeatherFailureDoesNotRefetchFreshStockOnReopen() async throws {
+        let service = ConfigService(diagnostics: DiagnosticsService(), url: TestScratch.directory().appendingPathComponent("widgets.json"))
+        var widgets = service.current.widgets
+        widgets.enabled = [.weather, .stock]
+        widgets.weatherCity = "London"
+        widgets.stockSymbol = "TEST"
+        try service.updateWidgets(widgets, showAgentShelf: false)
+        var forecasts = 0
+        var quotes = 0
+        let board = WidgetBoardState(configService: service, weatherService: { _ in
+            forecasts += 1
+            return nil
+        }, stockService: { symbol in
+            quotes += 1
+            return StockSnapshot(symbol: symbol, price: 10, changePercent: 0, currency: "USD")
+        })
+        defer { board.stop() }
+        for attempt in 1...3 {
+            board.start()
+            for _ in 0..<100 where forecasts < attempt || board.stock == nil {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(forecasts, attempt)
+            XCTAssertEqual(board.stock?.symbol, "TEST")
+            board.stop()
+        }
+        XCTAssertEqual(quotes, 1)
+    }
+
+    @MainActor
     func testSystemMetersKeepTheirHeightAtFullLoad() {
         func height(_ percent: Double) -> CGFloat {
             var metrics = SystemMetrics.placeholder

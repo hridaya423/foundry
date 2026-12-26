@@ -48,6 +48,7 @@ final class QuickLookPanelController: NSObject {
     }
 
     func close() {
+        guard currentURL != nil else { return }
         currentURL = nil
         guard let panel = QLPreviewPanel.shared() else { return }
         panel.orderOut(nil)
