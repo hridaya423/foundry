@@ -318,8 +318,7 @@ struct CommandPanelView: View {
             (id: "developerTools",
              actions: [.init(label: "Copy", keys: "⌘↵", emphasized: true), .home])
         case .mediaDownloads:
-            (id: "mediaDownloads",
-             actions: [.init(label: MediaDownloadsView.returnLabel(for: state.mediaDownloads), keys: "↵", emphasized: true), .actions])
+            (id: "mediaDownloads", actions: state.mediaFooterActions { dismiss() })
         case .scriptOutput:
             (id: "scriptOutput", actions: [.init(label: "Copy Output", keys: "⌘↵", emphasized: true), .home])
         case .search:
@@ -447,7 +446,6 @@ struct CommandPanelView: View {
         case .mediaDownloads:
             MediaDownloadsView(
                 manager: state.mediaDownloads,
-                start: state.startMediaDownloads,
                 cancel: state.cancelDownload,
                 retry: state.retryDownload,
                 performHaptic: { state.performHaptic(.levelChange) },

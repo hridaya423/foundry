@@ -98,15 +98,16 @@ final class YTDLPProgressParser: Sendable {
             }
 
             guard scan.hasPercent, let parsed = Self.parseProgressUTF8(line) else { return nil }
+            let fraction = min(parsed.percent / 100, 1)
             let totalBytes = parsed.totalBytes.map(Int64.init)
-            let bytesReceived = parsed.totalBytes.map { Int64($0 * parsed.percent / 100) } ?? 0
+            let bytesReceived = parsed.totalBytes.map { Int64($0 * fraction) } ?? 0
             return MediaDownloadProgress(
                 phase: .downloading,
                 title: state.title,
                 message: "Downloading",
                 bytesReceived: bytesReceived,
                 totalBytes: totalBytes,
-                fractionCompletedOverride: min(max(parsed.percent / 100, 0), 1),
+                fractionCompletedOverride: fraction,
                 speedBytesPerSecond: parsed.speed,
                 estimatedTimeRemaining: parsed.eta,
                 currentItem: state.currentItem,
@@ -208,7 +209,7 @@ final class YTDLPProgressParser: Sendable {
                 i += 1
             }
 
-            guard let percent else { return nil }
+            guard let percent, percent.isFinite else { return nil }
             return ParsedProgress(percent: percent, totalBytes: totalBytes, speed: speed, eta: eta)
         }
     }
@@ -285,11 +286,13 @@ final class YTDLPProgressParser: Sendable {
         } else {
             return nil
         }
+        let bytes = number * multiplier
+        guard bytes < Double(Int64.max) else { return nil }
         if requirePerSecond {
             guard unitEnd + 1 < count, buf[unitEnd] == 0x2F, (buf[unitEnd + 1] | 0x20) == 0x73 else { return nil }
-            return (number * multiplier, unitEnd + 2)
+            return (bytes, unitEnd + 2)
         }
-        return (number * multiplier, unitEnd)
+        return (bytes, unitEnd)
     }
 
     private static func parseDurationUTF8(_ buf: UnsafeBufferPointer<UInt8>, from start: Int) -> (value: TimeInterval, nextIndex: Int)? {
@@ -320,7 +323,7 @@ final class YTDLPProgressParser: Sendable {
             total = total * 60 + current
             parts += 1
         }
-        guard parts > 0 else { return nil }
+        guard parts > 0, total < Double(Int.max) else { return nil }
         return (total, i)
     }
 
@@ -368,15 +371,7 @@ enum MediaDownloadError: LocalizedError, Equatable {
     case youtubeDependencyMissing
     case cobaltResponseInvalid
     case cobaltDidNotReturnFile
-    case retryable(String)
     case message(String)
-
-    var isRetryable: Bool {
-        switch self {
-        case .retryable, .cobaltResponseInvalid, .cobaltDidNotReturnFile: true
-        default: false
-        }
-    }
 
     var errorDescription: String? {
         switch self {
@@ -384,7 +379,6 @@ enum MediaDownloadError: LocalizedError, Equatable {
         case .youtubeDependencyMissing: "yt-dlp is missing and Homebrew was not found"
         case .cobaltResponseInvalid: "Cobalt returned an invalid response"
         case .cobaltDidNotReturnFile: "Cobalt did not return a downloadable file"
-        case let .retryable(message): message
         case let .message(message): message
         }
     }

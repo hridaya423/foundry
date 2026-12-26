@@ -58,6 +58,49 @@ final class MediaNetworkPolicyTests: XCTestCase {
         XCTAssertThrowsError(try policy.validate(response: response, body: Data("not media".utf8)))
     }
 
+    func testStagedMediaWithADotTitleIsFoundAndSavedAsAVisibleFile() throws {
+        let files = FileManager.default
+        let folder = try files.temporaryDirectory(prefix: "foundry-dot-title")
+        defer { try? files.removeItem(at: folder) }
+        let staging = folder.appendingPathComponent("staging")
+        try files.createDirectory(at: staging)
+        try Data([0, 0, 0, 16] + "ftypM4A ".utf8).write(to: staging.appendingPathComponent(".demo.m4a"))
+
+        let policy = MediaNetworkPolicy()
+        let output = try XCTUnwrap(files.regularFiles(in: staging).first)
+        try policy.validateStagedMedia(at: output, fileSystem: files)
+        let destination = try policy.reserveDestination(named: output.lastPathComponent, in: folder)
+        defer { policy.releaseDestination(destination) }
+        try files.moveItem(at: output, to: destination)
+        XCTAssertEqual(destination.lastPathComponent, "demo.m4a")
+        XCTAssertTrue(files.fileExists(at: destination))
+    }
+
+    func testLongAndHiddenNamesKeepAVisibleMediaExtensionAfterCollision() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let policy = MediaNetworkPolicy()
+        let name = "." + String(repeating: "景🌳", count: 150) + ".mp4"
+        let first = try policy.reserveDestination(named: name, in: folder)
+        defer { policy.releaseDestination(first) }
+        let second = try policy.reserveDestination(named: name, in: folder)
+        defer { policy.releaseDestination(second) }
+        XCTAssertFalse(first.lastPathComponent.hasPrefix("."))
+        XCTAssertTrue(second.lastPathComponent.hasSuffix(" (1).mp4"))
+        XCTAssertLessThanOrEqual(second.lastPathComponent.utf8.count, 255)
+        try Data([1]).write(to: second)
+    }
+
+    func testRiffAVIAndAACAreIdentifiedFromTheirHeaders() throws {
+        let policy = MediaNetworkPolicy()
+        let url = URL(string: "https://media.example/video.avi")!
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "video/x-msvideo"])!
+        let avi = Data("RIFF0000AVI ".utf8)
+        XCTAssertNoThrow(try policy.validate(response: response, body: avi))
+        XCTAssertEqual(policy.mediaFileName("movie.bin", prefix: avi), "movie.avi")
+        XCTAssertEqual(policy.mediaFileName("audio.bin", prefix: Data([0xff, 0xf1, 0x50, 0x80])), "audio.aac")
+    }
+
     func testSanitizesHostileNamesAndReservesDistinctDestinationsAtomically() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -69,44 +112,44 @@ final class MediaNetworkPolicyTests: XCTestCase {
         XCTAssertNotEqual(first, second)
     }
 
-    func testPinnedURLAndRedirectResolveDNSOncePerHop() throws {
+    func testPinnedEndpointAndRedirectResolveDNSOncePerHop() throws {
         let locator = CountingMediaNetworkLocator(addresses: ["93.184.216.34"])
         let policy = MediaNetworkPolicy(locator: locator)
         let url = URL(string: "https://media.example/video.mp4")!
 
-        let pinned = try policy.pinnedURL(for: url)
-        XCTAssertEqual(pinned.url.host, "93.184.216.34")
-        XCTAssertEqual(pinned.host, "media.example")
+        let pinned = try policy.pinnedEndpoint(for: url)
+        XCTAssertEqual(pinned.address, "93.184.216.34")
+        XCTAssertEqual(pinned.url, url)
         XCTAssertEqual(locator.count, 1)
 
-        let redirected = try policy.pinnedRedirectURL(from: url, to: URL(string: "https://cdn.example/video.mp4")!, count: 0)
-        XCTAssertEqual(redirected.url.host, "93.184.216.34")
-        XCTAssertEqual(redirected.host, "cdn.example")
+        let redirected = try policy.pinnedRedirect(from: url, to: URL(string: "https://cdn.example/video.mp4")!, count: 0)
+        XCTAssertEqual(redirected.address, "93.184.216.34")
+        XCTAssertEqual(redirected.url.host, "cdn.example")
         XCTAssertEqual(locator.count, 2)
     }
 
     func testRejectsMixedPublicAndPrivateAddressesAndIPv6PrivateRanges() throws {
         let mixed = MediaNetworkPolicy(locator: StaticMediaNetworkLocator(addresses: ["93.184.216.34", "127.0.0.1"]))
-        XCTAssertThrowsError(try mixed.pinnedURL(for: URL(string: "https://rebind.example/video.mp4")!)) { error in
+        XCTAssertThrowsError(try mixed.pinnedEndpoint(for: URL(string: "https://rebind.example/video.mp4")!)) { error in
             XCTAssertEqual(error as? MediaNetworkPolicyFailure, .blockedDestination)
         }
         for v6 in ["::1", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "::ffff:192.168.1.1"] {
             let policy = MediaNetworkPolicy(locator: StaticMediaNetworkLocator(addresses: [v6]))
-            XCTAssertThrowsError(try policy.pinnedURL(for: URL(string: "https://ipv6.example/video.mp4")!)) { error in
+            XCTAssertThrowsError(try policy.pinnedEndpoint(for: URL(string: "https://ipv6.example/video.mp4")!)) { error in
                 XCTAssertEqual(error as? MediaNetworkPolicyFailure, .blockedDestination)
             }
         }
     }
 
-    func testAsyncDNSResolutionRunsOffMainThreadAndReturnsPinnedURL() async throws {
+    func testAsyncDNSResolutionRunsOffMainThreadAndReturnsPinnedEndpoint() async throws {
         let locator = ThreadRecordingMediaNetworkLocator(addresses: ["93.184.216.34"])
         let policy = MediaNetworkPolicy(locator: locator)
         let url = URL(string: "https://media.example/video.mp4")!
 
-        let pinned = try await policy.pinnedURLAsync(for: url)
+        let pinned = try await policy.pinnedEndpointAsync(for: url)
 
-        XCTAssertEqual(pinned.url.host, "93.184.216.34")
-        XCTAssertEqual(pinned.host, "media.example")
+        XCTAssertEqual(pinned.address, "93.184.216.34")
+        XCTAssertEqual(pinned.url, url)
         XCTAssertEqual(locator.count, 1)
         XCTAssertFalse(locator.ranOnMainThread)
     }

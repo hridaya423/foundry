@@ -1302,6 +1302,9 @@
     "Done" : {
 
     },
+    "Done Editing" : {
+
+    },
     "Download" : {
 
     },
@@ -1798,6 +1801,9 @@
 
     },
     "Install and Convert" : {
+
+    },
+    "Install ffmpeg to combine audio and video, then retry the download." : {
 
     },
     "Installed" : {
@@ -3382,6 +3388,9 @@
 
     },
     "Unpinned items older than this are dropped" : {
+
+    },
+    "Untitled" : {
 
     },
     "Uptime" : {

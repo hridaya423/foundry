@@ -31,6 +31,7 @@ final class ActionContext {
     let scriptTimeout: TimeInterval
     let scriptOutputLimit: Int
     let invocation: CommandInvocation
+    let executeChild: @MainActor @Sendable (CommandAction) async -> CommandOutcome
     let emit: (CommandExecutionEvent) -> Void
     let panel: PanelPorts
 
@@ -53,6 +54,7 @@ final class ActionContext {
         scriptTimeout: TimeInterval,
         scriptOutputLimit: Int,
         invocation: CommandInvocation,
+        executeChild: @escaping @MainActor @Sendable (CommandAction) async -> CommandOutcome,
         emit: @escaping (CommandExecutionEvent) -> Void,
         panel: PanelPorts
     ) {
@@ -74,6 +76,7 @@ final class ActionContext {
         self.scriptTimeout = scriptTimeout
         self.scriptOutputLimit = scriptOutputLimit
         self.invocation = invocation
+        self.executeChild = executeChild
         self.emit = emit
         self.panel = panel
     }
